@@ -142,7 +142,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       const abort=()=>close("Interface preview cancelled");
       function fail(reason){if(!closed){close(reason);onError(reason)}}
       function pump(){
-        if(closed||!started||inFlight!==null||!waiting.length)return;
+        if(closed||!started||paused||inFlight!==null||!waiting.length)return;
         const eventID=waiting.shift(),item=events.get(eventID);
         if(!item)return pump();
         inFlight=eventID;
@@ -165,16 +165,23 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
             }
           }else if(message.type==="interface-error"||message.type==="interface-closed")fail(String(message.message||"Interface preview closed"));
         },
-        pause(){if(!closed&&!paused){paused=true;cancelRequests();send({type:"interface-pause"})}},
-        resume(){if(!closed&&paused){paused=false;send({type:"interface-resume"})}},
+        pause(){if(!closed&&!paused){
+          paused=true;
+          // Drop unsent actions at the lifecycle boundary. Keep the one
+          // in-flight event until its result so the worker remains serialized.
+          for(const eventID of waiting.splice(0)){const item=events.get(eventID);events.delete(eventID);item?.resolve(false)}
+          cancelRequests();send({type:"interface-pause"})
+        }},
+        resume(){if(!closed&&paused){paused=false;send({type:"interface-resume"});pump()}},
         dispatch(event){
           if(closed||!started||paused)return Promise.resolve(false);
-          if(events.size>=64){
-            const last=waiting.at(-1),item=events.get(last);
-            if(event.kind==="onInput"&&item?.event.kind==="onInput"&&item.event.id===event.id){
-              events.delete(last);waiting.pop();item.resolve(false);
-            }else{onNotice("Interface input queue is full; retry the action.");return Promise.resolve(false)}
+          // Coalesce only adjacent unsent inputs for the same mounted
+          // handler. Never reorder across submit/change/click or another field.
+          const last=waiting.at(-1),item=events.get(last);
+          if(event.kind==="onInput"&&item?.event.kind==="onInput"&&item.event.id===event.id){
+            events.delete(last);waiting.pop();item.resolve(false);
           }
+          if(events.size>=64){onNotice("Interface input queue is full; retry the action.");return Promise.resolve(false)}
           const eventID=`event-${++eventSequence}`;
           return new Promise(resolve=>{
             events.set(eventID,{resolve,timeout:null,event});
