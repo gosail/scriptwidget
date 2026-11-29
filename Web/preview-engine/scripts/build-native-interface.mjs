@@ -19,5 +19,8 @@ export function buildNativeInterfaceHTML(){
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){
  const html=buildNativeInterfaceHTML();
- fs.writeFileSync(path.resolve(root,"../../Shared/ScriptWidgetRuntime/Resource/interface-host.html"),html);
+ const output=path.resolve(root,"../../Shared/ScriptWidgetRuntime/Resource/interface-host.html");
+ if(process.argv.includes("--check")){
+  if(fs.readFileSync(output,"utf8")!==html)throw new Error("interface-host.html is stale; run node Web/preview-engine/scripts/build-native-interface.mjs");
+ }else fs.writeFileSync(output,html);
 }

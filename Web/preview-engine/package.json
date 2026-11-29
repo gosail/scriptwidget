@@ -16,7 +16,9 @@
     "test": "node --test --test-timeout=180000 test/*.test.js",
     "build": "node scripts/build-browser.mjs",
     "coverage": "node scripts/coverage-report.mjs",
-    "compare": "node scripts/compare-snapshots.mjs"
+    "compare": "node scripts/compare-snapshots.mjs",
+    "build:interface": "node scripts/build-native-interface.mjs",
+    "check:interface": "node scripts/build-native-interface.mjs --check"
   },
   "license": "Apache-2.0"
 }

@@ -10,6 +10,7 @@ on:
       - 'site/**'
       - 'Editor/editorfe/src/**'
       - 'Shared/ScriptWidgetRuntime/Resource/Script.bundle/template/**'
+      - 'Shared/ScriptWidgetRuntime/Resource/interface-host.html'
       - 'Shared/ScriptWidgetRuntime/Widget/Resource/support.bundle/**'
       - 'Scripts/build-web-site.mjs'
       - '.github/workflows/web-browsers.yml'
@@ -19,6 +20,7 @@ on:
       - 'site/**'
       - 'Editor/editorfe/src/**'
       - 'Shared/ScriptWidgetRuntime/Resource/Script.bundle/template/**'
+      - 'Shared/ScriptWidgetRuntime/Resource/interface-host.html'
       - 'Shared/ScriptWidgetRuntime/Widget/Resource/support.bundle/**'
       - 'Scripts/build-web-site.mjs'
       - '.github/workflows/web-browsers.yml'
@@ -57,12 +59,17 @@ jobs:
         run: |
           node Web/preview-engine/scripts/build-browser.mjs
           npm run build --prefix Web/studio
+      - name: Verify generated interface host
+        run: node Web/preview-engine/scripts/build-native-interface.mjs --check
       - name: Engine unit and parity tests
         working-directory: Web/preview-engine
         run: npm test
       - name: Cross-browser checks
         working-directory: Web/studio
         run: node scripts/cross-browser.ts chromium firefox webkit
+      - name: Interactive app.jsx checks
+        working-directory: Web/studio
+        run: node scripts/interface-browsers.ts chromium firefox webkit
       - name: Homepage code and preview across browsers
         working-directory: Web/studio
         run: node scripts/hero-browsers.ts chromium firefox webkit
