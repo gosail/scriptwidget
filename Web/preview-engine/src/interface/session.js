@@ -7,7 +7,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   const allowed = new Set(methods);
   const lifecycle = new Map();
   const nodes = new WeakSet();
-  let handlers = new Map(), revision = 0, closed = false, active = true, queue = Promise.resolve();
+  let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, requests = 0, closed = false, active = true, queue = Promise.resolve();
   const initial = normalizeRoute(route?.path, route?.params);
   const fail = code => { throw new Error(`[interface:${code}]`); };
   const requireOpen = () => { if (closed) fail("closed"); };
@@ -21,14 +21,25 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   }
   function render(root) {
     requireOpen();
-    const nextHandlers = new Map();
+    if (!active) fail("paused");
+    const nextHandlers = new Map(), nextIdentities = new Map();
     let count = 0;
     const nextRevision = revision + 1;
-    function visit(value, depth) {
+    function visit(value, depth, path) {
       if (++count > 4096 || depth > 48) fail("tree_limit");
       if (value === null || value === undefined || typeof value === "boolean") return null;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) return String(value);
-      if (Array.isArray(value)) return value.map(x => visit(x, depth + 1));
+      if (Array.isArray(value)) {
+        const keys = new Set();
+        return value.map((x,i) => {
+          const key = nodes.has(x) ? x.props.key : undefined;
+          if (key !== undefined && (typeof key !== "string" && !Number.isSafeInteger(key) || String(key).length > 128)) fail("invalid_key");
+          const segment = key === undefined ? ["index",i] : ["key",String(key)];
+          const part = JSON.stringify(segment);
+          if(keys.has(part))fail("duplicate_key");keys.add(part);
+          return visit(x, depth + 1, path+"/"+part);
+        });
+      }
       if (!nodes.has(value)) fail("invalid_node");
       const props = Object.create(null), events = Object.create(null);
       for (const [key, item] of Object.entries(value.props)) {
@@ -36,24 +47,28 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
         if (item === undefined) continue;
         if (["onClick","onChange","onInput","onSubmit"].includes(key)) {
           if (typeof item !== "function") fail("invalid_handler");
-          const id = `${nextRevision}:${nextHandlers.size}`;
-          nextHandlers.set(id, {kind:key, fn:item});
+          const identity=JSON.stringify([path,value.tag,key]);
+          const existing=identities.get(identity);
+          const id=existing?.id ?? "e"+(++serial);
+          const first=existing?.first ?? nextRevision;
+          nextIdentities.set(identity,{id,first});
+          nextHandlers.set(id, {kind:key, fn:item, first});
           events[key] = id;
         } else {
           if (/^on/i.test(key) || typeof item === "function") fail("invalid_prop");
           props[key] = copyJSON(item);
         }
       }
-      return {tag:value.tag, props, events, children:visit(value.children, depth+1)};
+      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag)};
     }
-    const tree = visit(root, 0);
+    const tree = visit(root, 0, 'root');
     if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
     // Publish a data-only snapshot; callbacks stay in this realm.
     const snapshot = {revision:nextRevision, tree};
-    const previous = handlers, previousRevision = revision;
-    handlers = nextHandlers; revision = nextRevision;
+    const previous = handlers, previousIdentities = identities, previousRevision = revision;
+    handlers = nextHandlers; identities=nextIdentities; revision = nextRevision;
     try { publish(snapshot); }
-    catch (e) { if (!closed && revision === nextRevision) { handlers=previous; revision=previousRevision; } throw e; }
+    catch (e) { if (!closed && revision === nextRevision) { handlers=previous; identities=previousIdentities; revision=previousRevision; } throw e; }
     return revision;
   }
   function enqueue(fn) {
@@ -62,14 +77,20 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     return next;
   }
   function dispatch(event) {
-    if (closed || !active || event?.revision !== revision || typeof event.id !== "string") return Promise.resolve(false);
+    // Accept queued events only for the same continuously mounted identity.
+    // A removed/replaced target receives a new token and cannot be replayed.
+    if (closed || !active || pending >= 64 || !Number.isSafeInteger(event?.revision) || event.revision > revision || typeof event.id !== "string") return Promise.resolve(false);
+    const generation=epoch, handler=handlers.get(event.id);
+    if(!handler || event.revision<handler.first || handler.kind!==event.kind)return Promise.resolve(false);
+    let value;try{value=copyJSON(event.value ?? null)}catch{return Promise.resolve(false)}
+    pending++;
     return enqueue(async () => {
-      if (closed || !active || event.revision !== revision) return false;
-      const handler = handlers.get(event.id);
-      if (!handler || handler.kind !== event.kind) return false;
-      try { await handler.fn(copyJSON(event.value ?? null)); return !closed; }
-      catch (error) { if (!closed) onError(error); return false; }
-    });
+      if(closed || !active || generation!==epoch)return false;
+      const current=handlers.get(event.id);
+      if(!current || event.revision<current.first || current.kind!==event.kind)return false;
+      try {await current.fn(value);return !closed && active && generation===epoch;}
+      catch(error){if(!closed && active && generation===epoch)onError(error);return false;}
+    }).finally(()=>pending--);
   }
   function on(event, fn) {
     requireOpen();
@@ -91,18 +112,33 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     if (!active || typeof method !== "string" || !allowed.has(method)) fail("bridge_denied");
     const data = copyJSON(args);
     // The host adapter independently validates owner, grants, session, and method.
-    const result = await invoke(method, data);
-    requireOpen();
-    return copyJSON(result ?? null);
+    if(requests>=16)fail("bridge_busy");
+    const generation=epoch;requests++;
+    try {
+      const result=await invoke(method,data);
+      requireOpen();
+      if(!active || generation!==epoch || !allowed.has(method))fail("bridge_stale");
+      return copyJSON(result ?? null);
+    } finally {requests--}
   }
-  function pause() { if (!closed && active) { active=false; emit("pause"); } }
+  function pause() { if (!closed && active) { active=false; epoch++; emit("pause"); } }
   function resume() { if (!closed && !active) { active=true; emit("resume"); } }
   function close() {
     if (closed) return;
-    closed=true; active=false; handlers.clear();
+    closed=true; active=false; epoch++; handlers.clear(); identities.clear();
     emit("close"); lifecycle.clear(); allowed.clear();
   }
-  const $ui = Object.freeze({getParams:()=>initial.params, getPath:()=>initial.path, on, request});
+  const $ui = Object.freeze({getParams:()=>initial.params, getPath:()=>initial.path, on, request,
+    isAvailable:()=>!closed,
+    capabilities:()=>Object.freeze([...allowed]),
+    close:()=>request("ui.close"),
+    reloadWidget:()=>request("ui.reloadWidget"),
+    navigate:(path,params)=>request("ui.navigate",normalizeRoute(path,params)),
+    back:()=>request("ui.back"),
+    open:(path,params)=>request("ui.open",normalizeRoute(path,params)),
+    url:(path,params)=>request("ui.url",normalizeRoute(path,params)),
+    getContext:()=>request("ui.getContext")
+  });
   return Object.freeze({globals:Object.freeze({$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
 }
 

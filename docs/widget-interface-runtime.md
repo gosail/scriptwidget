@@ -38,3 +38,7 @@ Default tap: dispatch the existing explicit hit target first (button, toggle, li
 - [ ] No SQLite, calendar expansion, full Git/SSH or unrelated redesign in this PR.
 
 Mobile default: content fills the available host window (not forced removal of OS safe areas). Desktop default: resizable window; user may request fullscreen. No mandatory close chrome, but host-controlled exit must remain accessible. Public distribution must separately review platform policy and native-API permission requirements.
+
+## P0 remediation
+
+- Incremental DOM reconciliation preserves same-key/same-type controls and unchanged WebViews. Stable event tokens are valid only while their mounted identity survives; queued events targeting removed nodes are rejected. Pause invalidates outstanding bridge results. Host authorization, native adapters, real browser input/composition behavior and full lifecycle acceptance remain pending.
