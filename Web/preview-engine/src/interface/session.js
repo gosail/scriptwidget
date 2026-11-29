@@ -22,6 +22,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     if (tag === "Fragment") return children ?? [];
     if (typeof tag === "function") return tag({...props, children});
     if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
+    if (["webview","iframe","html","script","object","embed"].includes(tag)) fail("unsupported_tag");
     const node = Object.freeze({tag, props: {...props}, children: children ?? []});
     nodes.add(node);
     return node;
@@ -51,9 +52,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
         if (item === undefined) continue;
-        if (["onClick","onChange","onInput","onSubmit","onMessage"].includes(key)) {
+        if (["onClick","onChange","onInput","onSubmit"].includes(key)) {
           if (typeof item !== "function") fail("invalid_handler");
-          const identity=JSON.stringify([path,value.tag,value.props.key??null,value.tag==="webview"?[value.props.html??null,value.props.src??null]:null,key]);
+          const identity=JSON.stringify([path,value.tag,value.props.key??null,key]);
           const existing=identities.get(identity);
           const id=existing?.id ?? "e"+(++serial);
           const first=existing?.first ?? nextRevision;
