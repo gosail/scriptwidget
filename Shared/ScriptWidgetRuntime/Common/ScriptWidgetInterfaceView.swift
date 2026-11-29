@@ -41,7 +41,55 @@ struct NativeInterfaceNode: Identifiable {
     }
     func number(_ name: String, _ fallback: Double, min: Double, max: Double) -> Double {
         let value = (props[name] as? NSNumber)?.doubleValue ?? Double(string(name)) ?? fallback
-        return value.isFinite ? Swift.min(max, Swift.max(min, value)) : fallback
+        let bounded = value.isFinite ? value : fallback
+        return Swift.min(max, Swift.max(min, bounded))
+    }
+
+    /// Only bounded, data-only style values reach the existing Widget modifiers.
+    /// In particular no image or link properties are passed to these modifiers.
+    var nativeStyleProps: [AnyHashable: Any] {
+        var result: [AnyHashable: Any] = [:]
+        func parts(_ name: String) -> [String] { string(name).split(separator: ",").map(String.init) }
+        func finite(_ text: String, _ low: Double, _ high: Double) -> Bool {
+            guard let n = Double(text) else { return false }
+            return n.isFinite && n >= low && n <= high
+        }
+        let pad = parts("padding")
+        if (pad.count == 1 || pad.count == 4) && pad.allSatisfy({ finite($0, 0, 128) }) {
+            result["padding"] = pad.joined(separator: ",")
+        } else if pad.count == 2, ["top","leading","bottom","trailing","all","horizontal","vertical"].contains(pad[0]), finite(pad[1], 0, 128) {
+            result["padding"] = pad.joined(separator: ",")
+        }
+        let frame = parts("frame")
+        let alignments = ["center","leading","trailing","top","bottom","topLeading","topTrailing","bottomLeading","bottomTrailing"]
+        let dimension: (String) -> Bool = { $0 == "max" || finite($0, 0, 10_000) }
+        if (frame.count == 1 && dimension(frame[0])) ||
+            (frame.count == 2 && dimension(frame[0]) && (dimension(frame[1]) || (frame[0] == "max" && alignments.contains(frame[1])))) ||
+            (frame.count == 3 && dimension(frame[0]) && dimension(frame[1]) && alignments.contains(frame[2])) {
+            result["frame"] = frame.joined(separator: ",")
+        }
+        let fonts = ["largeTitle","title","title2","title3","headline","subheadline","body","callout","footnote","caption","caption2"]
+        let weights = ["ultraLight","thin","light","regular","medium","semibold","bold","heavy","black"]
+        let designs = ["monospaced","rounded","serif","default"]
+        let font = parts("font")
+        if !font.isEmpty, (fonts.contains(font[0]) || finite(font[0], 6, 128)),
+           (font.count == 1 || font.count == 2 && weights.contains(font[1]) ||
+            font.count == 3 && weights.contains(font[1]) && designs.contains(font[2])) {
+            result["font"] = font.joined(separator: ",")
+        }
+        if weights.contains(string("fontWeight")) { result["fontWeight"] = string("fontWeight") }
+        if designs.contains(string("fontDesign")) { result["fontDesign"] = string("fontDesign") }
+        let foreground = string("color").isEmpty ? string("foreground") : string("color")
+        func simpleColor(_ value: String) -> Bool {
+            value.range(of: "^#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$", options: .regularExpression) != nil ||
+                ["black","white","red","green","blue","orange","yellow","gray","purple","pink","clear","primary","secondary"].contains(value)
+        }
+        if simpleColor(foreground) { result["color"] = foreground }
+        if simpleColor(string("background")) { result["background"] = string("background") }
+        let corner = props["corner"] != nil ? "corner" : "cornerRadius"
+        if props[corner] != nil { result["corner"] = number(corner, 0, min: 0, max: 128) }
+        if props["opacity"] != nil { result["opacity"] = number("opacity", 1, min: 0, max: 1) }
+        return result
     }
 
     static func decode(_ tree: Any) throws -> [NativeInterfaceNode] {
@@ -499,22 +547,29 @@ private final class NativeInterfaceModel: ObservableObject {
 @MainActor
 private struct NativeInterfaceControl: View {
     let node: NativeInterfaceNode
+    let package: ScriptWidgetPackage
     @ObservedObject var model: NativeInterfaceModel
     @State private var draft: String
     @State private var pendingSequence: Int?
     @FocusState private var focused: Bool
 
-    init(node: NativeInterfaceNode, model: NativeInterfaceModel) {
-        self.node = node; self.model = model
+    init(node: NativeInterfaceNode, package: ScriptWidgetPackage, model: NativeInterfaceModel) {
+        self.node = node; self.package = package; self.model = model
         _draft = State(initialValue: node.string("value"))
     }
 
     var body: some View {
+        let style = ScriptWidgetRuntimeElement(tagString: node.tag, props: node.nativeStyleProps, children: nil)
+        let context = ScriptWidgetElementContext(runtime: nil, debugMode: false, scriptName: package.name, scriptParameter: "", package: package)
         content
             .disabled(!model.ready || node.props["disabled"] as? Bool == true)
-            .padding(CGFloat(node.number("padding", 0, min: 0, max: 128)))
-            .frame(maxWidth: node.string("frame") == "max" ? .infinity : nil,
-                   maxHeight: node.string("frame") == "max" ? .infinity : nil)
+            .modifier(ScriptWidgetAttributeFontModifier(style))
+            .modifier(ScriptWidgetAttributeForegroundModifier(style))
+            .modifier(ScriptWidgetAttributePaddingModifier(style))
+            .modifier(ScriptWidgetAttributeFrameModifier(style))
+            .modifier(ScriptWidgetAttributeBackgroundModifier(style, context))
+            .modifier(ScriptWidgetAttributeCornerRadiusModifier(style))
+            .modifier(ScriptWidgetAttributeOpacityModifier(style))
             .onChange(of: model.frame?.revision) { _ in
                 if let pendingSequence {
                     if let ack = model.frame?.inputAckSequence, ack >= pendingSequence,
@@ -527,7 +582,8 @@ private struct NativeInterfaceControl: View {
             .onChange(of: model.completedSequence) { sequence in
                 if let pendingSequence, sequence >= pendingSequence {
                     self.pendingSequence = nil
-                    if !focused { draft = node.string("value") }
+                    if !focused || ((model.frame?.inputAckSequence ?? 0) >= pendingSequence &&
+                        node.events.values.contains(model.frame?.inputAckID ?? "")) { draft = node.string("value") }
                 }
             }
             .onChange(of: focused) { active in
@@ -536,7 +592,7 @@ private struct NativeInterfaceControl: View {
     }
 
     private func children() -> some View {
-        ForEach(node.children) { child in NativeInterfaceControl(node: child, model: model) }
+        ForEach(node.children) { child in NativeInterfaceControl(node: child, package: package, model: model) }
     }
     @ViewBuilder private var content: some View {
         switch node.tag {
@@ -545,9 +601,7 @@ private struct NativeInterfaceControl: View {
         case "zstack": ZStack { children() }
         case "scrollview", "list": ScrollView { LazyVStack(alignment: .leading) { children() } }
         case "#text": Text(node.text)
-        case "text":
-            Text(node.text).font(node.string("font") == "title" ? .title : node.string("font") == "headline" ? .headline : node.string("font") == "caption" ? .caption : .body)
-                .fontWeight(node.string("fontWeight") == "bold" ? .bold : .regular)
+        case "text": Text(node.text)
         case "button":
             Button { model.send(node, "onClick") } label: { HStack { children() } }
                 .buttonStyle(.bordered)
@@ -604,7 +658,7 @@ struct ScriptWidgetInterfaceView: View {
                     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let frame = model.frame, model.ready {
                     VStack {
-                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, model: model) }
+                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, package: package, model: model) }
                         if let notice = model.notice { Text(notice).font(.caption) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
