@@ -65,9 +65,13 @@ private struct NativeInterfaceNode: Identifiable {
                 guard let node = item as? [String: Any], let tag = node["tag"] as? String,
                       tag.range(of: "^[a-z][a-z0-9-]{0,31}$", options: .regularExpression) != nil,
                       !["webview", "iframe", "html", "script", "embed", "object"].contains(tag),
-                      let props = node["props"] as? [String: Any], let events = node["events"] as? [String: String],
+                      let props = node["props"] as? [String: Any], props.count <= 128,
+                      let events = node["events"] as? [String: String],
                       events.allSatisfy({ ["onClick", "onInput", "onChange", "onSubmit"].contains($0.key) &&
                           $0.value.range(of: "^e[0-9]+$", options: .regularExpression) != nil }) else { throw invalid() }
+                if let rawKey = props["key"] {
+                    guard (rawKey is String || rawKey is NSNumber), String(describing: rawKey).utf8.count <= 512 else { throw invalid() }
+                }
                 let key = props["key"].map { "k:" + String(describing: $0) } ?? "i:\(index)"
                 guard keys.insert(key).inserted else { throw invalid() }
                 // Length-prefix identities avoid ambiguity when a key contains separators.
@@ -140,6 +144,11 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
             throw bridgeError("[interface:identity_changed] Reopen this widget.")
         }
         try scope.validate(name: package.name)
+    }
+
+    private var operationAllowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return operation != nil
     }
 
     private func budget(_ seconds: TimeInterval) -> UUID {
@@ -280,10 +289,11 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                     })(Object.getPrototypeOf(async function(){}).constructor, eval)
                     """#)
                 context.evaluateScript("delete globalThis.__nativeStorage;")
-                ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession)
+                ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession,
+                                                   operationAllowed: { [weak self] in self?.operationAllowed == true })
                 context.evaluateScript(core)
                 let sendFrame: @convention(block) (String) -> Void = { [weak self] json in
-                    guard let self, self.state.executionSession.isActive else { return }
+                    guard let self, self.operationAllowed, self.state.executionSession.isActive else { return }
                     do {
                         try self.validateOwner()
                         self.publish(try NativeInterfaceFrame(json))
@@ -340,7 +350,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     private func invoke(_ method: String, argsJSON: String) -> String {
         do {
             try validateOwner()
-            guard methods.contains(method), argsJSON.utf8.count <= 512 * 1024,
+            guard operationAllowed, methods.contains(method), argsJSON.utf8.count <= 512 * 1024,
                   let data = argsJSON.data(using: .utf8) else { throw bridgeError("[interface:bridge_denied]") }
             let args = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
             let value: Any
