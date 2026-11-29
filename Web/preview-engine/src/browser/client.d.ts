@@ -34,7 +34,8 @@ export interface PreviewSandbox {
 export function createPreviewSandbox(options: {
   sandboxDocument?: string;
   sandboxURL?: string;
-  assetBaseURL: URL | string;
+  assetBaseURL?: URL | string;
+  assetTexts?: { babel: string; supportScripts: Record<string,string> };
   container?: HTMLElement;
   onLog?: (level: string, message: string) => void;
   startupTimeoutMilliseconds?: number;

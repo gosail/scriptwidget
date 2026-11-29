@@ -46,7 +46,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
         if (item === undefined) continue;
-        if (["onClick","onChange","onInput","onSubmit"].includes(key)) {
+        if (["onClick","onChange","onInput","onSubmit","onMessage"].includes(key)) {
           if (typeof item !== "function") fail("invalid_handler");
           const identity=JSON.stringify([path,value.tag,key]);
           const existing=identities.get(identity);

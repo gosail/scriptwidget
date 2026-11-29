@@ -8,7 +8,7 @@ import { runtimeContract } from "../contract.js";
 /// strict Content-Security-Policy: a `srcdoc` frame inherits the parent's
 /// policy, a URL-loaded sandboxed frame does not. `sandboxDocument` (srcdoc)
 /// suits pages without a CSP.
-export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL, container = document.body, onLog = () => {}, startupTimeoutMilliseconds = 30000, blockedFrameMilliseconds = 4000 }) {
+export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL, assetTexts, container = document.body, onLog = () => {}, startupTimeoutMilliseconds = 30000, blockedFrameMilliseconds = 4000 }) {
   const iframe = document.createElement("iframe");
   iframe.setAttribute("sandbox", "allow-scripts");
   iframe.setAttribute("aria-hidden", "true");
@@ -32,7 +32,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
     if (!response.ok) throw new Error(`Unable to load ${name}`);
     return response.text();
   };
-  const assets = Promise.all(["core.js", "util.js", "moment.min.js"].map(loadText))
+  const assets = assetTexts ? Promise.resolve(assetTexts) : Promise.all(["core.js", "util.js", "moment.min.js"].map(loadText))
     .then(([babel, util, moment]) => ({ babel, supportScripts: { "util.js": util, "moment.min.js": moment } }));
 
   // The frame says hello as soon as its script runs. A frame that loads but

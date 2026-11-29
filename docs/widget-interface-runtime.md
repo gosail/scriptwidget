@@ -52,3 +52,5 @@ Mobile default: content fills the available host window (not forced removal of O
 - Fixed actual bundled Babel JSX factory compatibility (ScriptWidget.createElement, variadic children and Fragment). Verified the repository's 2.8 MB Babel 7.17.6 bundle from its Git blob with real JSX transformation, persistent counter callbacks, function components, fragments and startup failure. Full Node runner and browser builds remain outstanding.
 
 - P0-13: compile only canonical package-local shared JS/JSX modules under bounded import budgets; app/widget entries cannot import themselves. The preview Worker reuses classic synchronous script loading, with per-session import de-duplication. Real Babel import compilation and dispatch tested; actual browser importScripts integration pending.
+
+- Added a generated app-only offline native host page, package-local embedded WebView adapter and inbound WebView message events. The adapter requires a native navigation delegate denying remote navigation and popups; it is not enabled in public Web Studio. Generated source syntax validated; native hosting and browser security tests remain pending.

@@ -3,7 +3,7 @@
 export function createInterfaceRenderer({root, dispatch, document:doc=root?.ownerDocument, createWebView, onError=()=>{}}) {
   if(!root||!doc||typeof dispatch!=="function")throw new TypeError("Missing renderer adapter");
   const tags={vstack:"div",hstack:"div",zstack:"div",scrollview:"div",list:"div",text:"span",button:"button",textfield:"input",textarea:"textarea",checkbox:"input",toggle:"input",slider:"input",select:"select",option:"option",spacer:"div",divider:"hr",form:"form",webview:"div"};
-  const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit"};
+  const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit",onMessage:"message"};
   const voidTags=new Set(["textfield","checkbox","toggle","slider","divider"]);
   let revision=0,disposed=false,records=[];
   const handles=new Set();
@@ -74,7 +74,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       else if(["textfield","textarea","select"].includes(tag))value=el.value;
       Promise.resolve(dispatch({revision,id:record.events[kind],kind,value})).catch(onError);
     }
-    for(const [kind,name] of Object.entries(eventNames))el.addEventListener(name,event=>emit(kind,event));
+    for(const [kind,name] of Object.entries(eventNames))if(kind!=="onMessage")el.addEventListener(name,event=>emit(kind,event));
     if(tag==="form")el.addEventListener("submit",e=>e.preventDefault());
     if(tag==="textfield"||tag==="textarea"){
       el.addEventListener("compositionstart",()=>{record.composing=true});
@@ -92,7 +92,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       if(record.tag==="#text"){if(record.el.textContent!==v)record.el.textContent=v;continue}
       const fresh=!record.initialized;configure(record,v);
       if(record.tag==="webview"){
-        if(fresh){record.handle=createWebView({container:record.el,html:record.props.html,src:record.props.src});if(!record.handle||typeof record.handle.close!=="function")throw Error("[interface:invalid_webview_adapter]");handles.add(record.handle)}
+        if(fresh){record.handle=createWebView({container:record.el,html:record.props.html,src:record.props.src,onMessage:value=>{if(!disposed&&record.events.onMessage)Promise.resolve(dispatch({revision,id:record.events.onMessage,kind:"onMessage",value})).catch(onError)}});if(!record.handle||typeof record.handle.close!=="function")throw Error("[interface:invalid_webview_adapter]");handles.add(record.handle)}
       }else if(!voidTags.has(record.tag)){
         record.children=reconcile(record.el,record.children,v.children??[],record.tag==="zstack");
         if(record.tag==="select"&&typeof record.props.value==="string"&&record.el.value!==record.props.value)record.el.value=record.props.value;
