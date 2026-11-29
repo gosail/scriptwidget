@@ -7,8 +7,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   const allowed = new Set(methods);
   const lifecycle = new Map();
   const nodes = new WeakSet();
+  const pendingRequests = new Set();
   let inputAck=null;
-  let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, requests = 0, closed = false, active = true, queue = Promise.resolve();
+  let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];
   const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext"];
@@ -119,21 +120,32 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     if (!active || typeof method !== "string" || !allowed.has(method)) fail("bridge_denied");
     const data = copyJSON(args);
     // The host adapter independently validates owner, grants, session, and method.
-    if(requests>=16)fail("bridge_busy");
-    const generation=epoch;requests++;
+    if(pendingRequests.size>=16)fail("bridge_busy");
+    const generation=epoch;
+    let rejectCancellation;
+    const cancellation=new Promise((_,reject)=>{rejectCancellation=reject});
+    const request={cancel:()=>rejectCancellation(new Error("[interface:cancelled]"))};
+    pendingRequests.add(request);
     try {
-      const result=await invoke(method,data);
+      // Race cancellation independently of the host: a stuck or non-cooperative
+      // adapter cannot retain a request slot or deliver a late result.
+      const work=new Promise((resolve,reject)=>{try{resolve(invoke(method,data))}catch(error){reject(error)}});
+      const result=await Promise.race([work,cancellation]);
       requireOpen();
       if(!active || generation!==epoch || !allowed.has(method))fail("bridge_stale");
       return copyJSON(result ?? null);
-    } finally {requests--}
+    } finally {pendingRequests.delete(request)}
   }
-  function pause() { if (!closed && active) { active=false; epoch++; emit("pause"); } }
+  function cancelRequests(){
+    for(const request of pendingRequests)request.cancel();
+    pendingRequests.clear();
+  }
+  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); emit("pause"); } }
   function resume() { if (!closed && !active) { active=true; emit("resume"); } }
   let closing=null;
   function close() {
     if (closed) return closing;
-    closed=true; active=false; epoch++; handlers.clear(); identities.clear();
+    closed=true; active=false; epoch++; cancelRequests(); handlers.clear(); identities.clear();
     closing=emit("close"); lifecycle.clear(); allowed.clear();
     return closing;
   }
@@ -151,7 +163,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   }
   const $ui = Object.freeze({getParams:()=>currentRoute.params, getPath:()=>currentRoute.path, on, request,
     isAvailable:(method)=>!closed&&active&&(method===undefined||localMethods.includes(method)||allowed.has(method)),
-    capabilities:()=>Object.freeze(closed?[]:[...new Set([...localMethods,...allowed])]),
+    capabilities:()=>Object.freeze(closed||!active?[]:[...new Set([...localMethods,...allowed])]),
     close:()=>request("ui.close"),
     reloadWidget:()=>request("ui.reloadWidget"),
     navigate, back, open:navigate,
@@ -164,21 +176,42 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
 }
 
 export function copyJSON(value) {
-  let count=0;
+  let count=0, bytes=0;
   const seen=new Set();
+  function charge(text){
+    // Count UTF-8 bytes of the JSON representation without allocating a
+    // second potentially huge byte array. Reject during traversal.
+    for(const character of text){
+      const code=character.codePointAt(0);
+      bytes+=code<=0x7f?1:code<=0x7ff?2:code<=0xffff?3:4;
+      if(bytes>512*1024)throw new Error("[interface:payload_limit]");
+    }
+  }
   function copy(v,depth) {
     if (++count>4096 || depth>24) throw new Error("[interface:payload_limit]");
-    if (v===null || typeof v==="boolean" || typeof v==="number" && Number.isFinite(v)) return v;
-    if(typeof v==="string"){if(v.length>262144)throw new Error("[interface:payload_limit]");return v}
+    if (v===null || typeof v==="boolean" || typeof v==="number" && Number.isFinite(v)){charge(JSON.stringify(v));return v}
+    if(typeof v==="string"){if(v.length>262144)throw new Error("[interface:payload_limit]");charge(JSON.stringify(v));return v}
     if(!v || typeof v!=="object" || seen.has(v)) throw new Error("[interface:invalid_payload]");
     seen.add(v);
     let out;
-    if(Array.isArray(v)) out=v.map(x=>copy(x,depth+1));
-    else {
+    charge("[]");
+    if(Array.isArray(v)){
+      if(v.length>4096 || Object.keys(v).length!==v.length)throw new Error("[interface:invalid_payload]");
+      out=[];
+      for(let i=0;i<v.length;i++){
+        const desc=Object.getOwnPropertyDescriptor(v,String(i));
+        if(!desc || !("value" in desc))throw new Error("[interface:invalid_payload]");
+        if(i)charge(",");
+        out.push(copy(desc.value,depth+1));
+      }
+    }else {
       if(![Object.prototype,null].includes(Object.getPrototypeOf(v))) throw new Error("[interface:invalid_payload]");
       out=Object.create(null);
+      let first=true;
       for(const key of Object.keys(v)){
         if(["__proto__","constructor","prototype"].includes(key))throw new Error("[interface:invalid_payload]");
+        if(!first)charge(",");first=false;
+        charge(JSON.stringify(key));charge(":");
         const desc=Object.getOwnPropertyDescriptor(v,key);
         if(!desc || !("value" in desc))throw new Error("[interface:invalid_payload]");
         out[key]=copy(desc.value,depth+1);
