@@ -5,8 +5,7 @@ import { executionFiles, type Project } from "@/project.ts";
 import { createInterfaceRenderer } from "../../../preview-engine/src/interface/renderer.js";
 import type { InterfacePreviewHandle } from "../../../preview-engine/src/browser/client.js";
 
-/// This preview deliberately does not grant device APIs. WebView content is
-/// not enabled until the dedicated child sandbox/resource policy is in place.
+/// Browser-only preview of the shared native JSX contract. No device APIs are granted.
 export function InterfacePreview({project}: {project: Project}) {
   const root=useRef<HTMLDivElement>(null);
   const [attempt,setAttempt]=useState(0);
@@ -51,7 +50,7 @@ export function InterfacePreview({project}: {project: Project}) {
       <strong className="text-sm">Interface preview</strong>
       <Button size="sm" variant="outline" onClick={()=>setAttempt(n=>n+1)}>Restart</Button>
     </div>
-    <p className="text-xs text-muted-foreground">Interactive JSX preview. Device APIs and embedded WebView content are not available in this experimental preview.</p>
+    <p className="text-xs text-muted-foreground">Interactive JSX preview. Real device APIs are unavailable in the browser.</p>
     {status==="starting"&&<p role="status" className="text-xs">Starting interface…</p>}
     {status==="failed"&&<p role="alert" className="text-sm text-destructive">{problem}</p>}
     <div ref={root} inert={status!=="ready"} className="min-h-72 flex flex-col overflow-auto rounded-lg border bg-card p-2" />
