@@ -1,0 +1,12 @@
+import type { InterfaceFrame } from "../browser/client.js";
+export interface InterfaceRenderer {
+  render(frame: InterfaceFrame): boolean;
+  close(): void;
+}
+export function createInterfaceRenderer(options: {
+  root: HTMLElement;
+  document?: Document;
+  dispatch(event: { revision: number; id: string; kind: string; value?: unknown }): Promise<boolean> | boolean;
+  createWebView?(options: { container: HTMLElement; html?: string; src?: string }): { close(): void };
+  onError?(error: unknown): void;
+}): InterfaceRenderer;

@@ -96,9 +96,9 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         }, "*");
       });
     },
-    async openInterface({files, route, onFrame, onError = () => {}}) {
+    async openInterface({files, route, onFrame, onError = () => {}, signal}) {
       await ready;
-      if(destroyed)throw new Error("Preview sandbox closed");
+      if(destroyed||signal?.aborted)throw new Error("Preview sandbox closed");
       if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
       liveInterface?.close();
       const id = `ui-${++sequence}`;
@@ -110,12 +110,13 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       const send=message=>iframe.contentWindow?.postMessage({...message,id},"*");
       function close(reason="Interface preview closed"){
         if(closed)return;
-        closed=true;clearTimeout(timer);
+        closed=true;clearTimeout(timer);signal?.removeEventListener("abort",abort);
         try{send({type:"interface-close"})}catch{}
         if(!started)rejectStarted(new Error(reason));
         for(const {resolve,timeout} of events.values()){clearTimeout(timeout);resolve(false)}
         events.clear();waiting.length=0;inFlight=null;if(liveInterface?.id===id)liveInterface=null;
       }
+      const abort=()=>close("Interface preview cancelled");
       function fail(reason){if(!closed){close(reason);onError(reason)}}
       function pump(){
         if(closed||!started||inFlight!==null||!waiting.length)return;
@@ -151,6 +152,8 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         }
       };
       liveInterface=handle;
+      signal?.addEventListener("abort",abort,{once:true});
+      if(signal?.aborted){abort();return startedPromise}
       timer=setTimeout(()=>fail("Interface preview did not start."),40000);
       try{send({type:"interface-open",files,route})}catch{fail("Interface preview could not be sent.")}
       return startedPromise;

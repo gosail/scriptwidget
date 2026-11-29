@@ -24,12 +24,13 @@ export function NewFileDialog({ open, onOpenChange, files, onCreate }: { open: b
         <form onSubmit={submit} className="flex flex-col gap-4">
           <DialogHeader>
             <DialogTitle>New file</DialogTitle>
-            <DialogDescription>Add a module or data file to the package. Use / for folders.</DialogDescription>
+            <DialogDescription>Add a module, data file, or optional interface. Use / for folders.</DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-2">
             <Label htmlFor="new-file-path">Path</Label>
             <Input id="new-file-path" value={path} autoFocus autoComplete="off" spellCheck={false} aria-invalid={problem !== null}
               aria-describedby={problem ? "new-file-problem" : undefined} onChange={(event) => { setPath(event.target.value); setProblem(null); }} />
+            {!Object.hasOwn(files, "app.jsx") && <Button type="button" size="sm" variant="outline" onClick={() => { setPath("app.jsx"); setProblem(null); }}>Use app.jsx for an interactive interface</Button>}
             {problem && <p id="new-file-problem" className="text-xs text-destructive">{problem}</p>}
           </div>
           <DialogFooter>

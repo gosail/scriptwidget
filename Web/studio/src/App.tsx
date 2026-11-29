@@ -225,6 +225,7 @@ export function App({ colorScheme }: { colorScheme: "light" | "dark" }) {
             : project.tutorialCloudExample ? () => document.getElementById("tutorial-cloud-heading")?.focus() : undefined} />
         <PreviewPane
           project={project}
+          interfaceSelected={path === "app.jsx" && report.manifest?.interface?.entry === "app.jsx"}
           className="max-[1100px]:col-span-full max-[1100px]:border-t max-[720px]:-order-1 max-[720px]:border-t-0"
           settings={effective} families={families} onSettings={changeSettings} preview={preview} report={report}
           appearancePreference={appearancePreference} onAppearancePreference={(value) => { setAppearancePreference(value); preferences.write("appearance", value); }}

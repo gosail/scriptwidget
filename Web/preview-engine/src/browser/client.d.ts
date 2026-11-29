@@ -26,6 +26,7 @@ export interface PreviewSandbox {
     route?: { path?: string; params?: Record<string, string | number | boolean | null> };
     onFrame(frame: InterfaceFrame): void;
     onError?(message: string): void;
+    signal?: AbortSignal;
   }): Promise<InterfacePreviewHandle>;
   destroy(): void;
 }

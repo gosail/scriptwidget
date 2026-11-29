@@ -46,3 +46,5 @@ Mobile default: content fills the available host window (not forced removal of O
 - Browser client buffers up to 64 ordered actions instead of silently rejecting every input while busy. Normal close sends a cooperative close request before a 350 ms hard termination; error exits remain immediate. Renderer failures close partially mounted WebViews. Real browser and native integration are not yet verified.
 
 - P0 package changes: strict optional `interface` field, canonical root app.jsx, coordinated Swift/shared JS/Android asset, Web Studio file creation/deletion opt-in, HTML/CSS archive text handling. Native builds, Gallery and full archive tests not yet run.
+
+- Web Studio now selects the interactive JSX preview when editing enabled app.jsx, retains the original widget preview for other files, and offers an app.jsx shortcut in New File. Pending launches can be aborted on switching files/projects. Browser WebView content remains explicitly unavailable pending a safe child sandbox. TypeScript/browser build not yet verified.
