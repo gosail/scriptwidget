@@ -33,7 +33,8 @@ test("interface coalesces adjacent inputs, cancels queued actions on pause, and 
     assert.equal(dispatched()[2].event.kind,"onSubmit");
     handle.pause();
     assert.equal(await later,false);
-    finish(dispatched()[2],false);assert.equal(await barrier,false);
+    // Even an accepted result racing with pause belongs to the previous epoch.
+    finish(dispatched()[2],true);assert.equal(await barrier,false);
     assert.equal(await handle.dispatch(event("onClick")),false);
     handle.resume();assert.equal(dispatched().length,3);
     const resumed=handle.dispatch(event("onClick"));
