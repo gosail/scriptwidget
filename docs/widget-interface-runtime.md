@@ -50,3 +50,5 @@ Mobile default: content fills the available host window (not forced removal of O
 - Web Studio now selects the interactive JSX preview when editing enabled app.jsx, retains the original widget preview for other files, and offers an app.jsx shortcut in New File. Pending launches can be aborted on switching files/projects. Browser WebView content remains explicitly unavailable pending a safe child sandbox. TypeScript/browser build not yet verified.
 
 - Fixed actual bundled Babel JSX factory compatibility (ScriptWidget.createElement, variadic children and Fragment). Verified the repository's 2.8 MB Babel 7.17.6 bundle from its Git blob with real JSX transformation, persistent counter callbacks, function components, fragments and startup failure. Full Node runner and browser builds remain outstanding.
+
+- P0-13: compile only canonical package-local shared JS/JSX modules under bounded import budgets; app/widget entries cannot import themselves. The preview Worker reuses classic synchronous script loading, with per-session import de-duplication. Real Babel import compilation and dispatch tested; actual browser importScripts integration pending.

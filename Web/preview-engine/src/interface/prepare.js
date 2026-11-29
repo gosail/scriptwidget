@@ -3,6 +3,7 @@ import { validateInterface } from "./contract.js";
 import { normalizePackagePath } from "../packageFiles.js";
 import { decodeManifest, validateManifest } from "../package/manifest.js";
 import { compilePackageEntry } from "../compiler.js";
+import { utf8ByteLength } from "../contract.js";
 
 export function prepareInterface(compiler, files) {
   const error = (code, message) => ({ok:false,error:{kind:"scriptError",code,message}});
@@ -27,5 +28,15 @@ export function prepareInterface(compiler, files) {
   if(typeof files[config.entry]!=="string")return error("invalid_interface","app.jsx must contain text.");
   const result=compilePackageEntry(compiler,files[config.entry]);
   if(!result.ok)return {ok:false,error:{kind:result.kind,message:result.message}};
-  return {ok:true,code:result.code,interface:config,manifest:decoded.manifest};
+  const imports=Object.create(null);
+  let count=0,bytes=0;
+  const main=normalizePackagePath(decoded.manifest.entry);
+  for(const path of paths){
+    if(path===main||path===config.entry||! /\.(jsx?|mjs)$/i.test(path)||typeof files[path]!=="string")continue;
+    if(++count>128||(bytes+=utf8ByteLength(files[path]))>4*1024*1024)return error("import_limit","Interface module source exceeds the package budget.");
+    const compiled=compilePackageEntry(compiler,files[path],{wrap:false});
+    if(compiled.ok&&(bytes+=utf8ByteLength(compiled.code))>8*1024*1024)return error("import_limit","Interface compiled modules exceed the package budget.");
+    imports[path]=compiled.ok?{ok:true,code:compiled.code}:{ok:false,message:compiled.message};
+  }
+  return {ok:true,code:result.code,interface:config,manifest:decoded.manifest,imports};
 }

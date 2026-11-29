@@ -1,13 +1,24 @@
 // Same-realm session launcher. The host must impose an isolated realm,
 // execution deadlines and termination; never evaluate untrusted code in the UI.
 import { createInterfaceSession } from "./session.js";
+import { normalizePackagePath } from "../packageFiles.js";
 
-export async function launchInterface({prepared, route, evaluate, publish, invoke, methods=[], onError=()=>{}}) {
+export async function launchInterface({prepared, route, evaluate, evaluateImport, publish, invoke, methods=[], onError=()=>{}}) {
   if(!prepared?.ok || typeof prepared.code!=="string" || prepared.interface?.entry!=="app.jsx")throw Error("[interface:invalid_prepared]");
   if(typeof evaluate!=="function" || typeof publish!=="function")throw new TypeError("An isolated evaluator and renderer are required");
   let count=0, launchError=null;
   const session=createInterfaceSession({route,invoke,methods,onError,publish:frame=>{publish(frame);count++}});
-  const globals=Object.freeze({...session.globals,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const loaded=new Set(), loading=new Set();
+  const $import=relative=>{
+    const path=normalizePackagePath(relative);
+    const module=path===null?null:prepared.imports?.[path];
+    if(path===null||!module?.ok||typeof evaluateImport!=="function")return false;
+    if(loaded.has(path))return true;
+    if(loading.has(path))throw Error("[interface:cyclic_import]");
+    loading.add(path);
+    try{evaluateImport(module.code);loaded.add(path);return true}finally{loading.delete(path)}
+  };
+  const globals=Object.freeze({...session.globals,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   try {
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(launchError!==null)throw Error("[interface:script_error] "+launchError);

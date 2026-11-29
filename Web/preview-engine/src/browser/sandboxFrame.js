@@ -159,7 +159,7 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
           reply({type:"interface-event-result",id:current.id,eventID:value.id,accepted:value.accepted===true});
         }else if(value.type==="error")closeInterface("Interface execution failed.",true);
       };
-      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface},route:message.route});
+      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports},route:message.route});
     }catch{if(live===current)closeInterface("Interface preview failed.",true)}
   }
   function handleInterface(message) {
