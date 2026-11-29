@@ -12,13 +12,14 @@ export function interfaceWorkerBootstrap(launch, scope=self) {
     const url=createURL(new BlobNative([code],{type:"text/javascript"}));
     try{load(url)}finally{revokeURL(url)}
   }
-  let session=null, started=false, closed=false, rpcSequence=0;
+  let session=null, started=false, closed=false, paused=false, rpcSequence=0;
   const pendingRPC=new Map();
   function cancelRPC(){for(const {reject} of pendingRPC.values())reject(Error("[interface:cancelled]"));pendingRPC.clear()}
   const send=value=>post(JSON.stringify(value));
   const fail=error=>{if(!closed){closed=true;cancelRPC();session?.close();send({type:"error",message:String(error?.message??"Interface execution failed.").slice(0,512)})}};
   function invoke(method,args){
-    if(closed||pendingRPC.size>=16)return Promise.reject(Error("[interface:bridge_busy]"));
+    if(closed||paused)return Promise.reject(Error("[interface:cancelled]"));
+    if(pendingRPC.size>=16)return Promise.reject(Error("[interface:bridge_busy]"));
     const id="rpc-"+(++rpcSequence);
     return new Promise((resolve,reject)=>{pendingRPC.set(id,{resolve,reject});try{send({type:"rpc",id,method,args})}catch(error){pendingRPC.delete(id);reject(error)}});
   }
@@ -32,8 +33,13 @@ export function interfaceWorkerBootstrap(launch, scope=self) {
       pendingRPC.delete(m.id);if(m.ok===true)item.resolve(m.value??null);else item.reject(Error(String(m.error??"[interface:bridge_error]").slice(0,512)));
       return;
     }
-    if(m.type==="pause"){cancelRPC();session?.pause();return}
-    if(m.type==="resume"){session?.resume();return}
+    if(m.type==="close"){
+      closed=true;cancelRPC();
+      try{await session?.close()}finally{send({type:"closed"})}
+      return;
+    }
+    if(m.type==="pause"){if(!paused){paused=true;session?.pause();cancelRPC()}return}
+    if(m.type==="resume"){if(paused){paused=false;session?.resume()}return}
     if(m.type==="start"&&!started){
       started=true;
       // Defense in depth; the opaque frame and CSP are the browser boundary.
@@ -49,16 +55,17 @@ export function interfaceWorkerBootstrap(launch, scope=self) {
             return new AsyncFunction(...Object.keys(globals),code)(...Object.values(globals));
           },
           evaluateImport:load?evaluateClassic:undefined,
-          publish:frame=>send({type:"frame",frame}),methods:Array.isArray(m.methods)?m.methods:[],
+          publish:frame=>{if(!closed)send({type:"frame",frame})},methods:Array.isArray(m.methods)?m.methods:[],
           invoke,onError:fail});
-        if(!closed)send({type:"ready"});
+        if(closed){await session.close();return}
+        if(paused)session.pause();
+        send({type:"ready"});
       }catch(error){fail(error)}
       return;
     }
     if(!session)return;
     if(m.type==="event"&&typeof m.id==="string"){
-      try{send({type:"event-result",id:m.id,accepted:await session.dispatch(m.event)})}catch{fail()}
+      try{const accepted=!paused&&await session.dispatch(m.event);if(!closed)send({type:"event-result",id:m.id,accepted})}catch(error){fail(error)}
     }
-    if(m.type==="close"){closed=true;cancelRPC();await session.close();send({type:"closed"})}
   });
 }
