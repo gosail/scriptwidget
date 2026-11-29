@@ -45,3 +45,32 @@ test("interface coalesces adjacent inputs, cancels queued actions on pause, and 
     if(previousDocument===undefined)delete globalThis.document;else globalThis.document=previousDocument;
   }
 });
+
+test("sandbox pauses a not-yet-started interface and does not send open until resume",async()=>{
+  const previousWindow=globalThis.window,previousDocument=globalThis.document;
+  const sent=[];let listener;
+  const iframe={setAttribute(){},style:{},addEventListener(){},remove(){},contentWindow:{postMessage(m){sent.push(m)}}};
+  globalThis.document={createElement:()=>iframe,body:{appendChild(){}}};
+  globalThis.window={addEventListener(_,fn){listener=fn},removeEventListener(){}};
+  let sandbox;
+  try{
+    sandbox=createPreviewSandbox({assetTexts:{},container:document.body});
+    sandbox.pauseInterface();
+    const opening=sandbox.openInterface({files:{},onFrame(){}});
+    const receive=data=>listener({source:iframe.contentWindow,origin:"null",data});
+    receive({type:"ready"});await Promise.resolve();
+    assert.equal(sent.some(m=>m.type==="interface-open"),false);
+    sandbox.resumeInterface();
+    const id=sent.find(m=>m.type==="interface-open").id;
+    sandbox.pauseInterface();
+    assert.equal(sent.at(-1).type,"interface-pause");
+    receive({type:"interface-ready",id});const handle=await opening;
+    assert.equal(await handle.dispatch({revision:1,id:"e1",kind:"onClick"}),false);
+    sandbox.resumeInterface();assert.equal(sent.at(-1).type,"interface-resume");
+    handle.close();
+  }finally{
+    sandbox?.destroy();
+    if(previousWindow===undefined)delete globalThis.window;else globalThis.window=previousWindow;
+    if(previousDocument===undefined)delete globalThis.document;else globalThis.document=previousDocument;
+  }
+});
