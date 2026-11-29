@@ -1,0 +1,32 @@
+# Widget interface runtime — PR 1 (work in progress)
+
+## Product contract
+
+Keep the Widgets library, existing editor, previews and existing main.jsx behavior. The only optional interface entry is root-level app.jsx. Other HTML, CSS and JS are resources, never alternative entry points. Creating/enabling the entry in Studio will update widget.json automatically. Mere presence of an old app.jsx must not opt a package in.
+
+Proposed additive manifest: `"interface": {"entry":"app.jsx","presentation":"auto"}`. This field is not yet accepted by installed manifest readers; coordinate schema, Swift, shared JS, Android, Windows, Linux, editor, archives, Gallery, generated assets and runtime availability before enabling it.
+
+Default tap: dispatch the existing explicit hit target first (button, toggle, link or action); otherwise route to the installed owner's interface if enabled; otherwise preserve legacy behavior. Use host-owned installation identity, not a display name or a caller-provided manifest ID. Revalidate installation, version, permission and enabled entry on receipt. Never treat a URL as authorization. No route launch from background rendering.
+
+## Initial implementation
+
+- `Web/preview-engine/src/interface/contract.js`: pure opt-in validation, bounded scalar launch params, URL encoding/decoding and explicit-action-first routing decision.
+- `Web/preview-engine/test/interfaceContract.test.js`: contract tests.
+- No production runtime, manifest reader, or UI is wired yet. This first commit does not change installed widget behavior.
+
+## PR scope / acceptance (unchecked until verified)
+
+- [ ] Add coordinated manifest schema, typed declarations, strict validators, package import/export and editor auto-configuration.
+- [ ] Persistent app.jsx execution with existing JSX conventions, responsive DOM renderer, state/events and lifecycle.
+- [ ] Optional webview component for inline HTML/local resources; isolated content, restricted navigation and no implicit native privilege.
+- [ ] Typed, allowlisted asynchronous bridge to existing storage/file/network capabilities; owner-scoped grants and revocation, no arbitrary native invocation.
+- [ ] Default taps and explicit route parameters; preserve links, actionID, onClick, toggle and legacy package behavior; respect WidgetKit size constraints.
+- [ ] iOS/iPadOS WKWebView fullscreen with host-controlled recovery/exit; macOS WKWebView resizable window and optional fullscreen.
+- [ ] Android WebView, Windows WebView2; Linux GPUI-compatible WebView integration (evaluate WebKitGTK or isolated window and dependency/Wayland support).
+- [ ] Web Studio sandboxed preview with simulated APIs only.
+- [ ] Runtime errors, process termination, orientation, dark mode, accessibility, desktop resize and secure close; lazy WebView creation outside widget extensions.
+- [ ] Existing package compatibility, UI/route regression, cross-owner and malicious content tests, build and real-device acceptance per platform.
+- [ ] Docs, API catalog, platform matrix, AI Skills and a shared example package; benchmark size, cold launch and memory.
+- [ ] No SQLite, calendar expansion, full Git/SSH or unrelated redesign in this PR.
+
+Mobile default: content fills the available host window (not forced removal of OS safe areas). Desktop default: resizable window; user may request fullscreen. No mandatory close chrome, but host-controlled exit must remain accessible. Public distribution must separately review platform policy and native-API permission requirements.
