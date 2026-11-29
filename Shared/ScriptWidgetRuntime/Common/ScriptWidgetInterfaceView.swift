@@ -26,7 +26,7 @@ enum ScriptWidgetInterfacePackage {
 }
 
 /// Data-only frames. No JSValue or engine context is retained by SwiftUI.
-private struct NativeInterfaceNode: Identifiable {
+struct NativeInterfaceNode: Identifiable {
     let id: String
     let tag: String
     let props: [String: Any]
@@ -87,9 +87,11 @@ private struct NativeInterfaceNode: Identifiable {
     }
 }
 
-private struct NativeInterfaceFrame {
+struct NativeInterfaceFrame {
     let revision: Int
     let nodes: [NativeInterfaceNode]
+    let inputAckID: String?
+    let inputAckSequence: Int?
     init(_ json: String) throws {
         guard json.utf8.count <= 512 * 1024,
               let data = json.data(using: .utf8),
@@ -97,6 +99,10 @@ private struct NativeInterfaceFrame {
               let revision = frame["revision"] as? Int, revision > 0,
               let tree = frame["tree"] else { throw NativeInterfaceNode.invalid() }
         self.revision = revision
+        if let ack = frame["inputAck"] as? [String: Any], let id = ack["id"] as? String,
+           let sequence = ack["sequence"] as? Int, sequence > 0 {
+            inputAckID = id; inputAckSequence = sequence
+        } else { inputAckID = nil; inputAckSequence = nil }
         nodes = try NativeInterfaceNode.decode(tree)
     }
 }
@@ -420,7 +426,9 @@ private final class NativeInterfaceModel: ObservableObject {
     private var engine: NativeInterfaceEngine?
     private var generation = UUID()
     private var busy = false
-    private struct Event { let id: String; let kind: String; let json: String }
+    private struct Event { let id: String; let kind: String; let json: String; let sequence: Int? }
+    private var nextSequence = 0
+    @Published private(set) var completedSequence = 0
     private var waiting: [Event] = []
 
     func start(package: ScriptWidgetPackage, route: [String: Any], onClose: @escaping () -> Void) {
@@ -456,17 +464,23 @@ private final class NativeInterfaceModel: ObservableObject {
 
     func stop() {
         generation = UUID(); ready = false; busy = false
-        waiting.removeAll(); frame = nil
+        waiting.removeAll(); frame = nil; nextSequence = 0; completedSequence = 0
         engine?.stop(); engine = nil
     }
-    func send(_ node: NativeInterfaceNode, _ kind: String, _ value: Any = NSNull()) {
-        guard ready, let frame, let id = node.events[kind],
-              let bytes = try? JSONSerialization.data(withJSONObject: ["revision": frame.revision, "id": id, "kind": kind, "value": value]),
-              bytes.count <= 64 * 1024, let json = String(data: bytes, encoding: .utf8) else { return }
+    @discardableResult
+    func send(_ node: NativeInterfaceNode, _ kind: String, _ value: Any = NSNull(), input: Bool = false) -> Int? {
+        guard ready, let frame, let id = node.events[kind] else { return nil }
+        var payload: [String: Any] = ["revision": frame.revision, "id": id, "kind": kind, "value": value]
+        let sequence: Int?
+        if input { nextSequence += 1; sequence = nextSequence; payload["inputSequence"] = nextSequence }
+        else { sequence = nil }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: payload),
+              bytes.count <= 64 * 1024, let json = String(data: bytes, encoding: .utf8) else { return nil }
         if kind == "onInput", waiting.last?.kind == kind, waiting.last?.id == id { waiting.removeLast() }
-        guard waiting.count < 64 else { notice = "Interface input queue is full. Try again."; return }
-        waiting.append(Event(id: id, kind: kind, json: json))
+        guard waiting.count < 64 else { notice = "Interface input queue is full. Try again."; return nil }
+        waiting.append(Event(id: id, kind: kind, json: json, sequence: sequence))
         pump()
+        return sequence
     }
     private func pump() {
         guard !busy, ready, let engine, !waiting.isEmpty else { return }
@@ -475,16 +489,19 @@ private final class NativeInterfaceModel: ObservableObject {
         engine.dispatch(event.json) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
+                if let sequence = event.sequence { self.completedSequence = max(self.completedSequence, sequence) }
                 self.busy = false; self.pump()
             }
         }
     }
 }
 
+@MainActor
 private struct NativeInterfaceControl: View {
     let node: NativeInterfaceNode
     @ObservedObject var model: NativeInterfaceModel
     @State private var draft: String
+    @State private var pendingSequence: Int?
     @FocusState private var focused: Bool
 
     init(node: NativeInterfaceNode, model: NativeInterfaceModel) {
@@ -498,7 +515,24 @@ private struct NativeInterfaceControl: View {
             .padding(CGFloat(node.number("padding", 0, min: 0, max: 128)))
             .frame(maxWidth: node.string("frame") == "max" ? .infinity : nil,
                    maxHeight: node.string("frame") == "max" ? .infinity : nil)
-            .onChange(of: node.string("value")) { value in if !focused { draft = value } }
+            .onChange(of: model.frame?.revision) { _ in
+                if let pendingSequence {
+                    if let ack = model.frame?.inputAckSequence, ack >= pendingSequence,
+                       let id = model.frame?.inputAckID, node.events.values.contains(id) {
+                        self.pendingSequence = nil
+                        draft = node.string("value")
+                    }
+                } else if !focused { draft = node.string("value") }
+            }
+            .onChange(of: model.completedSequence) { sequence in
+                if let pendingSequence, sequence >= pendingSequence {
+                    self.pendingSequence = nil
+                    if !focused { draft = node.string("value") }
+                }
+            }
+            .onChange(of: focused) { active in
+                if !active, pendingSequence == nil { draft = node.string("value") }
+            }
     }
 
     private func children() -> some View {
@@ -519,12 +553,14 @@ private struct NativeInterfaceControl: View {
                 .buttonStyle(.bordered)
         case "textfield":
             TextField(node.string("placeholder"), text: Binding(get: { draft }, set: { value in
-                draft = value; model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value)
+                draft = value
+                if let sequence = model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value, input: true) { pendingSequence = sequence }
             })).textFieldStyle(.roundedBorder).focused($focused)
                 .onSubmit { model.send(node, "onSubmit", draft) }
         case "textarea":
             TextEditor(text: Binding(get: { draft }, set: { value in
-                draft = value; model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value)
+                draft = value
+                if let sequence = model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value, input: true) { pendingSequence = sequence }
             })).focused($focused).frame(minHeight: 90)
         case "toggle", "checkbox":
             Toggle(node.text, isOn: Binding(get: { node.props["checked"] as? Bool ?? node.props["value"] as? Bool ?? false },
@@ -548,6 +584,7 @@ private struct NativeInterfaceControl: View {
     }
 }
 
+@MainActor
 struct ScriptWidgetInterfaceView: View {
     let package: ScriptWidgetPackage
     var route: [String: Any] = ["path": "/", "params": [:]]
