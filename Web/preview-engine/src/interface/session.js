@@ -13,6 +13,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   const requireOpen = () => { if (closed) fail("closed"); };
   function createElement(tag, props, children) {
     requireOpen();
+    if (tag === "Fragment") return children ?? [];
     if (typeof tag === "function") return tag({...props, children});
     if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
     const node = Object.freeze({tag, props: {...props}, children: children ?? []});
@@ -143,7 +144,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     url:(path,params)=>request("ui.url",normalizeRoute(path,params)),
     getContext:()=>request("ui.getContext")
   });
-  return Object.freeze({globals:Object.freeze({$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
+  // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
+  const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
 }
 
 export function copyJSON(value) {

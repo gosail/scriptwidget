@@ -25,3 +25,5 @@ test("reject disabled malformed or alias entry before compiler",()=>{
 test("startup error and missing render reject",async()=>{
   for(const source of ["throw new Error('broken')","let n=1;"]){const prepared=prepareInterface(nodeCompiler(),files(source));assert.equal(prepared.ok,true);await assert.rejects(launchInterface({prepared,evaluate,publish:()=>{},invoke:async()=>null}));}
 });
+
+test("bundled JSX factory supports fragments and function components",async()=>{const prepared=prepareInterface(nodeCompiler(),files('function Item({name}){return <text>{name}</text>} $render(<><Item name="Hello"/><text>World</text></>);'));assert.equal(prepared.ok,true);const frames=[];const s=await launchInterface({prepared,evaluate,publish:f=>frames.push(f),invoke:async()=>null});try{assert.equal(frames[0].tree[0].children[0],"Hello");assert.equal(frames[0].tree[1].children[0],"World")}finally{await s.close()}});
