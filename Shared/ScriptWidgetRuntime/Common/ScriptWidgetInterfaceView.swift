@@ -100,8 +100,8 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
         NSError(domain: "ScriptWidget.Interface", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func validateOwner() throws {
-        guard active, !closed, let scope = package.managedScope,
+    private func validateOwner(requireActive: Bool = true) throws {
+        guard (!requireActive || active), !closed, let scope = package.managedScope,
               let binding = scope.binding, scope.role == .source,
               ScriptWidgetInterfaceRoute.owner(of: package) == binding.ownerID,
               let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
@@ -114,7 +114,9 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
 
     private var methods: [String] {
         var result = ["ui.close"]
-        if (try? validateOwner()) != nil {
+        // Discover capabilities independently of foreground state; dispatch
+        // still requires an active, current installation on every request.
+        if (try? validateOwner(requireActive: false)) != nil {
             result += ["ui.url", "ui.reloadWidget"]
             result += Self.storageMethods.sorted().map { "storage." + $0 }
         }
@@ -237,8 +239,8 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
         guard !started, !closed else { return }
         started = true
         webView.callAsyncJavaScript(
-            "return await window.__swLaunchInterface(files,babel,route,resources,methods);",
-            arguments: ["files": snapshot.files, "babel": snapshot.babel, "route": route, "resources": snapshot.resources, "methods": methods],
+            "return await window.__swLaunchInterface(files,babel,route,resources,methods,active);",
+            arguments: ["files": snapshot.files, "babel": snapshot.babel, "route": route, "resources": snapshot.resources, "methods": methods, "active": active],
             in: nil, in: .page
         ) { [weak self] result in
             guard self?.closed == false else { return }
