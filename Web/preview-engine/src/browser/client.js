@@ -1,4 +1,5 @@
 import { runtimeContract } from "../contract.js";
+import { copyJSON } from "../interface/payload.js";
 
 /// Parent-page API for the sandboxed preview runtime. User code runs only in
 /// Workers owned by an `<iframe sandbox="allow-scripts">` (opaque origin,
@@ -102,7 +103,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
       liveInterface?.close();
       const id = `ui-${++sequence}`;
-      let closed=false, started=false, eventSequence=0, timer;
+      let closed=false, started=false, eventSequence=0, lastRPCSequence=0, timer;
       const events=new Map(), waiting=[], requests=new Map();
       const methods=Object.keys(rpc).filter(key=>typeof rpc[key]==="function"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(key)).slice(0,64);
       const granted=new Map(methods.map(key=>[key,rpc[key]]));
@@ -122,7 +123,12 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       function cancelRequests(){for(const request of requests.values()){clearTimeout(request.timeout);request.controller.abort()}requests.clear()}
       async function receiveRPC(message){
         const rpcID=message.rpcID, fn=granted.get(message.method);
-        if(typeof rpcID!=="string"||!/^rpc-\d+$/.test(rpcID)||requests.has(rpcID))return;
+        if(typeof rpcID!=="string"||!/^rpc-[1-9]\d{0,15}$/.test(rpcID))return;
+        const sequence=Number(rpcID.slice(4));
+        // IDs are strictly increasing within the isolated Worker session.
+        // A replay after completion must never re-execute a native mutation.
+        if(!Number.isSafeInteger(sequence)||sequence<=lastRPCSequence)return;
+        lastRPCSequence=sequence;
         const reject=error=>send({type:"interface-rpc-result",rpcID,ok:false,error});
         if(closed||paused||!fn||requests.size>=16){reject("[interface:bridge_denied]");return}
         const controller=new AbortController();
@@ -131,11 +137,10 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         },4500)};
         requests.set(rpcID,request);
         try{
-          const value=await fn(message.args,{signal:controller.signal});
+          const args=copyJSON(message.args??null);
+          const value=await fn(args,{signal:controller.signal});
           if(closed||paused||requests.get(rpcID)!==request)return;
-          const encoded=JSON.stringify(value??null);
-          if(!encoded||encoded.length>512*1024)throw Error("[interface:payload_limit]");
-          send({type:"interface-rpc-result",rpcID,ok:true,value:JSON.parse(encoded)});
+          send({type:"interface-rpc-result",rpcID,ok:true,value:copyJSON(value??null)});
         }catch(error){if(!closed&&!paused&&requests.get(rpcID)===request)reject(String(error?.message??"[interface:bridge_error]").slice(0,512))}
         finally{clearTimeout(request.timeout);if(requests.get(rpcID)===request)requests.delete(rpcID)}
       }
