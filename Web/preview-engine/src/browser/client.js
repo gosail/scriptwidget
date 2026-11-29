@@ -19,7 +19,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
   else iframe.srcdoc = sandboxDocument;
 
   const pending = new Map();
-  let liveInterface = null, destroyed = false;
+  let liveInterface = null, destroyed = false, interfacePaused = false;
   let sequence = 0;
   let resolveReady;
   let rejectReady;
@@ -106,7 +106,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       const events=new Map(), waiting=[], requests=new Map();
       const methods=Object.keys(rpc).filter(key=>typeof rpc[key]==="function"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(key)).slice(0,64);
       const granted=new Map(methods.map(key=>[key,rpc[key]]));
-      let paused=false;
+      let paused=interfacePaused, openingSent=false;
       let inFlight=null;
       let resolveStarted, rejectStarted;
       const startedPromise=new Promise((resolve,reject)=>{resolveStarted=resolve;rejectStarted=reject});
@@ -114,7 +114,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       function close(reason="Interface preview closed"){
         if(closed)return;
         closed=true;clearTimeout(timer);signal?.removeEventListener("abort",abort);
-        try{send({type:"interface-close"})}catch{}
+        if(openingSent)try{send({type:"interface-close"})}catch{}
         if(!started)rejectStarted(new Error(reason));
         for(const {resolve,timeout} of events.values()){clearTimeout(timeout);resolve(false)}
         events.clear();waiting.length=0;inFlight=null;cancelRequests();if(liveInterface?.id===id)liveInterface=null;
@@ -141,6 +141,15 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       }
       const abort=()=>close("Interface preview cancelled");
       function fail(reason){if(!closed){close(reason);onError(reason)}}
+      function armStartup(){
+        clearTimeout(timer);
+        if(!closed&&!started&&!paused)timer=setTimeout(()=>fail("Interface preview did not start."),40000);
+      }
+      function begin(){
+        if(closed||paused||openingSent)return;
+        openingSent=true;armStartup();
+        try{send({type:"interface-open",files,route,methods})}catch{fail("Interface preview could not be sent.")}
+      }
       function pump(){
         if(closed||!started||paused||inFlight!==null||!waiting.length)return;
         const eventID=waiting.shift(),item=events.get(eventID);
@@ -172,10 +181,12 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
           for(const eventID of waiting.splice(0)){const item=events.get(eventID);events.delete(eventID);item?.resolve(false)}
           const running=events.get(inFlight);
           if(running){running.cancelled=true;clearTimeout(running.timeout)}
-          cancelRequests();send({type:"interface-pause"})
+          clearTimeout(timer);cancelRequests();
+          if(openingSent)send({type:"interface-pause"})
         }},
         resume(){if(!closed&&paused){
-          paused=false;send({type:"interface-resume"});
+          paused=false;
+          if(openingSent){send({type:"interface-resume"});armStartup()}else begin();
           const running=events.get(inFlight);
           if(running)running.timeout=setTimeout(()=>fail("Interface action did not finish."),6500);
           pump()
@@ -199,12 +210,14 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       liveInterface=handle;
       signal?.addEventListener("abort",abort,{once:true});
       if(signal?.aborted){abort();return startedPromise}
-      timer=setTimeout(()=>fail("Interface preview did not start."),40000);
-      try{send({type:"interface-open",files,route,methods})}catch{fail("Interface preview could not be sent.")}
+      begin();
       return startedPromise;
     },
+    pauseInterface(){interfacePaused=true;liveInterface?.pause()},
+    resumeInterface(){interfacePaused=false;liveInterface?.resume()},
     destroy() {
       destroyed=true;
+      clearTimeout(startupTimer);rejectReady(new Error("Preview sandbox closed"));
       liveInterface?.close();
       window.removeEventListener("message", onMessage);
       iframe.remove();
