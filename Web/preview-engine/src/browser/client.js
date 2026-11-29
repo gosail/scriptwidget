@@ -161,7 +161,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
           }else if(message.type==="interface-event-result"){
             const item=events.get(message.eventID);
             if(item&&message.eventID===inFlight){
-              clearTimeout(item.timeout);events.delete(message.eventID);inFlight=null;item.resolve(message.accepted===true);pump();
+              clearTimeout(item.timeout);events.delete(message.eventID);inFlight=null;item.resolve(!item.cancelled&&message.accepted===true);pump();
             }
           }else if(message.type==="interface-error"||message.type==="interface-closed")fail(String(message.message||"Interface preview closed"));
         },
@@ -170,9 +170,16 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
           // Drop unsent actions at the lifecycle boundary. Keep the one
           // in-flight event until its result so the worker remains serialized.
           for(const eventID of waiting.splice(0)){const item=events.get(eventID);events.delete(eventID);item?.resolve(false)}
+          const running=events.get(inFlight);
+          if(running){running.cancelled=true;clearTimeout(running.timeout)}
           cancelRequests();send({type:"interface-pause"})
         }},
-        resume(){if(!closed&&paused){paused=false;send({type:"interface-resume"});pump()}},
+        resume(){if(!closed&&paused){
+          paused=false;send({type:"interface-resume"});
+          const running=events.get(inFlight);
+          if(running)running.timeout=setTimeout(()=>fail("Interface action did not finish."),6500);
+          pump()
+        }},
         dispatch(event){
           if(closed||!started||paused)return Promise.resolve(false);
           // Coalesce only adjacent unsent inputs for the same mounted
