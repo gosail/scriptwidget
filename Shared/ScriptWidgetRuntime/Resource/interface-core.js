@@ -376,5 +376,59 @@ async function launchInterface(options) {
   return await beginInterface(options).ready;
 }
 
-Object.defineProperty(globalThis,"ScriptWidgetInterfaceCore",{value:Object.freeze({beginInterface}),writable:false,configurable:false});
+// Adapter for native JavaScript engines. The host owns the guarded evaluator,
+// serial engine queue, operation deadlines, permission checks and native UI.
+// All cross-engine payloads are JSON strings; callbacks and JS handles remain
+// within the engine. This adapter never uses DOM or browser services.
+
+function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,methods=[],onError=()=>{}}) {
+  if([evaluate,publish,invoke,onError].some(fn=>typeof fn!=="function"))throw TypeError("Missing native interface adapter");
+  let phase="idle",session=null,generation=0,busy=false;
+  const granted=[...new Set(methods.filter(m=>typeof m==="string"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(m)))].slice(0,64);
+  const message=e=>String(e?.message??e??"Interface failed").slice(0,512);
+  const error=e=>{if(phase!=="closed"){close();onError(message(e))}};
+  const finish=(callback,ok,detail="")=>{if(typeof callback==="function")callback(ok,detail)};
+  function close(){
+    if(phase==="closed")return;
+    phase="closed";generation++;busy=false;
+    const old=session;session=null;old?.close();
+  }
+  function start(preparedJSON,routeJSON,complete){
+    if(phase!=="idle"){finish(complete,false,"[interface:already_started]");return}
+    phase="starting";const epoch=++generation;
+    try{
+      const prepared=JSON.parse(preparedJSON),route=JSON.parse(routeJSON);
+      const handle=beginInterface({prepared,route,evaluate,evaluateImport,methods:granted,
+        publish:frame=>{if(generation===epoch&&(phase==="starting"||phase==="ready"))publish(JSON.stringify(frame))},
+        invoke:async(method,args)=>{
+          if(generation!==epoch||!["starting","ready"].includes(phase))throw Error("[interface:cancelled]");
+          const result=JSON.parse(await invoke(method,JSON.stringify(copyJSON(args))));
+          if(result?.ok!==true)throw Error(message(result?.error??"[interface:bridge_denied]"));
+          return copyJSON(result.value??null);
+        },onError:error});
+      session=handle.session;
+      // User code can synchronously trigger host closure during startup.
+      if(generation!==epoch){session.close();session=null}
+      handle.ready.then(()=>{
+        if(generation!==epoch){finish(complete,false,"[interface:cancelled]");return}
+        phase="ready";finish(complete,true)
+      },e=>{const current=generation===epoch;if(current)close();finish(complete,false,current?message(e):"[interface:cancelled]")});
+    }catch(e){close();finish(complete,false,message(e))}
+  }
+  function dispatch(eventJSON,complete){
+    if(phase!=="ready"||busy||!session){finish(complete,false);return}
+    const epoch=generation;busy=true;
+    try{
+      const event=copyJSON(JSON.parse(eventJSON));
+      session.dispatch(event).then(accepted=>{
+        busy=false;finish(complete,generation===epoch&&phase==="ready"&&accepted===true);
+      },e=>{busy=false;finish(complete,false,message(e));error(e)});
+    }catch(e){busy=false;finish(complete,false,message(e))}
+  }
+  // Native hosts may close and rebuild instead of pausing while an operation
+  // is in flight. No stale native events are allowed to cross that boundary.
+  return Object.freeze({start,dispatch,close});
+}
+
+Object.defineProperty(globalThis,"ScriptWidgetInterfaceCore",{value:Object.freeze({beginInterface,createNativeInterfaceDriver}),writable:false,configurable:false});
 })();
