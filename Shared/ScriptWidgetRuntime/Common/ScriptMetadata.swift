@@ -578,3 +578,71 @@ enum ScriptDifficulty: String, CaseIterable {
         }
     }
 }
+
+
+/// Native-owned route identity; never trust a package's manifest ID or display name.
+/// This data-only helper is safe in WidgetKit and never initializes a WebView.
+struct ScriptWidgetInterfaceRoute {
+    let owner: String
+    let path: String
+    let params: [String: Any]
+
+    var payload: [String: Any] { ["path": path, "params": params] }
+
+    static func owner(of package: ScriptWidgetPackage) -> String? {
+        package.managedScope?.binding?.ownerID ?? package.compiledScope?.binding?.ownerID
+    }
+
+    private static func validPath(_ path: String) -> Bool {
+        path.utf8.count <= 256 && path.range(of: #"^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$"#, options: .regularExpression) != nil
+    }
+
+    private static func validParams(_ params: [String: Any]) -> Bool {
+        guard params.count <= 24 else { return false }
+        for (key, value) in params {
+            guard key.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil,
+                  key != "constructor", key != "prototype" else { return false }
+            if let text = value as? String {
+                if text.utf16.count > 1024 { return false }
+            } else if let number = value as? NSNumber {
+                if !number.doubleValue.isFinite { return false }
+            } else if !(value is NSNull) { return false }
+        }
+        return JSONSerialization.isValidJSONObject(params)
+    }
+
+    init?(url: URL) {
+        guard url.absoluteString.utf8.count <= 8192,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "scriptwidget", parts.host == "interface",
+              parts.path.isEmpty, parts.user == nil, parts.password == nil,
+              parts.port == nil, parts.fragment == nil,
+              let items = parts.queryItems, items.count == 3,
+              Set(items.map(\.name)) == Set(["owner", "path", "params"]),
+              let owner = items.first(where: { $0.name == "owner" })?.value,
+              UUID(uuidString: owner)?.uuidString.lowercased() == owner,
+              let path = items.first(where: { $0.name == "path" })?.value,
+              Self.validPath(path),
+              let raw = items.first(where: { $0.name == "params" })?.value,
+              raw.utf8.count <= 4096,
+              let bytes = raw.data(using: .utf8),
+              let params = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              Self.validParams(params) else { return nil }
+        self.owner = owner; self.path = path; self.params = params
+    }
+
+    static func defaultURL(package: ScriptWidgetPackage, parameter: String) -> URL? {
+        guard package.readManifest()?.interface?.entry == "app.jsx",
+              let owner = owner(of: package),
+              UUID(uuidString: owner)?.uuidString.lowercased() == owner else { return nil }
+        // The widget parameter is bounded and carries no authorization.
+        let params: [String: Any] = ["source": "widget", "widgetParameter": String(parameter.prefix(256))]
+        guard validParams(params), let data = try? JSONSerialization.data(withJSONObject: params),
+              let raw = String(data: data, encoding: .utf8) else { return nil }
+        var parts = URLComponents()
+        parts.scheme = "scriptwidget"; parts.host = "interface"
+        parts.queryItems = [URLQueryItem(name: "owner", value: owner), URLQueryItem(name: "path", value: "/"), URLQueryItem(name: "params", value: raw)]
+        guard let url = parts.url, Self(url: url) != nil else { return nil }
+        return url
+    }
+}

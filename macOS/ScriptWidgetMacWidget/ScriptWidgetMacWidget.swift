@@ -198,7 +198,8 @@ struct ScriptWidgetWidgetElementRootView: View {
                 scriptParameter: data.scriptParameter,
                 package: data.package,
                 containerBackgroundElement: data.rootElement
-            )
+            ),
+            defaultInterfaceURL: ScriptWidgetInterfaceRoute.defaultURL(package: data.package, parameter: data.scriptParameter)
         )
         .modifier(ScriptWidgetContainerBackgroundModifier(data.rootElement))
     }

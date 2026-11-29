@@ -127,6 +127,15 @@ private struct ScriptWidgetLaunchView: View {
 @main
 struct ScriptWidgetApp: App {
     @State private var showingLinkFailure = false
+    @State private var interfaceRequest: InterfaceRequest?
+    @State private var pendingInterfaceRoute: ScriptWidgetInterfaceRoute?
+    @State private var libraryReady = false
+
+    private struct InterfaceRequest: Identifiable {
+        let id = UUID()
+        let package: ScriptWidgetPackage
+        let route: ScriptWidgetInterfaceRoute
+    }
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate;
 
     init() {
@@ -138,6 +147,8 @@ struct ScriptWidgetApp: App {
     var body: some Scene {
         WindowGroup {
             ScriptWidgetLaunchView(onReady: {
+                    libraryReady = true
+                    if let route = pendingInterfaceRoute { pendingInterfaceRoute = nil; openInterface(route) }
                     if #available(iOS 16.2,*) { await sharedLiveActivityManager.reconcile() }
                     if #available(iOS 26.0, *) {
                         await registerWidgetPushSubscriptions()
@@ -148,6 +159,9 @@ struct ScriptWidgetApp: App {
                     }
 #endif
                 })
+                .fullScreenCover(item: $interfaceRequest) { item in
+                    ScriptWidgetInterfaceView(package: item.package, route: item.route.payload)
+                }
                 .alert("Couldn’t Open Link",isPresented:$showingLinkFailure) {
                     Button("OK",role:.cancel) {}
                 } message: {
@@ -183,7 +197,17 @@ struct ScriptWidgetApp: App {
     }
     
     
+    @MainActor private func openInterface(_ route: ScriptWidgetInterfaceRoute) {
+        guard let package = ScriptWidgetInterfacePackage.resolve(route) else { showingLinkFailure = true; return }
+        interfaceRequest = InterfaceRequest(package: package, route: route)
+    }
+
     func dealWithSelfScheme(host: String, url: URL) {
+        if host == "interface" {
+            guard let route = ScriptWidgetInterfaceRoute(url: url) else { showingLinkFailure = true; return }
+            if libraryReady { openInterface(route) } else { pendingInterfaceRoute = route }
+            return
+        }
         if host == "reload-all" {
             WidgetCenter.shared.reloadAllTimelines()
         }

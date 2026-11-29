@@ -50,6 +50,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if url.scheme?.lowercased() == "scriptwidget", url.host == "interface" {
+                guard let route = ScriptWidgetInterfaceRoute(url: url),
+                      let package = ScriptWidgetInterfacePackage.resolve(route) else { reportUnavailableLink(); continue }
+                ScriptWidgetInterfaceWindow.open(package, route: route.payload)
+                continue
+            }
             if let destination = DesktopToolDestination(url: url) {
                 Self.openDesktopTool(destination)
                 continue

@@ -11,6 +11,16 @@ enum ScriptWidgetInterfacePackage {
         package.readManifest()?.interface?.entry == "app.jsx"
     }
 
+    static func resolve(_ route: ScriptWidgetInterfaceRoute) -> ScriptWidgetPackage? {
+        let matches = sharedScriptManager.listScripts().filter {
+            ScriptWidgetInterfaceRoute.owner(of: $0.package) == route.owner && isEnabled($0.package)
+        }
+        guard matches.count == 1, let package = matches.first?.package,
+              let manifest = package.readManifest(),
+              WidgetPackageManifestValidator.validate(manifest, package: package).isValid else { return nil }
+        return package
+    }
+
     struct Snapshot {
         let files: [String: String]
         let resources: [String: String]
