@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 import JavaScriptCore
 import WidgetKit
 #if os(macOS)
@@ -23,75 +22,106 @@ enum ScriptWidgetInterfacePackage {
         return package
     }
 
-    struct Snapshot: Sendable {
-        let files: [String: String]
-        let resources: [String: String]
-        let hostHTML: String
-        let babel: String
+
+}
+
+/// Data-only frames. No JSValue or engine context is retained by SwiftUI.
+private struct NativeInterfaceNode: Identifiable {
+    let id: String
+    let tag: String
+    let props: [String: Any]
+    let events: [String: String]
+    let children: [NativeInterfaceNode]
+    let literal: String?
+    var text: String { literal ?? children.map(\.text).joined() }
+    func string(_ name: String) -> String {
+        if let value = props[name] as? String { return value }
+        if let value = props[name] as? NSNumber { return value.stringValue }
+        return ""
+    }
+    func number(_ name: String, _ fallback: Double, min: Double, max: Double) -> Double {
+        let value = (props[name] as? NSNumber)?.doubleValue ?? Double(string(name)) ?? fallback
+        return value.isFinite ? Swift.min(max, Swift.max(min, value)) : fallback
     }
 
-    nonisolated static func snapshot(_ package: ScriptWidgetPackage) throws -> Snapshot {
-        func failure(_ message: String) -> NSError {
-            NSError(domain: "ScriptWidget.Interface", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
-        }
-        guard let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
-              WidgetPackageManifestValidator.validate(manifest, package: package).isValid else {
-            throw failure("The widget interface is disabled or its package is invalid.")
-        }
-        guard let pageURL = Bundle.main.url(forResource: "interface-host", withExtension: "html"),
-              let html = try? String(contentsOf: pageURL, encoding: .utf8),
-              let babel = ScriptManager.readBundleFile(bundle: "support", fileName: "core.js") else {
-            throw failure("The interface runtime is unavailable in this build.")
-        }
-        var files: [String: String] = [:], resources: [String: String] = [:]
-        let textExtensions: Set<String> = ["js", "jsx", "mjs", "json", "txt", "md", "csv", "html", "htm", "css", "svg"]
-        let mime: [String: String] = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf"]
-        var total = 0
-        let listed = package.listFiles()
-        guard listed.count <= 4096 else { throw failure("The package contains too many files.") }
-        for item in listed {
-            let relative = item.relativePath
-            let components = relative.split(separator: "/")
-            guard !components.contains(where: { $0.hasPrefix(".") || ["__build", "__compiled"].contains($0.lowercased()) }) else { continue }
-            let ext = item.path.pathExtension.lowercased()
-            guard textExtensions.contains(ext) || mime[ext] != nil else { continue }
-            guard let data = ScriptWidgetPackageFiles.read(root: package.path, relative: relative, maximumBytes: 2 * 1024 * 1024) else {
-                throw failure("A package resource is unavailable or too large: \(relative)")
+    static func decode(_ tree: Any) throws -> [NativeInterfaceNode] {
+        var count = 0
+        func siblings(_ value: Any, depth: Int, parent: String) throws -> [NativeInterfaceNode] {
+            guard depth <= 48 else { throw invalid() }
+            var values: [Any] = []
+            func flatten(_ item: Any, _ level: Int) throws {
+                count += 1
+                guard count <= 4096, level <= 48 else { throw invalid() }
+                if let array = item as? [Any] {
+                    for child in array { try flatten(child, level + 1) }
+                } else if !(item is NSNull) { values.append(item) }
             }
-            total += data.count
-            guard total <= 8 * 1024 * 1024 else { throw failure("The interface package exceeds its resource budget.") }
-            if textExtensions.contains(ext) {
-                guard let value = String(data: data, encoding: .utf8) else { throw failure("Invalid UTF-8 resource: \(relative)") }
-                files[relative] = value
-            } else if let type = mime[ext] {
-                resources[relative] = "data:\(type);base64,\(data.base64EncodedString())"
+            try flatten(value, depth)
+            var keys = Set<String>()
+            return try values.enumerated().map { index, item in
+                if let text = item as? String {
+                    return NativeInterfaceNode(id: parent + "/i:\(index):text", tag: "#text", props: [:], events: [:], children: [], literal: text)
+                }
+                guard let node = item as? [String: Any], let tag = node["tag"] as? String,
+                      tag.range(of: "^[a-z][a-z0-9-]{0,31}$", options: .regularExpression) != nil,
+                      !["webview", "iframe", "html", "script", "embed", "object"].contains(tag),
+                      let props = node["props"] as? [String: Any], let events = node["events"] as? [String: String],
+                      events.allSatisfy({ ["onClick", "onInput", "onChange", "onSubmit"].contains($0.key) &&
+                          $0.value.range(of: "^e[0-9]+$", options: .regularExpression) != nil }) else { throw invalid() }
+                let key = props["key"].map { "k:" + String(describing: $0) } ?? "i:\(index)"
+                guard keys.insert(key).inserted else { throw invalid() }
+                // Length-prefix identities avoid ambiguity when a key contains separators.
+                let id = parent + "/\(key.utf8.count):" + key + ":" + tag
+                let children = try siblings(node["children"] ?? [], depth: depth + 1, parent: id)
+                return NativeInterfaceNode(id: id, tag: tag, props: props, events: events, children: children, literal: nil)
             }
         }
-        guard files["app.jsx"] != nil, files["widget.json"] != nil, files[manifest.entry] != nil else {
-            throw failure("Required interface files are unavailable.")
-        }
-        return Snapshot(files: files, resources: resources, hostHTML: html, babel: babel)
+        return try siblings(tree, depth: 0, parent: "root")
+    }
+    static func invalid() -> NSError {
+        NSError(domain: "ScriptWidget.Interface", code: 3, userInfo: [NSLocalizedDescriptionKey: "[interface:invalid_tree]"])
     }
 }
 
-@MainActor
-final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
+private struct NativeInterfaceFrame {
+    let revision: Int
+    let nodes: [NativeInterfaceNode]
+    init(_ json: String) throws {
+        guard json.utf8.count <= 512 * 1024,
+              let data = json.data(using: .utf8),
+              let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let revision = frame["revision"] as? Int, revision > 0,
+              let tree = frame["tree"] else { throw NativeInterfaceNode.invalid() }
+        self.revision = revision
+        nodes = try NativeInterfaceNode.decode(tree)
+    }
+}
+
+/// One JSContext per interface, isolated from the WidgetKit renderer. All
+/// engine access is serialized on the existing execution callback lane.
+/// Native APIs are deliberately limited until their persistent lifetimes are audited.
+private final class NativeInterfaceEngine: @unchecked Sendable {
     private let package: ScriptWidgetPackage
-    private let snapshot: ScriptWidgetInterfacePackage.Snapshot
-    private let route: [String: Any]
+    private let state: ScriptWidgetRunningState
     private let report: (String) -> Void
-    private var started = false
-    private var closed = false
-    private var active = true
+    private let publish: (NativeInterfaceFrame) -> Void
     private let onClose: () -> Void
-    private var storageContext: JSContext?
+    private var context: JSContext?
+    private var driver: JSValue?
+    private var storageObject: JSValue?
+    private var sourceFiles: [String: String] = [:]
     private var lastReload: Date?
+    private let lock = NSLock()
+    private var operation: UUID?
+    private var queue: DispatchQueue { state.executionSession.callbackQueue }
     private static let storageMethods: Set<String> = ["getString", "setString", "getJSON", "setJSON", "compareAndSetString", "compareAndSetJSON", "remove", "keys", "clear"]
 
-    init(package: ScriptWidgetPackage, snapshot: ScriptWidgetInterfacePackage.Snapshot, route: [String: Any], report: @escaping (String) -> Void, onClose: @escaping () -> Void) {
+
+    init(package: ScriptWidgetPackage, publish: @escaping (NativeInterfaceFrame) -> Void,
+         report: @escaping (String) -> Void, onClose: @escaping () -> Void) {
         self.package = package
-        self.snapshot = snapshot
-        self.route = route
+        self.state = ScriptWidgetRunningState(package: package)
+        self.publish = publish
         self.report = report
         self.onClose = onClose
     }
@@ -99,28 +129,245 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
     private func bridgeError(_ message: String) -> NSError {
         NSError(domain: "ScriptWidget.Interface", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
     }
-
-    private func validateOwner(requireActive: Bool = true) throws {
-        guard (!requireActive || active), !closed, let scope = package.managedScope,
+    private func validateOwner() throws {
+        guard state.isCurrentExecution, let scope = package.managedScope,
               let binding = scope.binding, scope.role == .source,
               ScriptWidgetInterfaceRoute.owner(of: package) == binding.ownerID,
               let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
-              package.readFile(relativePath: "widget.json").0 == snapshot.files["widget.json"],
-              package.readFile(relativePath: "app.jsx").0 == snapshot.files["app.jsx"] else {
+              let capturedManifest = sourceFiles["widget.json"], let capturedApp = sourceFiles["app.jsx"],
+              package.readFile(relativePath: "widget.json").0 == capturedManifest,
+              package.readFile(relativePath: "app.jsx").0 == capturedApp else {
             throw bridgeError("[interface:identity_changed] Reopen this widget.")
         }
         try scope.validate(name: package.name)
     }
 
-    private var methods: [String] {
-        var result = ["ui.close"]
-        // Discover capabilities independently of foreground state; dispatch
-        // still requires an active, current installation on every request.
-        if (try? validateOwner(requireActive: false)) != nil {
-            result += ["ui.url", "ui.reloadWidget"]
-            result += Self.storageMethods.sorted().map { "storage." + $0 }
+    private func budget(_ seconds: TimeInterval) -> UUID {
+        let token = UUID()
+        lock.lock(); operation = token; lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.finish(token) else { return }
+            self.state.executionSession.cancel(.timeout)
+            self.report("[interface:timeout] The interface exceeded its execution budget.")
+            self.queue.async { self.release() }
         }
-        return result
+        return token
+    }
+    @discardableResult private func finish(_ token: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard operation == token else { return false }
+        operation = nil
+        return true
+    }
+    private func fail(_ message: String) {
+        state.executionSession.cancel(.explicit)
+        lock.lock(); operation = nil; lock.unlock()
+        report(String(message.prefix(512)))
+        queue.async { [weak self] in self?.release() }
+    }
+    private func release() {
+        // Cancellation is sticky; callbacks cannot re-enter user code after close.
+        _ = driver?.invokeMethod("close", withArguments: [])
+        driver = nil; storageObject = nil
+        context?.exceptionHandler = nil; context?.scriptWidgetRunningState = nil
+        context = nil
+        sourceFiles.removeAll()
+    }
+    func stop() {
+        state.executionSession.cancel(.explicit)
+        lock.lock(); operation = nil; lock.unlock()
+        queue.async { self.release() }
+    }
+
+    private func json(_ value: Any) throws -> String {
+        guard JSONSerialization.isValidJSONObject(value) else { throw bridgeError("[interface:invalid_payload]") }
+        let data = try JSONSerialization.data(withJSONObject: value)
+        guard let text = String(data: data, encoding: .utf8) else { throw bridgeError("[interface:invalid_payload]") }
+        return text
+    }
+
+    private func prepare() throws -> [String: Any] {
+        guard let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
+              WidgetPackageManifestValidator.validate(manifest, package: package).isValid,
+              let main = package.readFile(relativePath: manifest.entry).0 else {
+            throw bridgeError("The widget interface is disabled or invalid.")
+        }
+        // Capture through the same managed identity and storage namespace as main.jsx.
+        try state.captureManagedEntry(main)
+        guard state.executionSnapshot != nil, state.isCurrentExecution else {
+            throw bridgeError("[interface:identity_changed] Reload the widget.")
+        }
+        let captured = state.package
+        let listed = captured.listFiles()
+        guard listed.count <= 4096,
+              let babel = ScriptWidgetSupportScriptCache.read("core.js", loader: {
+                  ScriptManager.readBundleFile(bundle: "support", fileName: "core.js")
+              }) else { throw bridgeError("The interface compiler is unavailable.") }
+        var total = 0
+        for item in listed {
+            let path = item.relativePath
+            guard !path.split(separator: "/").contains(where: {
+                $0.hasPrefix(".") || ["__build", "__compiled"].contains($0.lowercased())
+            }), ["js", "jsx", "mjs", "json", "txt", "md", "csv"].contains(item.path.pathExtension.lowercased()) else { continue }
+            guard state.executionSession.isActive,
+                  let bytes = ScriptWidgetPackageFiles.read(root: captured.path, relative: path, maximumBytes: 2 * 1024 * 1024),
+                  let text = String(data: bytes, encoding: .utf8) else { throw bridgeError("Unavailable interface resource: \(path)") }
+            total += bytes.count
+            guard total <= 8 * 1024 * 1024 else { throw bridgeError("Interface resources exceed the size budget.") }
+            sourceFiles[path] = text
+        }
+        guard let source = sourceFiles["app.jsx"] else { throw bridgeError("Missing app.jsx") }
+        try validateOwner()
+        func compile(_ input: String) throws -> String {
+            guard state.executionSession.isActive else { throw bridgeError("[interface:cancelled]") }
+            if let error = ScriptWidgetRuntimeContract.validateSource(input) { throw bridgeError(error.displayMessage) }
+            let key = ScriptWidgetTranspileCache.key(for: input, babelFingerprint: ScriptWidgetCompiler.fingerprint)
+            if let cached = ScriptWidgetTranspileCache.get(key) { return cached }
+            switch ScriptWidgetCompiler.compile(input, babelContent: babel) {
+            case .success(let code): ScriptWidgetTranspileCache.set(key, code); return code
+            case .failure(let error): throw bridgeError(error.displayMessage)
+            }
+        }
+        let code = try compile(ScriptWidgetCompiler.wrappedSource(source))
+        var imports: [String: Any] = [:]
+        var moduleBytes = 0
+        for (path, text) in sourceFiles where path != manifest.entry && path != "app.jsx" &&
+            ["js", "jsx", "mjs"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()) {
+            guard state.executionSession.isActive, imports.count < 128 else { throw bridgeError("[interface:import_limit]") }
+            do {
+                let module = try compile(text)
+                moduleBytes += text.utf8.count + module.utf8.count
+                guard moduleBytes <= 8 * 1024 * 1024 else { throw bridgeError("[interface:import_limit]") }
+                imports[path] = ["ok": true, "code": module]
+            } catch {
+                guard moduleBytes <= 8 * 1024 * 1024 else { throw error }
+                imports[path] = ["ok": false, "message": error.localizedDescription]
+            }
+        }
+        return ["ok": true, "interface": ["entry": "app.jsx"], "code": code, "imports": imports, "fileSnapshot": sourceFiles]
+    }
+
+    func start(routeJSON: String, complete: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            let preparation = budget(40)
+            do {
+                let prepared = try prepare()
+                guard finish(preparation), state.isCurrentExecution else { return }
+                guard let url = Bundle.main.url(forResource: "interface-core", withExtension: "js"),
+                      let core = try? String(contentsOf: url, encoding: .utf8),
+                      let context = JSContext() else { throw bridgeError("Native interface runtime unavailable.") }
+                self.context = context
+                context.scriptWidgetRunningState = state
+                context["console"] = ScriptWidgetRuntimeConsole.self
+                context["$console"] = ScriptWidgetRuntimeConsole.self
+                context["__nativeStorage"] = ScriptWidgetRuntimeStorage.self
+                storageObject = context.objectForKeyedSubscript("__nativeStorage")
+                // Capture the trusted evaluator before installing the existing
+                // guarded dynamic-code wrappers. Only host-compiled source enters it.
+                let evaluator = context.evaluateScript(#"""
+                    (function(AsyncFunction, nativeEval) {
+                        return function(core, publish, invoke, methods, fail) {
+                            return core.createNativeInterfaceDriver({
+                                evaluate: function(code, globals) {
+                                    for (const [key,value] of Object.entries(globals))
+                                        Object.defineProperty(globalThis,key,{value,writable:false,configurable:false});
+                                    return new AsyncFunction(...Object.keys(globals),code)(...Object.values(globals));
+                                },
+                                evaluateImport: code => nativeEval(code),
+                                publish, invoke, methods, onError: fail
+                            });
+                        };
+                    })(Object.getPrototypeOf(async function(){}).constructor, eval)
+                    """#)
+                context.evaluateScript("delete globalThis.__nativeStorage;")
+                ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession)
+                context.evaluateScript(core)
+                let sendFrame: @convention(block) (String) -> Void = { [weak self] json in
+                    guard let self, self.state.executionSession.isActive else { return }
+                    do {
+                        try self.validateOwner()
+                        self.publish(try NativeInterfaceFrame(json))
+                    } catch { self.fail(error.localizedDescription) }
+                }
+                let invoke: @convention(block) (String, String) -> String = { [weak self] method, args in
+                    self?.invoke(method, argsJSON: args) ?? #"{"ok":false,"error":"[interface:closed]"}"#
+                }
+                let problem: @convention(block) (String) -> Void = { [weak self] message in self?.fail(message) }
+                guard let publishValue = JSValue(object: sendFrame, in: context),
+                      let invokeValue = JSValue(object: invoke, in: context),
+                      let errorValue = JSValue(object: problem, in: context),
+                      let factory = evaluator,
+                      let coreValue = context.objectForKeyedSubscript("ScriptWidgetInterfaceCore"),
+                      let driver = factory.call(withArguments: [coreValue, publishValue, invokeValue, self.methods, errorValue]),
+                      !driver.isUndefined, !driver.isNull else { throw bridgeError("Native interface driver unavailable.") }
+                self.driver = driver
+                context.exceptionHandler = { [weak self] _, error in
+                    self?.fail(ScriptWidgetRuntime.describeException(error))
+                }
+                let token = budget(5)
+                let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, error in
+                    guard let self, self.finish(token), self.state.executionSession.isActive else { return }
+                    if ok { complete(true) } else { self.fail(error); complete(false) }
+                }
+                guard let callback = JSValue(object: done, in: context) else { throw bridgeError("Interface callback unavailable.") }
+                _ = driver.invokeMethod("start", withArguments: [try json(prepared), routeJSON, callback])
+            } catch {
+                finish(preparation)
+                fail(error.localizedDescription)
+                complete(false)
+            }
+        }
+    }
+
+    func dispatch(_ eventJSON: String, complete: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            guard let driver, let context, state.executionSession.isActive else { complete(false); return }
+            do { try validateOwner() }
+            catch { fail(error.localizedDescription); complete(false); return }
+            let token = budget(5)
+            let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, _ in
+                guard let self, self.finish(token), self.state.executionSession.isActive else { return }
+                complete(ok)
+            }
+            guard let callback = JSValue(object: done, in: context) else { finish(token); complete(false); return }
+            _ = driver.invokeMethod("dispatch", withArguments: [eventJSON, callback])
+        }
+    }
+
+    private var methods: [String] {
+        ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
+    }
+    private func invoke(_ method: String, argsJSON: String) -> String {
+        do {
+            try validateOwner()
+            guard methods.contains(method), argsJSON.utf8.count <= 512 * 1024,
+                  let data = argsJSON.data(using: .utf8) else { throw bridgeError("[interface:bridge_denied]") }
+            let args = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+            let value: Any
+            switch method {
+            case "ui.close":
+                value = true
+                onClose()
+            case "ui.url":
+                guard let args = args as? [String: Any], let path = args["path"] as? String,
+                      let params = args["params"] as? [String: Any],
+                      let url = ScriptWidgetInterfaceRoute.makeURL(package: package, path: path, params: params) else {
+                    throw bridgeError("[interface:invalid_route]")
+                }
+                value = url.absoluteString
+            case "ui.reloadWidget":
+                if let lastReload, Date().timeIntervalSince(lastReload) < 15 { value = false }
+                else { lastReload = Date(); WidgetCenter.shared.reloadAllTimelines(); value = true }
+            default:
+                guard method.hasPrefix("storage."), let args = args as? [Any] else { throw bridgeError("[interface:bridge_denied]") }
+                value = try storage(String(method.dropFirst("storage.".count)), args: args)
+            }
+            let result = try json(["ok": true, "value": value])
+            guard result.utf8.count <= 512 * 1024 else { throw bridgeError("[interface:payload_limit]") }
+            return result
+        } catch {
+            return (try? json(["ok": false, "error": String(error.localizedDescription.prefix(512))])) ?? #"{"ok":false}"#
+        }
     }
 
     private func storage(_ method: String, args: [Any]) throws -> Any {
@@ -138,21 +385,10 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
             if method.hasSuffix("String"), !args.dropFirst().allSatisfy({ $0 is String }) { throw bridgeError("[interface:invalid_arguments]") }
             if method.hasSuffix("JSON"), !args.dropFirst().allSatisfy({ $0 is [String: Any] }) { throw bridgeError("[interface:invalid_arguments]") }
         }
-        if storageContext == nil {
-            guard let context = JSContext(), let manifest = package.readManifest(),
-                  let main = snapshot.files[manifest.entry] else { throw bridgeError("[interface:storage_unavailable]") }
-            let state = ScriptWidgetRunningState(package: package)
-            try state.captureManagedEntry(main)
-            guard state.executionSnapshot != nil, state.isCurrentExecution else { throw bridgeError("[interface:storage_unavailable]") }
-            context.scriptWidgetRunningState = state
-            context["$storage"] = ScriptWidgetRuntimeStorage.self
-            storageContext = context
-        }
-        guard let context = storageContext, context.scriptWidgetRunningState?.isCurrentExecution == true else {
-            throw bridgeError("[interface:identity_changed]")
-        }
+        guard let context, let storageObject,
+              state.isCurrentExecution else { throw bridgeError("[interface:identity_changed]") }
         context.exception = nil
-        let value = context.objectForKeyedSubscript("$storage")?.invokeMethod(method, withArguments: args)
+        let value = storageObject.invokeMethod(method, withArguments: args)
         if let exception = context.exception {
             context.exception = nil
             throw bridgeError(exception.toString() ?? "[interface:storage_unavailable]")
@@ -163,139 +399,144 @@ final class ScriptWidgetInterfaceCoordinator: NSObject, WKNavigationDelegate, WK
         return result
     }
 
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
-        // WebKit exposes handlers to subframes too. Only the trusted main
-        // document can invoke this narrow bridge; subframes always fail closed.
-        guard message.name == "interfaceHost", message.frameInfo.isMainFrame, started, active, !closed,
-              let body = message.body as? [String: Any], Set(body.keys) == Set(["method", "args"]),
-              let method = body["method"] as? String, methods.contains(method) else {
-            replyHandler(nil, "[interface:bridge_denied]"); return
-        }
-        do {
-            if method == "ui.close" {
-                replyHandler(true, nil)
-                DispatchQueue.main.async { [weak self] in self?.onClose() }
-                return
+}
+
+@MainActor
+private final class NativeInterfaceModel: ObservableObject {
+    @Published var frame: NativeInterfaceFrame?
+    @Published var failure: String?
+    @Published var ready = false
+    @Published var notice: String?
+    private var engine: NativeInterfaceEngine?
+    private var generation = UUID()
+    private var busy = false
+    private struct Event { let id: String; let kind: String; let json: String }
+    private var waiting: [Event] = []
+
+    func start(package: ScriptWidgetPackage, route: [String: Any], onClose: @escaping () -> Void) {
+        stop()
+        failure = nil; notice = nil
+        guard let bytes = try? JSONSerialization.data(withJSONObject: route),
+              let routeJSON = String(data: bytes, encoding: .utf8) else { failure = "Invalid interface route."; return }
+        let token = generation
+        let next = NativeInterfaceEngine(package: package, publish: { [weak self] frame in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token, frame.revision > (self.frame?.revision ?? 0) else { return }
+                self.frame = frame
             }
-            try validateOwner()
-            if method == "ui.url" {
-                guard let args = body["args"] as? [String: Any], let path = args["path"] as? String,
-                      let params = args["params"] as? [String: Any],
-                      let url = ScriptWidgetInterfaceRoute.makeURL(package: package, path: path, params: params) else {
-                    throw bridgeError("[interface:invalid_route]")
-                }
-                replyHandler(url.absoluteString, nil)
-            } else if method == "ui.reloadWidget" {
-                if let lastReload, Date().timeIntervalSince(lastReload) < 15 { replyHandler(false, nil); return }
-                lastReload = Date()
-                WidgetCenter.shared.reloadAllTimelines()
-                replyHandler(true, nil)
-            } else if method.hasPrefix("storage."), let args = body["args"] as? [Any] {
-                let value = try storage(String(method.dropFirst("storage.".count)), args: args)
-                replyHandler(value, nil)
-            } else { throw bridgeError("[interface:bridge_denied]") }
-        } catch { replyHandler(nil, String(error.localizedDescription.prefix(512))) }
-    }
-
-    func setActive(_ value: Bool, webView: WKWebView) {
-        guard !closed, value != active else { return }
-        active = value
-        if started { webView.evaluateJavaScript(value ? "window.__swResumeInterface?.();" : "window.__swPauseInterface?.();", completionHandler: nil) }
-    }
-
-    func invalidate(_ webView: WKWebView) {
-        closed = true
-        storageContext?.scriptWidgetRunningState?.executionSession.cancel(.explicit)
-        storageContext = nil
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "interfaceHost", contentWorld: .page)
-        webView.evaluateJavaScript("window.__swCloseInterface?.();", completionHandler: nil)
-        webView.stopLoading(); webView.navigationDelegate = nil
-    }
-
-    func makeWebView() -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "interfaceHost")
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = self
-        webView.loadHTMLString(snapshot.hostHTML, baseURL: nil)
-        return webView
-    }
-
-    // The outer page is trusted app code. Child documents are opaque-origin
-    // and unprivileged. External navigation and popups are denied everywhere.
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = navigationAction.request.url, let frame = navigationAction.targetFrame else {
-            decisionHandler(.cancel); return
-        }
-        let about = url.absoluteString == "about:blank" || url.absoluteString == "about:srcdoc"
-        let childBlob = !frame.isMainFrame && url.scheme?.lowercased() == "blob"
-        decisionHandler(frame.isMainFrame ? (!started && url.absoluteString == "about:blank" ? .allow : .cancel) : (about || childBlob ? .allow : .cancel))
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !started, !closed else { return }
-        started = true
-        webView.callAsyncJavaScript(
-            "return await window.__swLaunchInterface(files,babel,route,resources,methods,active);",
-            arguments: ["files": snapshot.files, "babel": snapshot.babel, "route": route, "resources": snapshot.resources, "methods": methods, "active": active],
-            in: nil, in: .page
-        ) { [weak self] result in
-            guard self?.closed == false else { return }
-            switch result {
-            case .success(let value):
-                if (value as? Bool) != true { self?.report("The interface did not start. Check app.jsx and try again.") }
-            case .failure(let error): self?.report(error.localizedDescription)
+        }, report: { [weak self] message in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.stop(); self.failure = message
+            }
+        }, onClose: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.stop(); onClose()
+            }
+        })
+        engine = next
+        next.start(routeJSON: routeJSON) { [weak self] success in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.ready = success
             }
         }
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        report("The interface process stopped. You can restart it.")
+    func stop() {
+        generation = UUID(); ready = false; busy = false
+        waiting.removeAll(); frame = nil
+        engine?.stop(); engine = nil
     }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        report(error.localizedDescription)
+    func send(_ node: NativeInterfaceNode, _ kind: String, _ value: Any = NSNull()) {
+        guard ready, let frame, let id = node.events[kind],
+              let bytes = try? JSONSerialization.data(withJSONObject: ["revision": frame.revision, "id": id, "kind": kind, "value": value]),
+              bytes.count <= 64 * 1024, let json = String(data: bytes, encoding: .utf8) else { return }
+        if kind == "onInput", waiting.last?.kind == kind, waiting.last?.id == id { waiting.removeLast() }
+        guard waiting.count < 64 else { notice = "Interface input queue is full. Try again."; return }
+        waiting.append(Event(id: id, kind: kind, json: json))
+        pump()
     }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        report(error.localizedDescription)
-    }
-}
-
-#if os(iOS)
-private struct ScriptWidgetInterfaceWebView: UIViewRepresentable {
-    let package: ScriptWidgetPackage
-    let active: Bool
-    let onClose: () -> Void
-    let snapshot: ScriptWidgetInterfacePackage.Snapshot
-    let route: [String: Any]
-    let report: (String) -> Void
-    func makeCoordinator() -> ScriptWidgetInterfaceCoordinator { .init(package: package, snapshot: snapshot, route: route, report: report, onClose: onClose) }
-    func makeUIView(context: Context) -> WKWebView { context.coordinator.makeWebView() }
-    func updateUIView(_ uiView: WKWebView, context: Context) { context.coordinator.setActive(active, webView: uiView) }
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: ScriptWidgetInterfaceCoordinator) {
-        coordinator.invalidate(uiView)
+    private func pump() {
+        guard !busy, ready, let engine, !waiting.isEmpty else { return }
+        busy = true
+        let token = generation, event = waiting.removeFirst()
+        engine.dispatch(event.json) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.busy = false; self.pump()
+            }
+        }
     }
 }
-#elseif os(macOS)
-private struct ScriptWidgetInterfaceWebView: NSViewRepresentable {
-    let package: ScriptWidgetPackage
-    let active: Bool
-    let onClose: () -> Void
-    let snapshot: ScriptWidgetInterfacePackage.Snapshot
-    let route: [String: Any]
-    let report: (String) -> Void
-    func makeCoordinator() -> ScriptWidgetInterfaceCoordinator { .init(package: package, snapshot: snapshot, route: route, report: report, onClose: onClose) }
-    func makeNSView(context: Context) -> WKWebView { context.coordinator.makeWebView() }
-    func updateNSView(_ nsView: WKWebView, context: Context) { context.coordinator.setActive(active, webView: nsView) }
-    static func dismantleNSView(_ nsView: WKWebView, coordinator: ScriptWidgetInterfaceCoordinator) {
-        coordinator.invalidate(nsView)
+
+private struct NativeInterfaceControl: View {
+    let node: NativeInterfaceNode
+    @ObservedObject var model: NativeInterfaceModel
+    @State private var draft: String
+    @FocusState private var focused: Bool
+
+    init(node: NativeInterfaceNode, model: NativeInterfaceModel) {
+        self.node = node; self.model = model
+        _draft = State(initialValue: node.string("value"))
+    }
+
+    var body: some View {
+        content
+            .disabled(!model.ready || node.props["disabled"] as? Bool == true)
+            .padding(CGFloat(node.number("padding", 0, min: 0, max: 128)))
+            .frame(maxWidth: node.string("frame") == "max" ? .infinity : nil,
+                   maxHeight: node.string("frame") == "max" ? .infinity : nil)
+            .onChange(of: node.string("value")) { value in if !focused { draft = value } }
+    }
+
+    private func children() -> some View {
+        ForEach(node.children) { child in NativeInterfaceControl(node: child, model: model) }
+    }
+    @ViewBuilder private var content: some View {
+        switch node.tag {
+        case "vstack", "form": VStack(alignment: .leading, spacing: CGFloat(node.number("spacing", 0, min: 0, max: 128))) { children() }
+        case "hstack": HStack(spacing: CGFloat(node.number("spacing", 0, min: 0, max: 128))) { children() }
+        case "zstack": ZStack { children() }
+        case "scrollview", "list": ScrollView { LazyVStack(alignment: .leading) { children() } }
+        case "#text": Text(node.text)
+        case "text":
+            Text(node.text).font(node.string("font") == "title" ? .title : node.string("font") == "headline" ? .headline : node.string("font") == "caption" ? .caption : .body)
+                .fontWeight(node.string("fontWeight") == "bold" ? .bold : .regular)
+        case "button":
+            Button { model.send(node, "onClick") } label: { HStack { children() } }
+                .buttonStyle(.bordered)
+        case "textfield":
+            TextField(node.string("placeholder"), text: Binding(get: { draft }, set: { value in
+                draft = value; model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value)
+            })).textFieldStyle(.roundedBorder).focused($focused)
+                .onSubmit { model.send(node, "onSubmit", draft) }
+        case "textarea":
+            TextEditor(text: Binding(get: { draft }, set: { value in
+                draft = value; model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", value)
+            })).focused($focused).frame(minHeight: 90)
+        case "toggle", "checkbox":
+            Toggle(node.text, isOn: Binding(get: { node.props["checked"] as? Bool ?? node.props["value"] as? Bool ?? false },
+                set: { model.send(node, node.events["onChange"] == nil ? "onInput" : "onChange", $0) }))
+        case "slider":
+            let low = node.number("min", 0, min: -1e9, max: 1e9 - 1)
+            let high = node.number("max", 100, min: low + 0.00001, max: 1e9)
+            Slider(value: Binding(get: { node.number("value", low, min: low, max: high) },
+                set: { model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", $0) }), in: low...high)
+        case "select":
+            Picker(node.string("accessibilityLabel"), selection: Binding(get: { node.string("value") },
+                set: { model.send(node, "onChange", $0) })) {
+                ForEach(node.children.filter { $0.tag == "option" }) { option in Text(option.text).tag(option.string("value")) }
+            }
+        case "divider": Divider()
+        case "spacer": Spacer(minLength: 0)
+        case "icon": Image(systemName: node.string("systemName").isEmpty ? "questionmark.circle" : node.string("systemName"))
+        case "progress": ProgressView(value: node.number("value", 0, min: 0, max: 1))
+        default: Text("Unsupported interface component: \(node.tag)").font(.caption).foregroundStyle(.secondary)
+        }
     }
 }
-#endif
 
 struct ScriptWidgetInterfaceView: View {
     let package: ScriptWidgetPackage
@@ -303,62 +544,49 @@ struct ScriptWidgetInterfaceView: View {
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var snapshot: ScriptWidgetInterfacePackage.Snapshot?
-    @State private var failure: String?
-    @State private var generation = UUID()
-    @State private var loadTask: Task<Void, Never>?
+    @StateObject private var model = NativeInterfaceModel()
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Group {
-                if let failure {
+                if let failure = model.failure {
                     VStack(spacing: 12) {
                         Text("Couldn’t Open Interface").font(.headline)
                         Text(failure).font(.caption).multilineTextAlignment(.center)
                         Button("Restart", action: load)
                     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let snapshot {
-                    ScriptWidgetInterfaceWebView(package: package, active: scenePhase == .active, onClose: close, snapshot: snapshot, route: route, report: { failure = $0 })
-                        .id(generation)
+                } else if let frame = model.frame, model.ready {
+                    VStack {
+                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, model: model) }
+                        if let notice = model.notice { Text(notice).font(.caption) }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ProgressView("Opening interface…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
 #if os(iOS)
-            // Host-controlled recovery/exit remains accessible even when the
-            // package's own page is stuck. No mandatory top navigation bar.
             Button { close() } label: {
                 Image(systemName: "chevron.backward").font(.body.weight(.semibold))
                     .padding(12).background(.regularMaterial, in: Circle())
-            }
-            .accessibilityLabel("Back to Widgets")
-            .padding(12)
+            }.accessibilityLabel("Back to Widgets").padding(12)
 #endif
         }
-        .task { load() }
-        .onDisappear { loadTask?.cancel() }
+        .task { if scenePhase == .active { load() } }
+        .onChange(of: scenePhase) { phase in
+            // Until native pause is independently audited, close/rebuild the
+            // context at the background boundary rather than keep authority alive.
+            if phase == .active { load() } else { model.stop() }
+        }
+        .onDisappear { model.stop() }
     }
 
     private func close() {
+        model.stop()
         if let onClose { onClose() } else { dismiss() }
     }
-
     @MainActor private func load() {
-        loadTask?.cancel()
-        failure = nil; snapshot = nil
-        let token = UUID()
-        generation = token
-        let source = package
-        loadTask = Task {
-            do {
-                let next = try await Task.detached(priority: .userInitiated) { try ScriptWidgetInterfacePackage.snapshot(source) }.value
-                guard !Task.isCancelled, generation == token else { return }
-                snapshot = next
-            } catch {
-                guard !Task.isCancelled, generation == token else { return }
-                failure = error.localizedDescription
-            }
-        }
+        guard scenePhase == .active else { return }
+        model.start(package: package, route: route, onClose: close)
     }
 }
 
