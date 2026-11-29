@@ -13,9 +13,20 @@ export interface ExecuteJob {
   timeoutMilliseconds?: number;
 }
 
+export interface InterfaceFrame { revision: number; tree: unknown }
+export interface InterfacePreviewHandle {
+  dispatch(event: { revision: number; id: string; kind: string; value?: unknown }): Promise<boolean>;
+  close(): void;
+}
 export interface PreviewSandbox {
   ready: Promise<void>;
   execute(job: ExecuteJob): Promise<ExecutionResult>;
+  openInterface(options: {
+    files: PackageFiles;
+    route?: { path?: string; params?: Record<string, string | number | boolean | null> };
+    onFrame(frame: InterfaceFrame): void;
+    onError?(message: string): void;
+  }): Promise<InterfacePreviewHandle>;
   destroy(): void;
 }
 

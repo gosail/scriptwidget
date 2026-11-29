@@ -1,7 +1,7 @@
 // Inline script of the sandboxed preview frame (opaque origin, no network).
 // It accepts messages only from its parent, owns the compiler Worker, starts
 // one executor Worker per run, and enforces the execution deadline.
-export function sandboxFrame(compilerWorkerSource, executorWorkerSource) {
+export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfaceWorkerSource) {
   "use strict";
   const maximumResultBytes = 4 * 1024 * 1024;
   let parentOrigin = null;
@@ -83,6 +83,91 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource) {
     } catch { return null; }
   }
 
+
+  // A single preview session, separate from the disposable Widget executor.
+  let live = null;
+  function closeInterface(reason, error = false) {
+    if (!live) return;
+    const current = live; live = null;
+    clearTimeout(current.deadline); clearInterval(current.heartbeat);
+    const waiting=pending.get(current.compileID);
+    pending.delete(current.compileID);
+    waiting?.({ok:false});
+    current.worker?.terminate();
+    if (current.url) URL.revokeObjectURL(current.url);
+    reply({type:error?"interface-error":"interface-closed",id:current.id,message:reason});
+  }
+  function armInterface(current, reason, ms=5050) {
+    clearTimeout(current.deadline);
+    current.deadline=setTimeout(()=>{if(live===current)closeInterface(reason,true)},ms);
+  }
+  async function openInterface(message) {
+    if(!interfaceWorkerSource||!message.files||typeof message.files!=="object"){
+      reply({type:"interface-error",id:message.id,message:"Interface preview unavailable."});return;
+    }
+    closeInterface("Replaced");
+    const current={id:message.id,compileID:"interface:"+message.id,worker:null,url:null,
+      deadline:null,heartbeat:null,lastPong:performance.now(),ready:false,eventID:null};
+    live=current;
+    armInterface(current,"Interface compilation timed out.",30000);
+    try{
+      await compilerReady;
+      if(live!==current)return;
+      const prepared=await new Promise(resolve=>{
+        pending.set(current.compileID,resolve);
+        compiler.postMessage({type:"prepareInterface",id:current.compileID,files:message.files});
+      });
+      if(live!==current)return;
+      if(!prepared?.ok){closeInterface(String(prepared?.error?.message||"Invalid interface.").slice(0,512),true);return}
+      current.url=URL.createObjectURL(new Blob([interfaceWorkerSource],{type:"text/javascript"}));
+      current.worker=new Worker(current.url);
+      armInterface(current,"Interface startup timed out.");
+      current.worker.onerror=event=>{event.preventDefault();if(live===current)closeInterface("Interface worker failed.",true)};
+      current.worker.onmessage=event=>{
+        if(live!==current)return;
+        let value;
+        try{
+          if(typeof event.data!=="string"||event.data.length>600*1024)throw Error();
+          value=JSON.parse(event.data);
+        }catch{closeInterface("Invalid interface result.",true);return}
+        if(!value||typeof value!=="object")return;
+        if(value.type==="frame"){
+          if(!Number.isSafeInteger(value.frame?.revision)||value.frame.revision<1){closeInterface("Invalid interface frame.",true);return}
+          reply({type:"interface-frame",id:current.id,frame:value.frame});
+        }else if(value.type==="ready"&&!current.ready){
+          current.ready=true;clearTimeout(current.deadline);current.lastPong=performance.now();
+          reply({type:"interface-ready",id:current.id});
+          current.heartbeat=setInterval(()=>{
+            if(live!==current)return;
+            if(performance.now()-current.lastPong>10000){closeInterface("Interface stopped responding.",true);return}
+            current.worker.postMessage({type:"ping"});
+          },3000);
+        }else if(value.type==="pong")current.lastPong=performance.now();
+        else if(value.type==="event-result"&&current.eventID!==null&&value.id===current.eventID){
+          current.eventID=null;clearTimeout(current.deadline);
+          reply({type:"interface-event-result",id:current.id,eventID:value.id,accepted:value.accepted===true});
+        }else if(value.type==="error")closeInterface("Interface execution failed.",true);
+      };
+      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface},route:message.route});
+    }catch{if(live===current)closeInterface("Interface preview failed.",true)}
+  }
+  function handleInterface(message) {
+    if(message.type==="interface-open"){void openInterface(message);return true}
+    if(!["interface-event","interface-close"].includes(message.type))return false;
+    if(!live||live.id!==message.id)return true;
+    if(message.type==="interface-close"){closeInterface("Closed");return true}
+    const current=live;
+    let bytes;
+    try{bytes=JSON.stringify(message.event).length}catch{bytes=Infinity}
+    if(!current.ready||current.eventID!==null||typeof message.eventID!=="string"||bytes>64*1024){
+      reply({type:"interface-event-result",id:message.id,eventID:message.eventID,accepted:false});return true;
+    }
+    current.eventID=message.eventID;
+    armInterface(current,"Interface action timed out.");
+    current.worker.postMessage({type:"event",id:message.eventID,event:message.event});
+    return true;
+  }
+
   report("frame ready");
   window.addEventListener("message", async (event) => {
     if (event.source !== window.parent) return;
@@ -99,6 +184,7 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource) {
       }
       return;
     }
+    if (parentOrigin !== null && (parentOrigin === "*" || event.origin === parentOrigin) && typeof message.id === "string" && handleInterface(message)) return;
     if (message.type !== "execute" || parentOrigin === null || typeof message.id !== "string") return;
     const job = message.job;
     if (!job || typeof job !== "object" || typeof job.config !== "string" || !job.files || typeof job.files !== "object") return;

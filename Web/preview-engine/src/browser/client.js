@@ -19,6 +19,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
   else iframe.srcdoc = sandboxDocument;
 
   const pending = new Map();
+  let liveInterface = null;
   let sequence = 0;
   let resolveReady;
   let rejectReady;
@@ -44,6 +45,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
     if (!message || typeof message !== "object") return;
     booted = true;
     if (message.type === "booted") return;
+    if (typeof message.type === "string" && message.type.startsWith("interface-") && liveInterface?.id === message.id) { liveInterface.receive(message); return; }
     if (message.type === "log") onLog(String(message.message));
     else if (message.type === "ready") resolveReady();
     else if (message.type === "failed") rejectReady(new Error(message.message));
@@ -94,7 +96,55 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         }, "*");
       });
     },
+    async openInterface({files, route, onFrame, onError = () => {}}) {
+      await ready;
+      if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
+      liveInterface?.close();
+      const id = `ui-${++sequence}`;
+      let closed=false, started=false, eventSequence=0, timer;
+      const events=new Map();
+      let resolveStarted, rejectStarted;
+      const startedPromise=new Promise((resolve,reject)=>{resolveStarted=resolve;rejectStarted=reject});
+      const send=message=>iframe.contentWindow?.postMessage({...message,id},"*");
+      function close(reason="Interface preview closed"){
+        if(closed)return;
+        closed=true;clearTimeout(timer);
+        try{send({type:"interface-close"})}catch{}
+        if(!started)rejectStarted(new Error(reason));
+        for(const {resolve,timeout} of events.values()){clearTimeout(timeout);resolve(false)}
+        events.clear();if(liveInterface?.id===id)liveInterface=null;
+      }
+      function fail(reason){if(!closed){close(reason);onError(reason)}}
+      const handle={
+        id,close,
+        receive(message){
+          if(closed)return;
+          if(message.type==="interface-frame"){
+            try{onFrame(message.frame)}catch{fail("Interface renderer rejected a frame.")}
+          }else if(message.type==="interface-ready"&&!started){
+            started=true;clearTimeout(timer);resolveStarted(handle);
+          }else if(message.type==="interface-event-result"){
+            const item=events.get(message.eventID);
+            if(item){clearTimeout(item.timeout);events.delete(message.eventID);item.resolve(message.accepted===true)}
+          }else if(message.type==="interface-error"||message.type==="interface-closed")fail(String(message.message||"Interface preview closed"));
+        },
+        dispatch(event){
+          if(closed||!started||events.size)return Promise.resolve(false);
+          const eventID=`event-${++eventSequence}`;
+          return new Promise(resolve=>{
+            const timeout=setTimeout(()=>fail("Interface action did not finish."),6500);
+            events.set(eventID,{resolve,timeout});
+            try{send({type:"interface-event",eventID,event})}catch{fail("Interface event could not be sent.")}
+          });
+        }
+      };
+      liveInterface=handle;
+      timer=setTimeout(()=>fail("Interface preview did not start."),40000);
+      try{send({type:"interface-open",files,route})}catch{fail("Interface preview could not be sent.")}
+      return startedPromise;
+    },
     destroy() {
+      liveInterface?.close();
       window.removeEventListener("message", onMessage);
       iframe.remove();
       for (const resolve of pending.values()) resolve({ tree: null, error: { kind: "internalError", message: "Preview sandbox closed" }, logs: [], diagnostics: [] });
