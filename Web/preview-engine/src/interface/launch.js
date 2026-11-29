@@ -18,7 +18,19 @@ export async function launchInterface({prepared, route, evaluate, evaluateImport
     loading.add(path);
     try{evaluateImport(module.code);loaded.add(path);return true}finally{loading.delete(path)}
   };
-  const globals=Object.freeze({...session.globals,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const localFiles=Object.create(null);
+  for(const [path,value] of Object.entries(prepared.fileSnapshot??{})){
+    if(typeof value==="string"&&normalizePackagePath(path)===path&&!path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))localFiles[path]=value;
+  }
+  const readFile=path=>{const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)?localFiles[name]:""};
+  const $file=Object.freeze({
+    exists(path){const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)},
+    read:readFile,
+    readJSON(path){try{const value=JSON.parse(readFile(path));return value&&typeof value==="object"&&!Array.isArray(value)?value:{}}catch{return {}}}
+  });
+  const storageNames=["getString","setString","getJSON","setJSON","compareAndSetString","compareAndSetJSON","remove","keys","clear"];
+  const $storage=Object.freeze(Object.fromEntries(storageNames.map(name=>[name,(...args)=>session.globals.$ui.request("storage."+name,args)])));
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   try {
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(launchError!==null)throw Error("[interface:script_error] "+launchError);

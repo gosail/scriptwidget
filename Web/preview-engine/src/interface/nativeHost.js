@@ -9,7 +9,9 @@ export function nativeInterfaceHost(sandboxDocument) {
     sandbox=null;renderer=null;handle=null;
   }
   window.__swCloseInterface=stop;
-  window.__swLaunchInterface=async (files,babel,route,resources={})=>{
+  window.__swPauseInterface=()=>handle?.pause();
+  window.__swResumeInterface=()=>handle?.resume();
+  window.__swLaunchInterface=async (files,babel,route,resources={},nativeMethods=[])=>{
     stop();const current=epoch;
     status.hidden=false;status.textContent="Starting…";root.inert=true;
     function fail(message){
@@ -21,7 +23,20 @@ export function nativeInterfaceHost(sandboxDocument) {
       renderer=createInterfaceRenderer({root,dispatch:event=>handle?.dispatch(event)??false,
         onError:error=>fail(error?.message??error),
         createWebView:options=>createPackageWebView({...options,files,resources})});
-      const opened=await sandbox.openInterface({files,route,onFrame:frame=>{if(current===epoch)renderer.render(frame)},onError:fail});
+      const rpc=Object.create(null);
+      const bridge=window.webkit?.messageHandlers?.interfaceHost;
+      if(bridge&&Array.isArray(nativeMethods)){
+        for(const method of nativeMethods){
+          if(typeof method!=="string"||!(/^(ui\.(close|url|reloadWidget)|storage\.(getString|setString|getJSON|setJSON|compareAndSetString|compareAndSetJSON|remove|keys|clear))$/.test(method)))continue;
+          rpc[method]=async(args,{signal})=>{
+            if(signal.aborted||current!==epoch)throw Error("[interface:cancelled]");
+            const value=await bridge.postMessage({method,args});
+            if(signal.aborted||current!==epoch)throw Error("[interface:cancelled]");
+            return value;
+          };
+        }
+      }
+      const opened=await sandbox.openInterface({files,route,rpc,onFrame:frame=>{if(current===epoch)renderer.render(frame)},onNotice:message=>{status.hidden=false;status.textContent=message},onError:fail});
       if(current!==epoch){opened.close();return false}
       handle=opened;root.inert=false;status.hidden=true;return true;
     }catch(error){fail(error?.message??error);return false}

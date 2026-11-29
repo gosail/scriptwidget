@@ -38,5 +38,13 @@ export function prepareInterface(compiler, files) {
     if(compiled.ok&&(bytes+=utf8ByteLength(compiled.code))>8*1024*1024)return error("import_limit","Interface compiled modules exceed the package budget.");
     imports[path]=compiled.ok?{ok:true,code:compiled.code}:{ok:false,message:compiled.message};
   }
-  return {ok:true,code:result.code,interface:config,manifest:decoded.manifest,imports};
+  const fileSnapshot=Object.create(null);
+  let fileBytes=0;
+  for(const path of paths){
+    if(typeof files[path]!=="string"||path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))continue;
+    const size=utf8ByteLength(files[path]);
+    if(size>2*1024*1024||(fileBytes+=size)>8*1024*1024)return error("file_limit","Interface files exceed the resource budget.");
+    fileSnapshot[path]=files[path];
+  }
+  return {ok:true,code:result.code,interface:config,manifest:decoded.manifest,imports,fileSnapshot};
 }

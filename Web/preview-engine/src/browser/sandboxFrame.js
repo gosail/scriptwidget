@@ -169,7 +169,7 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
           reply({type:"interface-rpc",id:current.id,rpcID:id,method:value.method,args:value.args});
         }else if(value.type==="error")closeInterface(String(value.message??"Interface execution failed.").slice(0,512),true);
       };
-      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports},route:message.route,methods:[...current.methods]});
+      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports,fileSnapshot:prepared.fileSnapshot},route:message.route,methods:[...current.methods]});
     }catch{if(live===current)closeInterface("Interface preview failed.",true)}
   }
   function handleInterface(message) {
