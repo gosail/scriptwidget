@@ -1,12 +1,11 @@
 // Incremental, keyed DOM adapter. Host owns the trusted presentation surface
 // and all resource/WebView access. No arbitrary HTML or CSS is injected here.
-export function createInterfaceRenderer({root, dispatch, document:doc=root?.ownerDocument, createWebView, onError=()=>{}}) {
+export function createInterfaceRenderer({root, dispatch, document:doc=root?.ownerDocument, onError=()=>{}}) {
   if(!root||!doc||typeof dispatch!=="function")throw new TypeError("Missing renderer adapter");
-  const tags={vstack:"div",hstack:"div",zstack:"div",scrollview:"div",list:"div",text:"span",button:"button",textfield:"input",textarea:"textarea",checkbox:"input",toggle:"input",slider:"input",select:"select",option:"option",spacer:"div",divider:"hr",form:"form",webview:"div"};
-  const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit",onMessage:"message"};
+  const tags={vstack:"div",hstack:"div",zstack:"div",scrollview:"div",list:"div",text:"span",button:"button",textfield:"input",textarea:"textarea",checkbox:"input",toggle:"input",slider:"input",select:"select",option:"option",spacer:"div",divider:"hr",form:"form"};
+  const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit"};
   const voidTags=new Set(["textfield","checkbox","toggle","slider","divider"]);
   let revision=0,disposed=false,records=[],inputSequence=0,inputAck=null;
-  const handles=new Set();
   const number=(x,fallback,min,max)=>{const n=typeof x==="number"||typeof x==="string"&&/^-?\d+(?:\.\d+)?$/.test(x)?Number(x):NaN;return Number.isFinite(n)?Math.min(max,Math.max(min,n)):fallback};
   const flatten=(v,out=[])=>{if(Array.isArray(v))for(const x of v)flatten(x,out);else if(v!==null)out.push(v);return out};
   const keyOf=(v,i)=>typeof v==="object"&&v.props?.key!==undefined?"k:"+String(v.props.key):"i:"+i;
@@ -21,18 +20,13 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       const p=v.props??{},e=v.events??{};
       if(p.key!==undefined&&(typeof p.key!=="string"&&!Number.isSafeInteger(p.key)||String(p.key).length>128))throw Error("[interface:invalid_key]");
       for(const [kind,id] of Object.entries(e))if(!Object.hasOwn(eventNames,kind)||typeof id!=="string"||!(/^(e\d+|\d+:\d+)$/.test(id)))throw Error("[interface:invalid_event]");
-      if(v.tag==="webview"){
-        if(typeof createWebView!=="function")throw Error("[interface:webview_unavailable]");
-        if((typeof p.html==="string")===(typeof p.src==="string"))throw Error("[interface:invalid_webview]");
-        if(typeof p.src==="string"&&(!/^[A-Za-z0-9_-][A-Za-z0-9_./-]*\.html?$/i.test(p.src)||p.src.split("/").some(x=>x===".."||x==="."||!x)))throw Error("[interface:invalid_webview_source]");
-      }
       const kids=v.children??[];visit(kids,depth+1);
       const keys=new Set();for(const [i,child] of flatten(kids).entries()){const key=keyOf(child,i);if(keys.has(key))throw Error("[interface:duplicate_key]");keys.add(key)}
     }
     visit(tree,0);
     const keys=new Set();for(const [i,v] of flatten(tree).entries()){const k=keyOf(v,i);if(keys.has(k))throw Error("[interface:duplicate_key]");keys.add(k)}
   }
-  function dispose(record){record.mounted=false;for(const child of record.children??[])dispose(child);if(record.handle&&handles.delete(record.handle)){try{record.handle.close()}catch{}}}
+  function dispose(record){record.mounted=false;for(const child of record.children??[])dispose(child);}
   function configure(record,v){
     const el=record.el,p=v.props??{},tag=v.tag,previous=record.props??{};
     const styles={display:"",flexDirection:"",gap:"",padding:"",minWidth:"",minHeight:"",overflow:"",gridTemplateAreas:"",width:"",flex:"",whiteSpace:"",fontSize:"",fontWeight:""};
@@ -99,7 +93,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
         Promise.resolve(dispatch({revision,id:record.events[kind],kind,value,...(tracked?{inputSequence:sequence}:{})})).then(settle,error=>{settle();onError(error)});
       }catch(error){settle();onError(error)}
     }
-    for(const [kind,name] of Object.entries(eventNames))if(kind!=="onMessage")el.addEventListener(name,event=>emit(kind,event));
+    for(const [kind,name] of Object.entries(eventNames))el.addEventListener(name,event=>emit(kind,event));
     if(tag==="form")el.addEventListener("submit",e=>e.preventDefault());
     if(tag==="textfield"||tag==="textarea"){
       el.addEventListener("compositionstart",()=>{record.composing=true});
@@ -107,7 +101,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
     }
     return record;
   }
-  function compatible(record,v){return record&&record.tag===tagOf(v)&&(record.tag!=="webview"||(record.props.html===v.props?.html&&record.props.src===v.props?.src))}
+  function compatible(record,v){return record&&record.tag===tagOf(v)}
   function reconcile(parent,old,values,stack=false){
     const byKey=new Map(old.map(r=>[r.key,r])),next=[];
     for(const [i,v] of flatten(values).entries()){
@@ -115,10 +109,8 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       if(compatible(record,v))byKey.delete(key);else record=create(v,key);
       next.push(record);
       if(record.tag==="#text"){if(record.el.textContent!==v)record.el.textContent=v;continue}
-      const fresh=!record.initialized;configure(record,v);
-      if(record.tag==="webview"){
-        if(fresh){record.handle=createWebView({container:record.el,html:record.props.html,src:record.props.src,onMessage:value=>{if(!disposed&&record.mounted&&record.events.onMessage)Promise.resolve(dispatch({revision,id:record.events.onMessage,kind:"onMessage",value})).catch(onError)}});if(!record.handle||typeof record.handle.close!=="function")throw Error("[interface:invalid_webview_adapter]");handles.add(record.handle)}
-      }else if(!voidTags.has(record.tag)){
+      configure(record,v);
+      if(!voidTags.has(record.tag)){
         record.children=reconcile(record.el,record.children,v.children??[],record.tag==="zstack");
         if(record.tag==="select"&&(!record.pendingInput||(inputAck&&inputAck.sequence>=record.pendingInput&&Object.values(record.events).includes(inputAck.id)))&&["string","number"].includes(typeof record.props.value)&&record.el.value!==String(record.props.value))record.el.value=String(record.props.value);
       }
@@ -140,6 +132,6 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
     catch(error){close();throw error}
     finally{inputAck=null}
   }
-  function close(){if(disposed)return;disposed=true;for(const r of records)dispose(r);for(const handle of handles){try{handle.close()}catch{}}handles.clear();records=[];root.replaceChildren()}
+  function close(){if(disposed)return;disposed=true;for(const r of records)dispose(r);records=[];root.replaceChildren()}
   return Object.freeze({render,close});
 }
