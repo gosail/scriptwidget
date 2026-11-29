@@ -12,7 +12,9 @@ Default tap: dispatch the existing explicit hit target first (button, toggle, li
 
 - `Web/preview-engine/src/interface/contract.js`: pure opt-in validation, bounded scalar launch params, URL encoding/decoding and explicit-action-first routing decision.
 - `Web/preview-engine/test/interfaceContract.test.js`: contract tests.
-- No production runtime, manifest reader, or UI is wired yet. This first commit does not change installed widget behavior.
+- `Web/preview-engine/src/interface/session.js`: persistent JSX callback registry, data-only render snapshots, revision-scoped event dispatch, lifecycle callbacks, and a host-selected bridge method allowlist. The session is an adapter, not a sandbox; the host must enforce isolation and authority.
+- `Web/preview-engine/test/interfaceSession.test.js`: state, stale events, lifecycle, denied methods, malformed payloads and close-during-request tests.
+- No production runtime, manifest reader, compiler or UI is wired yet. Installed widget behavior remains unchanged. The manifest changes must be coordinated with the Swift readers and generated shared assets before activation.
 
 ## PR scope / acceptance (unchecked until verified)
 
