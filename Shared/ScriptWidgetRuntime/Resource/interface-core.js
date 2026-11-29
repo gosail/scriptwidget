@@ -1,0 +1,380 @@
+// Generated; do not edit. Native JSX session core.
+(function(){
+/// In-memory package file system. Paths follow
+/// ScriptWidgetPackage.resolvedPackageURL: relative, standardized, and never
+/// outside the package root. Content is preloaded because $import and $file
+/// are synchronous in the native runtime.
+function normalizePackagePath(relativePath) {
+  if (typeof relativePath !== "string" || relativePath === "" || relativePath.startsWith("/")) return null;
+  if (relativePath.includes("\\") || relativePath.includes("\0")) return null;
+  const parts = [];
+  for (const part of relativePath.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  return parts.length === 0 ? null : parts.join("/");
+}
+
+function createPackageFileSystem(files) {
+  const entries = new Map();
+  for (const [name, content] of Object.entries(files ?? {})) {
+    const normalized = normalizePackagePath(name);
+    if (normalized !== null && (typeof content === "string" || content instanceof Uint8Array)) entries.set(normalized, content);
+  }
+  return {
+    read(relativePath) {
+      const normalized = normalizePackagePath(relativePath);
+      const value = normalized === null ? null : entries.get(normalized);
+      return typeof value === "string" ? value : null;
+    },
+    paths() { return [...entries.keys()].sort(); },
+  };
+}
+
+// Shared interface contract. Pure data only: native adapters must supply trusted
+// installation identity and revalidate permissions, files and session at dispatch.
+// Not registered in production runtimes until all manifest readers are updated.
+function validateInterface(config, paths) {
+  if (config === undefined) return null;
+  if (!config || typeof config !== "object" || Array.isArray(config) || ![Object.prototype,null].includes(Object.getPrototypeOf(config))) throw new Error("[invalid_interface] Expected an interface object.");
+  if (Object.keys(config).some(k => k !== "entry" && k !== "presentation") || config.entry !== "app.jsx") throw new Error("[invalid_interface] The only interface entry is app.jsx.");
+  const presentation = config.presentation === undefined ? "auto" : config.presentation;
+  if (!["auto","fullscreen","window"].includes(presentation)) throw new Error("[invalid_interface] Invalid presentation.");
+  if (!Array.isArray(paths) || !paths.includes("app.jsx") || paths.filter(p => typeof p === "string" && p.toLowerCase() === "app.jsx").length !== 1) throw new Error("[invalid_interface] Missing or ambiguous app.jsx.");
+  return Object.freeze({entry:"app.jsx",presentation});
+}
+
+function normalizeRoute(path="/",params={}) {
+  if (typeof path !== "string" || path.length > 256 || !/^\/(?:[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(path)) throw new Error("[invalid_route] Invalid page path.");
+  if (!params || typeof params !== "object" || Array.isArray(params) || ![Object.prototype,null].includes(Object.getPrototypeOf(params))) throw new Error("[invalid_route] Expected a parameter object.");
+  const entries=Object.entries(params);
+  if (entries.length>24) throw new Error("[invalid_route] Too many parameters.");
+  const clean=Object.create(null);
+  for (const [key,value] of entries) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) throw new Error("[invalid_route] Invalid parameter name.");
+    if (!(value===null || typeof value==="boolean" || typeof value==="number" && Number.isFinite(value) || typeof value==="string" && value.length<=1024)) throw new Error("[invalid_route] Invalid parameter value.");
+    clean[key]=value;
+  }
+  const json=JSON.stringify(clean);
+  if (encodeURIComponent(json).length>4096) throw new Error("[invalid_route] Parameters too large.");
+  return Object.freeze({path,params:Object.freeze(clean)});
+}
+
+function interfaceURL(owner,path="/",params={}) {
+  const route=normalizeRoute(path,params);
+  return "scriptwidget://interface?owner="+encodeURIComponent(validOwner(owner))+"&path="+encodeURIComponent(route.path)+"&params="+encodeURIComponent(JSON.stringify(route.params));
+}
+
+function parseInterfaceURL(url) {
+  if(typeof url!=="string" || url.length>8192 || !url.startsWith("scriptwidget://interface?")) throw new Error("[invalid_route] Invalid interface URL.");
+  const fields=Object.create(null);
+  for(const part of url.slice("scriptwidget://interface?".length).split("&")){
+    const i=part.indexOf("=");
+    const key=part.slice(0,i);
+    if(i<1 || !["owner","path","params"].includes(key) || Object.hasOwn(fields,key)) throw new Error("[invalid_route] Unknown or duplicate field.");
+    fields[key]=decodeURIComponent(part.slice(i+1));
+  }
+  if(Object.keys(fields).length!==3) throw new Error("[invalid_route] Missing field.");
+  const owner=validOwner(fields.owner);
+  const route=normalizeRoute(fields.path,JSON.parse(fields.params));
+  return Object.freeze({owner,...route});
+}
+
+function resolveWidgetTap({owner,interfaceConfig,explicitAction=null}) {
+  // Existing hit testing/dispatch stays authoritative: even an action that fails
+  // must not fall through into launching an unrelated interface.
+  if (explicitAction !== null && explicitAction !== undefined) return Object.freeze({kind:"existingAction",action:explicitAction});
+  if (interfaceConfig == null) return Object.freeze({kind:"legacy"});
+  return Object.freeze({kind:"interface",url:interfaceURL(owner)});
+}
+
+function validOwner(owner) {
+  if (typeof owner !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(owner)) throw new Error("[invalid_route] Invalid installation identity.");
+  return owner;
+}
+
+function copyJSON(value) {
+  let count=0, bytes=0;
+  const seen=new Set();
+  function charge(text){
+    // Count UTF-8 bytes of the JSON representation without allocating a
+    // second potentially huge byte array. Reject during traversal.
+    for(const character of text){
+      const code=character.codePointAt(0);
+      bytes+=code<=0x7f?1:code<=0x7ff?2:code<=0xffff?3:4;
+      if(bytes>512*1024)throw new Error("[interface:payload_limit]");
+    }
+  }
+  function copy(v,depth) {
+    if (++count>4096 || depth>24) throw new Error("[interface:payload_limit]");
+    if (v===null || typeof v==="boolean" || typeof v==="number" && Number.isFinite(v)){charge(JSON.stringify(v));return v}
+    if(typeof v==="string"){if(v.length>262144)throw new Error("[interface:payload_limit]");charge(JSON.stringify(v));return v}
+    if(!v || typeof v!=="object" || seen.has(v)) throw new Error("[interface:invalid_payload]");
+    seen.add(v);
+    let out;
+    charge("[]");
+    if(Array.isArray(v)){
+      if(v.length>4096 || Object.keys(v).length!==v.length)throw new Error("[interface:invalid_payload]");
+      out=[];
+      for(let i=0;i<v.length;i++){
+        const desc=Object.getOwnPropertyDescriptor(v,String(i));
+        if(!desc || !("value" in desc))throw new Error("[interface:invalid_payload]");
+        if(i)charge(",");
+        out.push(copy(desc.value,depth+1));
+      }
+    }else {
+      if(![Object.prototype,null].includes(Object.getPrototypeOf(v))) throw new Error("[interface:invalid_payload]");
+      out=Object.create(null);
+      let first=true;
+      for(const key of Object.keys(v)){
+        if(["__proto__","constructor","prototype"].includes(key))throw new Error("[interface:invalid_payload]");
+        if(!first)charge(",");first=false;
+        charge(JSON.stringify(key));charge(":");
+        const desc=Object.getOwnPropertyDescriptor(v,key);
+        if(!desc || !("value" in desc))throw new Error("[interface:invalid_payload]");
+        out[key]=copy(desc.value,depth+1);
+      }
+    }
+    seen.delete(v);return out;
+  }
+  const result=copy(value,0);
+  if(JSON.stringify(result).length>512*1024)throw new Error("[interface:payload_limit]");
+  return result;
+}
+
+// Persistent interface realm adapter. This is not a security sandbox: only
+// run within an isolated realm, with a separately authorized host adapter.
+
+function createInterfaceSession({ route, publish, invoke, methods = [], onError = () => {} }) {
+  if (typeof publish !== "function" || typeof invoke !== "function") throw new TypeError("Missing host adapter");
+  const allowed = new Set(methods);
+  const lifecycle = new Map();
+  const nodes = new WeakSet();
+  const pendingRequests = new Set();
+  let inputAck=null;
+  let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
+  let currentRoute=normalizeRoute(route?.path,route?.params);
+  const history=[];
+  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext"];
+  const fail = code => { throw new Error(`[interface:${code}]`); };
+  const requireOpen = () => { if (closed) fail("closed"); };
+  function createElement(tag, props, children) {
+    requireOpen();
+    if (tag === "Fragment") return children ?? [];
+    if (typeof tag === "function") return tag({...props, children});
+    if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
+    if (["webview","iframe","html","script","object","embed"].includes(tag)) fail("unsupported_tag");
+    const node = Object.freeze({tag, props: {...props}, children: children ?? []});
+    nodes.add(node);
+    return node;
+  }
+  function render(root) {
+    requireOpen();
+    if (!active) fail("paused");
+    const nextHandlers = new Map(), nextIdentities = new Map();
+    let count = 0;
+    const nextRevision = revision + 1;
+    // The DOM renderer flattens nested arrays and ignores empty children.
+    // Share a sibling identity space across those same array boundaries;
+    // a Fragment or conditional null must not remount a surviving keyed node.
+    function visit(value, depth, parentPath, siblings) {
+      if (++count > 4096 || depth > 48) fail("tree_limit");
+      if (value === null || value === undefined || typeof value === "boolean") return null;
+      if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings));
+      const index=siblings.index++;
+      if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) return String(value);
+      if (!nodes.has(value)) fail("invalid_node");
+      const key=value.props.key;
+      if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");
+      const part=JSON.stringify(key===undefined?["index",index]:["key",String(key)]);
+      if(siblings.keys.has(part))fail("duplicate_key");siblings.keys.add(part);
+      const path=parentPath+"/"+part;
+      const props = Object.create(null), events = Object.create(null);
+      for (const [key, item] of Object.entries(value.props)) {
+        if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
+        if (item === undefined) continue;
+        if (["onClick","onChange","onInput","onSubmit"].includes(key)) {
+          if (typeof item !== "function") fail("invalid_handler");
+          const identity=JSON.stringify([path,value.tag,value.props.key??null,key]);
+          const existing=identities.get(identity);
+          const id=existing?.id ?? "e"+(++serial);
+          const first=existing?.first ?? nextRevision;
+          nextIdentities.set(identity,{id,first});
+          nextHandlers.set(id, {kind:key, fn:item, first});
+          events[key] = id;
+        } else {
+          if (/^on/i.test(key) || typeof item === "function") fail("invalid_prop");
+          props[key] = copyJSON(item);
+        }
+      }
+      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()})};
+    }
+    const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
+    if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
+    // Publish a data-only snapshot; callbacks stay in this realm.
+    const snapshot = {revision:nextRevision, tree, ...(inputAck?{inputAck}:{})};
+    const previous = handlers, previousIdentities = identities, previousRevision = revision;
+    handlers = nextHandlers; identities=nextIdentities; revision = nextRevision;
+    try { publish(snapshot); }
+    catch (e) { if (!closed && revision === nextRevision) { handlers=previous; identities=previousIdentities; revision=previousRevision; } throw e; }
+    return revision;
+  }
+  function enqueue(fn) {
+    const next = queue.then(fn);
+    queue = next.catch(() => {});
+    return next;
+  }
+  function dispatch(event) {
+    // Accept queued events only for the same continuously mounted identity.
+    // A removed/replaced target receives a new token and cannot be replayed.
+    if (closed || !active || pending >= 64 || !Number.isSafeInteger(event?.revision) || event.revision > revision || typeof event.id !== "string") return Promise.resolve(false);
+    const generation=epoch, handler=handlers.get(event.id);
+    if(!handler || event.revision<handler.first || handler.kind!==event.kind)return Promise.resolve(false);
+    let value;try{value=copyJSON(event.value ?? null)}catch{return Promise.resolve(false)}
+    pending++;
+    return enqueue(async () => {
+      if(closed || !active || generation!==epoch)return false;
+      const current=handlers.get(event.id);
+      if(!current || event.revision<current.first || current.kind!==event.kind)return false;
+      inputAck=Number.isSafeInteger(event.inputSequence)&&event.inputSequence>0?{id:event.id,sequence:event.inputSequence}:null;
+      try {await current.fn(value);return !closed && active && generation===epoch;}
+      catch(error){if(!closed && active && generation===epoch)onError(error);return false;}
+      finally {inputAck=null}
+    }).finally(()=>pending--);
+  }
+  function on(event, fn) {
+    requireOpen();
+    if (!["pause","resume","close","navigate"].includes(event) || typeof fn !== "function") fail("invalid_lifecycle");
+    if (!lifecycle.has(event)) lifecycle.set(event, new Set());
+    const listeners = lifecycle.get(event);
+    if (listeners.size >= 32) fail("listener_limit");
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+  function emit(event, value) {
+    const results=[];
+    for(const fn of [...(lifecycle.get(event)??[])]){
+      try{results.push(Promise.resolve(fn(value)).catch(error=>{if(!closed)onError(error)}))}
+      catch(error){if(!closed)onError(error)}
+    }
+    return Promise.allSettled(results);
+  }
+  async function request(method, args = null) {
+    requireOpen();
+    if (!active || typeof method !== "string" || !allowed.has(method)) fail("bridge_denied");
+    const data = copyJSON(args);
+    // The host adapter independently validates owner, grants, session, and method.
+    if(pendingRequests.size>=16)fail("bridge_busy");
+    const generation=epoch;
+    let rejectCancellation;
+    const cancellation=new Promise((_,reject)=>{rejectCancellation=reject});
+    const request={cancel:()=>rejectCancellation(new Error("[interface:cancelled]"))};
+    pendingRequests.add(request);
+    try {
+      // Race cancellation independently of the host: a stuck or non-cooperative
+      // adapter cannot retain a request slot or deliver a late result.
+      const work=new Promise((resolve,reject)=>{try{resolve(invoke(method,data))}catch(error){reject(error)}});
+      const result=await Promise.race([work,cancellation]);
+      requireOpen();
+      if(!active || generation!==epoch || !allowed.has(method))fail("bridge_stale");
+      return copyJSON(result ?? null);
+    } finally {pendingRequests.delete(request)}
+  }
+  function cancelRequests(){
+    for(const request of pendingRequests)request.cancel();
+    pendingRequests.clear();
+  }
+  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); emit("pause"); } }
+  function resume() { if (!closed && !active) { active=true; emit("resume"); } }
+  let closing=null;
+  function close() {
+    if (closed) return closing;
+    closed=true; active=false; epoch++; cancelRequests(); handlers.clear(); identities.clear();
+    closing=emit("close"); lifecycle.clear(); allowed.clear();
+    return closing;
+  }
+  async function navigate(path,params){
+    requireOpen();if(!active)fail("paused");
+    if(history.length>=64)fail("navigation_limit");
+    const next=normalizeRoute(path,params);
+    history.push(currentRoute);currentRoute=next;
+    await emit("navigate",currentRoute);return true;
+  }
+  async function back(){
+    requireOpen();if(!active)fail("paused");
+    if(!history.length)return false;
+    currentRoute=history.pop();await emit("navigate",currentRoute);return true;
+  }
+  const $ui = Object.freeze({getParams:()=>currentRoute.params, getPath:()=>currentRoute.path, on, request,
+    isAvailable:(method)=>!closed&&active&&(method===undefined||localMethods.includes(method)||allowed.has(method)),
+    capabilities:()=>Object.freeze(closed||!active?[]:[...new Set([...localMethods,...allowed])]),
+    close:()=>request("ui.close"),
+    reloadWidget:()=>request("ui.reloadWidget"),
+    navigate, back, open:navigate,
+    url:(path,params)=>request("ui.url",normalizeRoute(path,params)),
+    getContext:async()=>Object.freeze({path:currentRoute.path,params:currentRoute.params,canGoBack:history.length>0})
+  });
+  // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
+  const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
+}
+
+
+// Same-realm session launcher. The host must impose an isolated realm,
+// execution deadlines and termination; never evaluate untrusted code in the UI.
+
+// Engine-neutral entry point: native hosts own their JS realm, deadlines,
+// permission checks and renderer. No DOM, Worker or browser globals needed.
+function beginInterface({prepared, route, evaluate, evaluateImport, publish, invoke, methods=[], onError=()=>{}}) {
+  if(!prepared?.ok || typeof prepared.code!=="string" || prepared.interface?.entry!=="app.jsx")throw Error("[interface:invalid_prepared]");
+  if(typeof evaluate!=="function" || typeof publish!=="function")throw new TypeError("An isolated evaluator and renderer are required");
+  let count=0, launchError=null;
+  const session=createInterfaceSession({route,invoke,methods,onError,publish:frame=>{publish(frame);count++}});
+  const loaded=new Set(), loading=new Set();
+  const $import=relative=>{
+    const path=normalizePackagePath(relative);
+    const module=path===null?null:prepared.imports?.[path];
+    if(path===null||!module?.ok||typeof evaluateImport!=="function")return false;
+    if(loaded.has(path))return true;
+    if(loading.has(path))throw Error("[interface:cyclic_import]");
+    loading.add(path);
+    try{evaluateImport(module.code);loaded.add(path);return true}finally{loading.delete(path)}
+  };
+  const localFiles=Object.create(null);
+  for(const [path,value] of Object.entries(prepared.fileSnapshot??{})){
+    if(typeof value==="string"&&normalizePackagePath(path)===path&&!path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))localFiles[path]=value;
+  }
+  const readFile=path=>{const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)?localFiles[name]:""};
+  const $file=Object.freeze({
+    exists(path){const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)},
+    read:readFile,
+    readJSON(path){try{const value=JSON.parse(readFile(path));return value&&typeof value==="object"&&!Array.isArray(value)?value:{}}catch{return {}}}
+  });
+  const storageNames=["getString","setString","getJSON","setJSON","compareAndSetString","compareAndSetJSON","remove","keys","clear"];
+  const $storage=Object.freeze(Object.fromEntries(storageNames.map(name=>[name,(...args)=>session.globals.$ui.request("storage."+name,args)])));
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const ready=(async()=>{
+    try {
+      await evaluate(prepared.code+"\n;return await $main();",globals);
+      if(launchError!==null)throw Error("[interface:script_error] "+launchError);
+      if(count===0)throw Error("[interface:missing_render]");
+      return session;
+    }catch(e){session.close();throw e}
+  })();
+  // Return the live handle synchronously so hosts can cancel startup before
+  // a pending native operation or the first render has completed.
+  return Object.freeze({session,ready});
+}
+
+// Browser and existing adapters retain the original Promise-based contract.
+async function launchInterface(options) {
+  return await beginInterface(options).ready;
+}
+
+Object.defineProperty(globalThis,"ScriptWidgetInterfaceCore",{value:Object.freeze({beginInterface}),writable:false,configurable:false});
+})();
