@@ -16,3 +16,29 @@ test("normal close awaits bounded-host cleanup callbacks",async()=>{let release;
 test("WebView replacement invalidates previous content event token",async()=>{const frames=[],calls=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});const {$element,$render}=s.globals;const draw=html=>$render($element.createElement("webview",{key:"web",html,onMessage:()=>calls.push(html)},[]));draw("first");const f=frames[0];draw("second");if(f.tree.events.onMessage===frames[1].tree.events.onMessage)throw Error("reused old content token");if(await s.dispatch({revision:f.revision,id:f.tree.events.onMessage,kind:"onMessage",value:"old"}))throw Error("stale message accepted");if(calls.length)throw Error("stale callback invoked");await s.close()});
 
 test("local navigation changes route and back restores it",async()=>{const s=createInterfaceSession({publish:()=>{},invoke:async()=>null});const {$ui}=s.globals;const paths=[];$ui.on("navigate",route=>paths.push(route.path));if(!$ui.isAvailable("ui.navigate")||$ui.isAvailable("ui.reloadWidget"))throw Error("capability mismatch");await $ui.navigate("/date",{date:"2026-12-10"});if($ui.getParams().date!=="2026-12-10")throw Error("params");await $ui.back();if($ui.getPath()!=="/"||paths.join(",")!=="/date,/")throw Error("history");await s.close()});
+
+test("event identities follow flattened DOM siblings, not Fragment array boundaries",async()=>{
+  const frames=[],calls=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+  const {$element,$render}=s.globals;
+  const button=label=>$element.createElement("button",{key:"stable",onClick:()=>calls.push(label)},[label]);
+  $render([null,[button("first")]]);
+  const f=frames.at(-1),id=f.tree[1][0].events.onClick;
+  $render(button("second"));
+  if(frames.at(-1).tree.events.onClick!==id)throw Error("fragment remounted a continuous key");
+  if(!await s.dispatch({revision:f.revision,id,kind:"onClick"}))throw Error("queued event lost");
+  if(calls.join(",")!=="second")throw Error("stale handler");
+  let rejected=false;try{$render([[button("a")],[button("b")]])}catch{rejected=true}
+  if(!rejected)throw Error("duplicate flattened key accepted");
+  $render(null);$render([button("remount")]);
+  if(frames.at(-1).tree[0].events.onClick===id)throw Error("remount reused stale identity");
+  await s.close();
+});
+
+test("unkeyed event identity ignores empty siblings, but changes on a real position shift",async()=>{
+  const frames=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+  const {$element,$render}=s.globals;const button=()=>$element.createElement("button",{onClick:()=>{}},[]);
+  $render([null,[false,button()]]);const id=frames.at(-1).tree[1][1].events.onClick;
+  $render([button()]);if(frames.at(-1).tree[0].events.onClick!==id)throw Error("empty node changed identity");
+  $render(["text",button()]);if(frames.at(-1).tree[1].events.onClick===id)throw Error("position shift reused identity");
+  await s.close();
+});
