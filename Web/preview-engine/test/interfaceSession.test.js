@@ -42,3 +42,34 @@ test("unkeyed event identity ignores empty siblings, but changes on a real posit
   $render(["text",button()]);if(frames.at(-1).tree[1].events.onClick===id)throw Error("position shift reused identity");
   await s.close();
 });
+
+test("cancellation releases request slots even when the host never settles",async()=>{
+  const pending=[],s=createInterfaceSession({publish:()=>{},methods:["read"],invoke:()=>new Promise(resolve=>pending.push(resolve))});
+  const {$ui}=s.globals;
+  const requests=Array.from({length:16},()=>$ui.request("read").then(()=>false,e=>e.message.includes("cancelled")));
+  if(pending.length!==16)throw Error("requests not dispatched");
+  s.pause();
+  if($ui.capabilities().length||$ui.isAvailable("read"))throw Error("paused capabilities inconsistent");
+  s.resume();
+  const fresh=$ui.request("read");
+  if(pending.length!==17)throw Error("cancelled request retained a slot");
+  if(!(await Promise.all(requests)).every(Boolean))throw Error("requests not immediately cancelled");
+  pending[0]("old");pending[16]("fresh");
+  if(await fresh!=="fresh")throw Error("new request failed");
+  const last=$ui.request("read").then(()=>false,e=>e.message.includes("cancelled"));
+  await s.close();
+  if(!await last)throw Error("close did not cancel unresolved request");
+});
+
+test("payload copy rejects sparse and accessor arrays and enforces UTF-8 byte limits",()=>{
+  let accessed=false;
+  const getter=[];Object.defineProperty(getter,"0",{enumerable:true,get(){accessed=true;return "secret"}});
+  const custom=[1];custom.extra=2;
+  const sparse=new Array(1);
+  for(const value of [getter,custom,sparse,"雪".repeat(180000),["雪".repeat(100000),"雪".repeat(100000)]]){
+    let rejected=false;try{copyJSON(value)}catch{rejected=true}
+    if(!rejected)throw Error("invalid payload accepted");
+  }
+  if(accessed)throw Error("array accessor executed");
+  if(copyJSON(["雪",false,3]).join(",")!=="雪,false,3")throw Error("valid JSON changed");
+});
