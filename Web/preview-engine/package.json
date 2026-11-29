@@ -18,7 +18,9 @@
     "coverage": "node scripts/coverage-report.mjs",
     "compare": "node scripts/compare-snapshots.mjs",
     "build:interface": "node scripts/build-native-interface.mjs",
-    "check:interface": "node scripts/build-native-interface.mjs --check"
+    "check:interface": "node scripts/build-native-interface.mjs --check",
+    "build:interface-core": "node scripts/build-native-session.mjs",
+    "check:interface-core": "node scripts/build-native-session.mjs --check"
   },
   "license": "Apache-2.0"
 }
