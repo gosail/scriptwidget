@@ -30,6 +30,6 @@ export function interfaceWorkerBootstrap(launch, scope=self) {
     if(m.type==="event"&&typeof m.id==="string"){
       try{send({type:"event-result",id:m.id,accepted:await session.dispatch(m.event)})}catch{fail()}
     }
-    if(m.type==="close"){closed=true;session.close();send({type:"closed"})}
+    if(m.type==="close"){closed=true;await session.close();send({type:"closed"})}
   });
 }

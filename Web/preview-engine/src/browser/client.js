@@ -19,7 +19,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
   else iframe.srcdoc = sandboxDocument;
 
   const pending = new Map();
-  let liveInterface = null;
+  let liveInterface = null, destroyed = false;
   let sequence = 0;
   let resolveReady;
   let rejectReady;
@@ -98,11 +98,13 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
     },
     async openInterface({files, route, onFrame, onError = () => {}}) {
       await ready;
+      if(destroyed)throw new Error("Preview sandbox closed");
       if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
       liveInterface?.close();
       const id = `ui-${++sequence}`;
       let closed=false, started=false, eventSequence=0, timer;
-      const events=new Map();
+      const events=new Map(), waiting=[];
+      let inFlight=null;
       let resolveStarted, rejectStarted;
       const startedPromise=new Promise((resolve,reject)=>{resolveStarted=resolve;rejectStarted=reject});
       const send=message=>iframe.contentWindow?.postMessage({...message,id},"*");
@@ -112,9 +114,17 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         try{send({type:"interface-close"})}catch{}
         if(!started)rejectStarted(new Error(reason));
         for(const {resolve,timeout} of events.values()){clearTimeout(timeout);resolve(false)}
-        events.clear();if(liveInterface?.id===id)liveInterface=null;
+        events.clear();waiting.length=0;inFlight=null;if(liveInterface?.id===id)liveInterface=null;
       }
       function fail(reason){if(!closed){close(reason);onError(reason)}}
+      function pump(){
+        if(closed||!started||inFlight!==null||!waiting.length)return;
+        const eventID=waiting.shift(),item=events.get(eventID);
+        if(!item)return pump();
+        inFlight=eventID;
+        item.timeout=setTimeout(()=>fail("Interface action did not finish."),6500);
+        try{send({type:"interface-event",eventID,event:item.event})}catch{fail("Interface event could not be sent.")}
+      }
       const handle={
         id,close,
         receive(message){
@@ -125,16 +135,18 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
             started=true;clearTimeout(timer);resolveStarted(handle);
           }else if(message.type==="interface-event-result"){
             const item=events.get(message.eventID);
-            if(item){clearTimeout(item.timeout);events.delete(message.eventID);item.resolve(message.accepted===true)}
+            if(item&&message.eventID===inFlight){
+              clearTimeout(item.timeout);events.delete(message.eventID);inFlight=null;item.resolve(message.accepted===true);pump();
+            }
           }else if(message.type==="interface-error"||message.type==="interface-closed")fail(String(message.message||"Interface preview closed"));
         },
         dispatch(event){
-          if(closed||!started||events.size)return Promise.resolve(false);
+          if(closed||!started)return Promise.resolve(false);
+          if(events.size>=64){onError("Interface input queue is full; retry the action.");return Promise.resolve(false)}
           const eventID=`event-${++eventSequence}`;
           return new Promise(resolve=>{
-            const timeout=setTimeout(()=>fail("Interface action did not finish."),6500);
-            events.set(eventID,{resolve,timeout});
-            try{send({type:"interface-event",eventID,event})}catch{fail("Interface event could not be sent.")}
+            events.set(eventID,{resolve,timeout:null,event});
+            waiting.push(eventID);pump();
           });
         }
       };
@@ -144,6 +156,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       return startedPromise;
     },
     destroy() {
+      destroyed=true;
       liveInterface?.close();
       window.removeEventListener("message", onMessage);
       iframe.remove();

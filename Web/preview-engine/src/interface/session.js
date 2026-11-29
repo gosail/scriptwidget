@@ -102,10 +102,12 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     return () => listeners.delete(fn);
   }
   function emit(event) {
-    for (const fn of [...(lifecycle.get(event) ?? [])]) {
-      try { Promise.resolve(fn()).catch(error => { if (!closed) onError(error); }); }
-      catch (error) { if (!closed) onError(error); }
+    const results=[];
+    for(const fn of [...(lifecycle.get(event)??[])]){
+      try{results.push(Promise.resolve(fn()).catch(error=>{if(!closed)onError(error)}))}
+      catch(error){if(!closed)onError(error)}
     }
+    return Promise.allSettled(results);
   }
   async function request(method, args = null) {
     requireOpen();
@@ -123,10 +125,12 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   }
   function pause() { if (!closed && active) { active=false; epoch++; emit("pause"); } }
   function resume() { if (!closed && !active) { active=true; emit("resume"); } }
+  let closing=null;
   function close() {
-    if (closed) return;
+    if (closed) return closing;
     closed=true; active=false; epoch++; handlers.clear(); identities.clear();
-    emit("close"); lifecycle.clear(); allowed.clear();
+    closing=emit("close"); lifecycle.clear(); allowed.clear();
+    return closing;
   }
   const $ui = Object.freeze({getParams:()=>initial.params, getPath:()=>initial.path, on, request,
     isAvailable:()=>!closed,

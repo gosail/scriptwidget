@@ -42,3 +42,5 @@ Mobile default: content fills the available host window (not forced removal of O
 ## P0 remediation
 
 - Incremental DOM reconciliation preserves same-key/same-type controls and unchanged WebViews. Stable event tokens are valid only while their mounted identity survives; queued events targeting removed nodes are rejected. Pause invalidates outstanding bridge results. Host authorization, native adapters, real browser input/composition behavior and full lifecycle acceptance remain pending.
+
+- Browser client buffers up to 64 ordered actions instead of silently rejecting every input while busy. Normal close sends a cooperative close request before a 350 ms hard termination; error exits remain immediate. Renderer failures close partially mounted WebViews. Real browser and native integration are not yet verified.

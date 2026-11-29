@@ -93,8 +93,19 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
     const waiting=pending.get(current.compileID);
     pending.delete(current.compileID);
     waiting?.({ok:false});
-    current.worker?.terminate();
-    if (current.url) URL.revokeObjectURL(current.url);
+    const finish=()=>{
+      current.worker?.terminate();
+      if(current.url){URL.revokeObjectURL(current.url);current.url=null}
+    };
+    // Normal user close gives the script a short bounded cleanup opportunity.
+    // Timeout/error exits remain immediate; never let a stuck worker block exit.
+    if(!error&&current.worker&&current.ready){
+      const deadline=setTimeout(finish,350);
+      current.worker.onmessage=event=>{
+        try{if(JSON.parse(event.data)?.type==="closed"){clearTimeout(deadline);finish()}}catch{}
+      };
+      try{current.worker.postMessage({type:"close"})}catch{clearTimeout(deadline);finish()}
+    }else finish();
     reply({type:error?"interface-error":"interface-closed",id:current.id,message:reason});
   }
   function armInterface(current, reason, ms=5050) {

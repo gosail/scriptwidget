@@ -6,6 +6,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
   const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit"};
   const voidTags=new Set(["textfield","checkbox","toggle","slider","divider"]);
   let revision=0,disposed=false,records=[];
+  const handles=new Set();
   const number=(x,fallback,min,max)=>{const n=typeof x==="number"||typeof x==="string"&&/^-?\d+(?:\.\d+)?$/.test(x)?Number(x):NaN;return Number.isFinite(n)?Math.min(max,Math.max(min,n)):fallback};
   const flatten=(v,out=[])=>{if(Array.isArray(v))for(const x of v)flatten(x,out);else if(v!==null)out.push(v);return out};
   const keyOf=(v,i)=>typeof v==="object"&&v.props?.key!==undefined?"k:"+String(v.props.key):"i:"+i;
@@ -31,7 +32,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
     visit(tree,0);
     const keys=new Set();for(const [i,v] of flatten(tree).entries()){const k=keyOf(v,i);if(keys.has(k))throw Error("[interface:duplicate_key]");keys.add(k)}
   }
-  function dispose(record){for(const child of record.children??[])dispose(child);try{record.handle?.close()}catch{}}
+  function dispose(record){for(const child of record.children??[])dispose(child);if(record.handle&&handles.delete(record.handle)){try{record.handle.close()}catch{}}}
   function configure(record,v){
     const el=record.el,p=v.props??{},tag=v.tag,previous=record.props??{};
     const styles={display:"",flexDirection:"",gap:"",padding:"",minWidth:"",minHeight:"",overflow:"",gridTemplateAreas:"",width:"",flex:"",whiteSpace:"",fontSize:"",fontWeight:""};
@@ -91,7 +92,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       if(record.tag==="#text"){if(record.el.textContent!==v)record.el.textContent=v;continue}
       const fresh=!record.initialized;configure(record,v);
       if(record.tag==="webview"){
-        if(fresh){record.handle=createWebView({container:record.el,html:record.props.html,src:record.props.src});if(!record.handle||typeof record.handle.close!=="function")throw Error("[interface:invalid_webview_adapter]")}
+        if(fresh){record.handle=createWebView({container:record.el,html:record.props.html,src:record.props.src});if(!record.handle||typeof record.handle.close!=="function")throw Error("[interface:invalid_webview_adapter]");handles.add(record.handle)}
       }else if(!voidTags.has(record.tag)){
         record.children=reconcile(record.el,record.children,v.children??[],record.tag==="zstack");
         if(record.tag==="select"&&typeof record.props.value==="string"&&record.el.value!==record.props.value)record.el.value=record.props.value;
@@ -109,8 +110,9 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
     if(disposed)throw Error("[interface:renderer_closed]");
     if(!Number.isSafeInteger(snapshot?.revision)||snapshot.revision<=revision)return false;
     validate(snapshot.tree,snapshot.revision);
-    records=reconcile(root,records,snapshot.tree);revision=snapshot.revision;return true;
+    try{records=reconcile(root,records,snapshot.tree);revision=snapshot.revision;return true}
+    catch(error){close();throw error}
   }
-  function close(){if(disposed)return;disposed=true;for(const r of records)dispose(r);records=[];root.replaceChildren()}
+  function close(){if(disposed)return;disposed=true;for(const r of records)dispose(r);for(const handle of handles){try{handle.close()}catch{}}handles.clear();records=[];root.replaceChildren()}
   return Object.freeze({render,close});
 }
