@@ -29,22 +29,21 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     const nextHandlers = new Map(), nextIdentities = new Map();
     let count = 0;
     const nextRevision = revision + 1;
-    function visit(value, depth, path) {
+    // The DOM renderer flattens nested arrays and ignores empty children.
+    // Share a sibling identity space across those same array boundaries;
+    // a Fragment or conditional null must not remount a surviving keyed node.
+    function visit(value, depth, parentPath, siblings) {
       if (++count > 4096 || depth > 48) fail("tree_limit");
       if (value === null || value === undefined || typeof value === "boolean") return null;
+      if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings));
+      const index=siblings.index++;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) return String(value);
-      if (Array.isArray(value)) {
-        const keys = new Set();
-        return value.map((x,i) => {
-          const key = nodes.has(x) ? x.props.key : undefined;
-          if (key !== undefined && (typeof key !== "string" && !Number.isSafeInteger(key) || String(key).length > 128)) fail("invalid_key");
-          const segment = key === undefined ? ["index",i] : ["key",String(key)];
-          const part = JSON.stringify(segment);
-          if(keys.has(part))fail("duplicate_key");keys.add(part);
-          return visit(x, depth + 1, path+"/"+part);
-        });
-      }
       if (!nodes.has(value)) fail("invalid_node");
+      const key=value.props.key;
+      if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");
+      const part=JSON.stringify(key===undefined?["index",index]:["key",String(key)]);
+      if(siblings.keys.has(part))fail("duplicate_key");siblings.keys.add(part);
+      const path=parentPath+"/"+part;
       const props = Object.create(null), events = Object.create(null);
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
@@ -63,9 +62,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
           props[key] = copyJSON(item);
         }
       }
-      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag)};
+      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()})};
     }
-    const tree = visit(root, 0, 'root');
+    const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
     if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
     // Publish a data-only snapshot; callbacks stay in this realm.
     const snapshot = {revision:nextRevision, tree, ...(inputAck?{inputAck}:{})};
