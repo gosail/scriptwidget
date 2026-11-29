@@ -631,18 +631,23 @@ struct ScriptWidgetInterfaceRoute {
         self.owner = owner; self.path = path; self.params = params
     }
 
-    static func defaultURL(package: ScriptWidgetPackage, parameter: String) -> URL? {
+    static func makeURL(package: ScriptWidgetPackage, path: String, params: [String: Any]) -> URL? {
         guard package.readManifest()?.interface?.entry == "app.jsx",
               let owner = owner(of: package),
-              UUID(uuidString: owner)?.uuidString.lowercased() == owner else { return nil }
-        // The widget parameter is bounded and carries no authorization.
-        let params: [String: Any] = ["source": "widget", "widgetParameter": String(parameter.prefix(256))]
-        guard validParams(params), let data = try? JSONSerialization.data(withJSONObject: params),
-              let raw = String(data: data, encoding: .utf8) else { return nil }
+              UUID(uuidString: owner)?.uuidString.lowercased() == owner,
+              validPath(path), validParams(params),
+              let data = try? JSONSerialization.data(withJSONObject: params),
+              let raw = String(data: data, encoding: .utf8),
+              (raw.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"))?.utf8.count ?? Int.max) <= 4096 else { return nil }
         var parts = URLComponents()
         parts.scheme = "scriptwidget"; parts.host = "interface"
-        parts.queryItems = [URLQueryItem(name: "owner", value: owner), URLQueryItem(name: "path", value: "/"), URLQueryItem(name: "params", value: raw)]
+        parts.queryItems = [URLQueryItem(name: "owner", value: owner), URLQueryItem(name: "path", value: path), URLQueryItem(name: "params", value: raw)]
         guard let url = parts.url, Self(url: url) != nil else { return nil }
         return url
+    }
+
+    static func defaultURL(package: ScriptWidgetPackage, parameter: String) -> URL? {
+        // The widget parameter is bounded and carries no authorization.
+        makeURL(package: package, path: "/", params: ["source": "widget", "widgetParameter": String(parameter.prefix(256))])
     }
 }
