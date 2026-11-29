@@ -136,7 +136,7 @@ export function resourceURLs(files: PackageFiles): Record<string, string> {
 export function validNewPath(path: string, existing: PackageFiles): string | null {
   if (!/^[A-Za-z0-9][A-Za-z0-9._ -]*(\/[A-Za-z0-9][A-Za-z0-9._ -]*)*$/.test(path)) return "Use letters, numbers, dots, dashes, spaces, and / for folders.";
   if (path.split("/").length > 16) return "Folders can be at most 16 levels deep.";
-  if (!/\.(jsx?|json|txt|md|csv)$/i.test(path) && !path.startsWith("image/")) return "Text files must end in .js, .jsx, .json, .txt, .md, or .csv.";
+  if (!/\.(jsx?|mjs|json|txt|md|csv|html?|css)$/i.test(path) && !path.startsWith("image/")) return "Text files must end in .js, .jsx, .mjs, .json, .txt, .md, .csv, .html, or .css.";
   if (Object.keys(existing).some((name) => name.toLowerCase() === path.toLowerCase())) return "A file with this name already exists.";
   return null;
 }

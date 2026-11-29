@@ -176,6 +176,12 @@ struct ScriptWidgetTimelinePlan {
 /// Public, versioned contract for a shareable ScriptWidget project. `meta.json`
 /// remains readable for legacy packages, while every newly created/exported
 /// package receives this authoritative `widget.json` manifest.
+struct WidgetPackageInterface: Codable, Equatable {
+    enum Presentation: String, Codable { case auto, fullscreen, window }
+    var entry: String = "app.jsx"
+    var presentation: Presentation? = nil
+}
+
 struct WidgetPackageManifest: Codable, Equatable {
     static let currentFormatVersion = 2
     static let defaultRuntimeVersion = "1.0"
@@ -188,6 +194,7 @@ struct WidgetPackageManifest: Codable, Equatable {
     var minimumRuntimeVersion: String? = nil
     var timeline: WidgetPackageTimeline? = nil
     var entry: String
+    var interface: WidgetPackageInterface? = nil
     var supportedFamilies: [WidgetPackageFamily]
     var permissions: [WidgetPackagePermission]
     var networkDomains: [String]
@@ -330,6 +337,22 @@ enum WidgetPackageManifestValidator {
             }
         } else {
             error("invalid_entry", "entry escapes the package directory.")
+        }
+        if let interface = manifest.interface {
+            if interface.entry != "app.jsx" {
+                error("invalid_interface", "interface must declare app.jsx.")
+            }
+            if let widgetEntry = package.resolvedPackageURL(relativePath: manifest.entry),
+               let appEntry = package.resolvedPackageURL(relativePath: "app.jsx"),
+               widgetEntry.path.lowercased() == appEntry.path.lowercased() {
+                error("invalid_interface_entry", "Widget and interface entry must be separate.")
+            }
+            let paths = ScriptWidgetPackageFiles.list(root: package.path)
+            if paths?.contains(where: { $0.lowercased() == "app.jsx" && $0 != "app.jsx" }) == true ||
+                (checkEntryExists && (paths?.contains("app.jsx") != true ||
+                 ScriptWidgetPackageFiles.read(root: package.path, relative: "app.jsx", maximumBytes: 512 * 1024) == nil)) {
+                error("missing_interface_entry", "The interface requires exactly app.jsx at the package root.")
+            }
         }
         if manifest.supportedFamilies.isEmpty {
             error("missing_families", "At least one supported widget family is required.")

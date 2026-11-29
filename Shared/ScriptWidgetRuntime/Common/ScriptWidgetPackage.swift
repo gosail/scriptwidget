@@ -1255,11 +1255,19 @@ struct ScriptWidgetPackage: Sendable {
         } else { return nil }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let allowedKeys: Set<String> = [
-            "formatVersion", "id", "name", "version", "runtimeVersion", "minimumRuntimeVersion", "timeline", "entry",
+            "formatVersion", "id", "name", "version", "runtimeVersion", "minimumRuntimeVersion", "timeline", "entry", "interface",
             "supportedFamilies", "permissions", "networkDomains", "plugins", "actions", "controls", "pushUpdates", "description",
             "category", "tags", "icon", "preview", "author", "license"
         ]
         guard Set(object.keys).isSubset(of: allowedKeys) else { return nil }
+        if let rawInterface = object["interface"] {
+            guard let interface = rawInterface as? [String: Any],
+                  Set(interface.keys).isSubset(of: ["entry", "presentation"]),
+                  interface["entry"] as? String == "app.jsx" else { return nil }
+            if let value = interface["presentation"] {
+                guard let presentation = value as? String, ["auto", "fullscreen", "window"].contains(presentation) else { return nil }
+            }
+        }
         if let timeline = object["timeline"] as? [String: Any],
            !Set(timeline.keys).isSubset(of: ["dailyTimes", "timeZone"]) { return nil }
         if let author = object["author"] as? [String: Any],

@@ -1,4 +1,4 @@
-// Experimental interface-only preflight. Installed package readers are unchanged.
+// Interface-only preflight. Native hosts must separately authorize execution.
 import { validateInterface } from "./contract.js";
 import { normalizePackagePath } from "../packageFiles.js";
 import { decodeManifest, validateManifest } from "../package/manifest.js";
@@ -17,10 +17,9 @@ export function prepareInterface(compiler, files) {
   if(!Object.hasOwn(raw,"interface")) return error("interface_disabled","No interface is enabled.");
   let config;
   try {config=validateInterface(raw.interface,paths)} catch {return error("invalid_interface","Expected a valid app.jsx interface.")}
-  // Validate all existing fields through the canonical validator. This
-  // experimental reader does not grant any capability or enable installation.
-  const {interface:ignored,...base}=raw;
-  const decoded=decodeManifest(JSON.stringify(base));
+  // The canonical package validator now understands the optional field.
+  // A valid manifest grants no native capabilities by itself.
+  const decoded=decodeManifest(files["widget.json"]);
   if(decoded.error)return error("invalid_manifest",decoded.error);
   const validation=validateManifest(decoded.manifest,paths);
   if(!validation.valid)return error("invalid_manifest",validation.issues.find(x=>x.severity==="error").message);

@@ -258,7 +258,7 @@ export function App({ colorScheme }: { colorScheme: "light" | "dark" }) {
           void model.addProject(projectFromTemplate(template)).then(() => toast.success(`Created a copy of ${template.name}`, { description: "It's saved in this browser. Export a .swt to keep it elsewhere." }));
         }} />
       <NewFileDialog open={newFileOpen} onOpenChange={setNewFileOpen} files={project.files}
-        onCreate={(file) => { model.updateFiles({ [file]: /\.json$/i.test(file) ? "{}\n" : "" }); model.openFile(file); }} />
+        onCreate={(file) => { model.updateFiles({ [file]: file === "app.jsx" ? '$render(<vstack padding="16"><text font="title">Hello ScriptWidget</text></vstack>);\n' : /\.json$/i.test(file) ? "{}\n" : "" }); model.openFile(file); }} />
       <InstallDialog fileName={installedFile} onOpenChange={(open) => { if (!open) setInstalledFile(null); }} />
       {wallpaperProject === project.id && <WallpaperDialog key={project.id} project={project} onClose={() => setWallpaperProject(null)} onSave={(changes, expected) => {
         if (!model.updateProjectFiles(expected.id, expected.files, changes)) return false;

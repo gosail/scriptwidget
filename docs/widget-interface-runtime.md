@@ -4,7 +4,7 @@
 
 Keep the Widgets library, existing editor, previews and existing main.jsx behavior. The only optional interface entry is root-level app.jsx. Other HTML, CSS and JS are resources, never alternative entry points. Creating/enabling the entry in Studio will update widget.json automatically. Mere presence of an old app.jsx must not opt a package in.
 
-Proposed additive manifest: `"interface": {"entry":"app.jsx","presentation":"auto"}`. This field is not yet accepted by installed manifest readers; coordinate schema, Swift, shared JS, Android, Windows, Linux, editor, archives, Gallery, generated assets and runtime availability before enabling it.
+Proposed additive manifest: `"interface": {"entry":"app.jsx","presentation":"auto"}`. Schema, Swift reader/validator, shared JS validator and checked-in Android preparation bundle now accept the optional field. Older released clients may reject it. Native interface execution remains unavailable until host adapters are implemented; normal widget rendering remains separate. Windows/Linux generated bundles must be built and verified.
 
 Default tap: dispatch the existing explicit hit target first (button, toggle, link or action); otherwise route to the installed owner's interface if enabled; otherwise preserve legacy behavior. Use host-owned installation identity, not a display name or a caller-provided manifest ID. Revalidate installation, version, permission and enabled entry on receipt. Never treat a URL as authorization. No route launch from background rendering.
 
@@ -20,7 +20,7 @@ Default tap: dispatch the existing explicit hit target first (button, toggle, li
 - `Web/preview-engine/src/interface/launch.js`: same-realm startup, first-render requirement and failed-launch cleanup.
 - `Web/preview-engine/test/interfaceLaunch.test.js`: real bundled-Babel integration tests (not yet run in a checkout), plus `test/fixtures/interface/app.jsx`.
 - Experimental browser compiler Worker, sandbox frame and client `openInterface` path: a separate persistent worker, startup/action deadlines, heartbeat and close cleanup. No native methods or personal data. Existing widget execution remains separate. Studio UI and WebView mounting are not yet wired.
-- Production manifest readers and native UI remain unchanged. Installed widget behavior remains unchanged. The manifest changes must be coordinated with the Swift readers and generated shared assets before activation.
+- Native interface launch and permission adapters remain unavailable. The optional manifest field is recognized without starting an interface from a background widget.
 
 ## PR scope / acceptance (unchecked until verified)
 
@@ -44,3 +44,5 @@ Mobile default: content fills the available host window (not forced removal of O
 - Incremental DOM reconciliation preserves same-key/same-type controls and unchanged WebViews. Stable event tokens are valid only while their mounted identity survives; queued events targeting removed nodes are rejected. Pause invalidates outstanding bridge results. Host authorization, native adapters, real browser input/composition behavior and full lifecycle acceptance remain pending.
 
 - Browser client buffers up to 64 ordered actions instead of silently rejecting every input while busy. Normal close sends a cooperative close request before a 350 ms hard termination; error exits remain immediate. Renderer failures close partially mounted WebViews. Real browser and native integration are not yet verified.
+
+- P0 package changes: strict optional `interface` field, canonical root app.jsx, coordinated Swift/shared JS/Android asset, Web Studio file creation/deletion opt-in, HTML/CSS archive text handling. Native builds, Gallery and full archive tests not yet run.
