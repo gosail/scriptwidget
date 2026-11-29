@@ -157,11 +157,15 @@ final class ScriptWidgetQueryCancellation {
 enum ScriptWidgetExecutionGuard {
     static let identifier = "__scriptWidgetCheckExecution"
 
-    static func install(on context: JSContext, session: ScriptWidgetExecutionSession) {
-        let active: @convention(block) () -> Bool = { session.isActive }
+    // The default preserves the one-shot Widget guard. A persistent interface
+    // additionally supplies a host-owned per-operation execution permit.
+    static func install(on context: JSContext, session: ScriptWidgetExecutionSession,
+                        operationAllowed: (() -> Bool)? = nil) {
+        let allowed = { session.isActive && (operationAllowed?() ?? true) }
+        let active: @convention(block) () -> Bool = { allowed() }
         context["__scriptWidgetExecutionActive"] = unsafeBitCast(active, to: JSValue.self)
         let compileDynamic: @convention(block) (String) -> NSDictionary = { source in
-            guard session.isActive else { return ["error": "Script execution cancelled or timed out"] }
+            guard allowed() else { return ["error": "Script execution cancelled or timed out"] }
             if let error = ScriptWidgetRuntimeContract.validateSource(source) { return ["error": error.displayMessage] }
             let key = ScriptWidgetTranspileCache.key(for: source, babelFingerprint: ScriptWidgetCompiler.fingerprint)
             if let cached = ScriptWidgetTranspileCache.get(key) { return ["code": cached] }
@@ -170,6 +174,7 @@ enum ScriptWidgetExecutionGuard {
             }
             switch ScriptWidgetCompiler.compile(source, babelContent: babel) {
             case .success(let output):
+                guard allowed() else { return ["error": "Script execution cancelled or timed out"] }
                 ScriptWidgetTranspileCache.set(key, output)
                 return ["code": output]
             case .failure(let error): return ["error": error.displayMessage]
