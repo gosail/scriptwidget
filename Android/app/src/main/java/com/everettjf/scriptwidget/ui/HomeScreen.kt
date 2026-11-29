@@ -164,7 +164,7 @@ fun HomeScreen(navigation: NavController) {
                         Column(
                             Modifier.clip(RoundedCornerShape(26.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
                                 .combinedClickable(
-                                    onClick = { navigation.navigate("package/${Uri.encode(item.name)}") },
+                                    onClick = { navigation.navigate(item.interfaceDestination()) },
                                     onLongClick = { menuFor = item.installation }, onLongClickLabel = "More actions",
                                 ).padding(10.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -177,6 +177,9 @@ fun HomeScreen(navigation: NavController) {
                             DropdownMenuItem(text = { Text("Add to home screen") }, leadingIcon = { Icon(Icons.Default.AddToHomeScreen, null) }, onClick = {
                                 menuFor = null
                                 if (!pinWidget(context, item, "small", "")) Toast.makeText(context, PIN_FALLBACK, Toast.LENGTH_LONG).show()
+                            })
+                            if (item.hasInterface()) DropdownMenuItem(text = { Text("Widget details") }, onClick = {
+                                menuFor = null; navigation.navigate("package/${Uri.encode(item.name)}")
                             })
                             DropdownMenuItem(text = { Text("Edit code") }, leadingIcon = { Icon(Icons.Default.Code, null) }, onClick = {
                                 menuFor = null; navigation.navigate("editor/${Uri.encode(item.name)}")

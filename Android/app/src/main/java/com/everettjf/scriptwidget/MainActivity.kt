@@ -17,6 +17,8 @@ import com.everettjf.scriptwidget.ui.DetailScreen
 import com.everettjf.scriptwidget.ui.EditorScreen
 import com.everettjf.scriptwidget.ui.GalleryScreen
 import com.everettjf.scriptwidget.ui.HomeScreen
+import com.everettjf.scriptwidget.ui.InterfaceScreen
+import com.everettjf.scriptwidget.ui.interfaceDestination
 import com.everettjf.scriptwidget.ui.SettingsScreen
 import com.everettjf.scriptwidget.ui.TemplatesScreen
 import com.everettjf.scriptwidget.ui.ensureStarterPackages
@@ -61,6 +63,7 @@ class MainActivity : ComponentActivity() {
                     composable("ai") { AiConversationScreen(navigation, null) }
                     composable("ai/{name}") { entry -> AiConversationScreen(navigation, Uri.decode(entry.arguments?.getString("name").orEmpty())) }
                     composable("package/{name}") { entry -> DetailScreen(navigation, Uri.decode(entry.arguments?.getString("name").orEmpty())) }
+                    composable("interface/{installation}") { entry -> InterfaceScreen(navigation, Uri.decode(entry.arguments?.getString("installation").orEmpty())) }
                     composable("editor/{name}") { entry -> EditorScreen(navigation, Uri.decode(entry.arguments?.getString("name").orEmpty())) }
                 }
             }
@@ -78,7 +81,7 @@ class MainActivity : ComponentActivity() {
         if (data?.scheme == "scriptwidget") {
             if (data.host == "package") {
                 val installation = data.lastPathSegment ?: return null
-                return AppServices.library.findByInstallation(installation)?.let { "package/${Uri.encode(it.name)}" }
+                return AppServices.library.findByInstallation(installation)?.interfaceDestination()
             }
             return null
         }
