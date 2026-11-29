@@ -39,7 +39,7 @@ export function buildSandboxSources() {
   const prepareBundle = `const prepare = (function () {\n${["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js", "interface/contract.js", "interface/prepare.js"].map(moduleBody).join("\n")}\nreturn { createCompiler, preparePackage, prepareInterface };\n})();\n`;
   const compilerWorkerSource = `${prepareBundle}(${compilerBootstrap.toString()})(prepare);\n`;
   const executorWorkerSource = `(${executorBootstrap.toString()})(${scriptWidgetKernel.toString()});\n`;
-  const interfaceBundle = ["packageFiles.js", "interface/contract.js", "interface/session.js", "interface/launch.js"].map(moduleBody).join("\n");
+  const interfaceBundle = ["packageFiles.js", "interface/contract.js", "interface/payload.js", "interface/session.js", "interface/launch.js"].map(moduleBody).join("\n");
   const interfaceWorkerSource = `${interfaceBundle}\n(${interfaceWorkerBootstrap.toString()})(launchInterface);\n`;
   const literal = (value) => JSON.stringify(value).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
   const sandboxDocument = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${sandboxPolicy}"></head><body><script>(${sandboxFrame.toString()})(${literal(compilerWorkerSource)}, ${literal(executorWorkerSource)}, ${literal(interfaceWorkerSource)});</script></body></html>`;
