@@ -66,6 +66,21 @@ private enum WeatherTemplateFixtures {
 
 final class RuntimeExecutionTests: XCTestCase {
 
+    func testNativeInterfaceStyleValuesAreBoundedBeforeSharedModifiers() throws {
+        let frame = try NativeInterfaceFrame(#"{"revision":1,"tree":{"tag":"text","props":{"font":"Infinity","frame":"-9,20","padding":"top,12","cornerRadius":900,"opacity":"Infinity","color":"#123456","background":"bad","value":"Infinity"},"events":{},"children":["x"]}}"#)
+        let node = try XCTUnwrap(frame.nodes.first)
+        let style = node.nativeStyleProps
+        XCTAssertNil(style["font"])
+        XCTAssertNil(style["frame"])
+        XCTAssertNil(style["background"])
+        XCTAssertEqual(style["padding"] as? String, "top,12")
+        XCTAssertEqual(style["corner"] as? Double, 128)
+        XCTAssertEqual(style["opacity"] as? Double, 1)
+        XCTAssertEqual(style["color"] as? String, "#123456")
+        XCTAssertEqual(node.number("value", 100, min: 1000, max: 2000), 1000)
+    }
+
+
     func testNativeInterfaceFrameUsesStableKeyedIdentityAndRejectsWebContent() throws {
         let first = try NativeInterfaceFrame(#"{"revision":1,"tree":[{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]},{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["two"]}]}"#)
         let second = try NativeInterfaceFrame(#"{"revision":2,"tree":[{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["changed"]},{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]}]}"#)
