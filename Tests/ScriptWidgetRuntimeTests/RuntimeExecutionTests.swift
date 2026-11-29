@@ -66,6 +66,33 @@ private enum WeatherTemplateFixtures {
 
 final class RuntimeExecutionTests: XCTestCase {
 
+    func testPersistentExecutionGuardRequiresAnOperationPermit() throws {
+        let context = try XCTUnwrap(JSContext())
+        let session = ScriptWidgetExecutionSession()
+        var permitted = false
+        ScriptWidgetExecutionGuard.install(on: context, session: session, operationAllowed: { permitted })
+        let check = "try { __scriptWidgetCheckExecution(); true } catch (_) { false }"
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+        permitted = true
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), true)
+        permitted = false
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+        permitted = true
+        session.cancel(.explicit)
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+    }
+
+    func testOneShotExecutionGuardRetainsDefaultPermit() throws {
+        let context = try XCTUnwrap(JSContext())
+        let session = ScriptWidgetExecutionSession()
+        ScriptWidgetExecutionGuard.install(on: context, session: session)
+        let check = "try { __scriptWidgetCheckExecution(); true } catch (_) { false }"
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), true)
+        session.finish()
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+    }
+
+
     func testValidationHostReplacesSystemAPIsBeforeEntryAndImportedCode() throws {
         let package = makeTempPackage()
         defer { try? FileManager.default.removeItem(at: package.path) }
