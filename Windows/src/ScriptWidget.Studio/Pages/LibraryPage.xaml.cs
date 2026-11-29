@@ -55,7 +55,11 @@ public sealed partial class LibraryPage : Page
 
     private void OnCardClick(object sender, ItemClickEventArgs arguments)
     {
-        if (arguments.ClickedItem is PackageCard { Installed: { } installed }) MainWindow.Current.OpenEditor(installed.Name);
+        if (arguments.ClickedItem is PackageCard { Installed: { } installed })
+        {
+            if (installed.HasInterface) InterfaceWindow.Open(installed.Installation);
+            else MainWindow.Current.OpenEditor(installed.Name);
+        }
     }
 
     private void OnEdit(object sender, RoutedEventArgs arguments)

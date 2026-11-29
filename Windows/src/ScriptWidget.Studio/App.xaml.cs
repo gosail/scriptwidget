@@ -33,6 +33,7 @@ public partial class App : Application
     {
         if (window is null) return;
         if (request.ImportFile is { } file) _ = window.ImportArchiveAsync(file);
+        else if (request.InterfaceInstallation is { } installation) Pages.InterfaceWindow.Open(installation);
         else if (request.OpenPackage is { } package) window.OpenEditor(package);
         else if (request.Page == "templates") window.ShowTemplates();
         else if (request.Page == "components") window.ShowComponents();
