@@ -66,6 +66,19 @@ private enum WeatherTemplateFixtures {
 
 final class RuntimeExecutionTests: XCTestCase {
 
+    func testNativeInterfaceFrameUsesStableKeyedIdentityAndRejectsWebContent() throws {
+        let first = try NativeInterfaceFrame(#"{"revision":1,"tree":[{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]},{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["two"]}]}"#)
+        let second = try NativeInterfaceFrame(#"{"revision":2,"tree":[{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["changed"]},{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]}]}"#)
+        XCTAssertEqual(first.nodes[1].id, second.nodes[0].id)
+        XCTAssertEqual(second.nodes[0].text, "changed")
+        let ack = try NativeInterfaceFrame(#"{"revision":3,"inputAck":{"id":"e2","sequence":9},"tree":[]}"#)
+        XCTAssertEqual(ack.inputAckID, "e2")
+        XCTAssertEqual(ack.inputAckSequence, 9)
+        XCTAssertThrowsError(try NativeInterfaceFrame(#"{"revision":3,"tree":{"tag":"webview","props":{},"events":{},"children":[]}}"#))
+        XCTAssertThrowsError(try NativeInterfaceFrame(#"{"revision":3,"tree":[{"tag":"text","props":{"key":"a"},"events":{},"children":[]},{"tag":"text","props":{"key":"a"},"events":{},"children":[]}]}"#))
+    }
+
+
     func testPersistentExecutionGuardRequiresAnOperationPermit() throws {
         let context = try XCTUnwrap(JSContext())
         let session = ScriptWidgetExecutionSession()
