@@ -1,5 +1,5 @@
-// Trusted page in an app-only WebView. User scripts run in a separate
-// opaque-origin iframe/Worker. No native system APIs are granted in this shell.
+// Transitional native host, to be removed when the native JSX renderers are wired.
+// No embedded HTML, remote page or developer-facing WebView API is supported.
 export function nativeInterfaceHost(sandboxDocument) {
   const root=document.getElementById("interface");
   const status=document.getElementById("status");
@@ -22,8 +22,7 @@ export function nativeInterfaceHost(sandboxDocument) {
       sandbox=createPreviewSandbox({sandboxDocument,assetTexts:{babel,supportScripts:{}},container:document.body});
       if(suspended)sandbox.pauseInterface();
       renderer=createInterfaceRenderer({root,dispatch:event=>!suspended?(handle?.dispatch(event)??false):false,
-        onError:error=>fail(error?.message??error),
-        createWebView:options=>createPackageWebView({...options,files,resources})});
+        onError:error=>fail(error?.message??error)});
       const rpc=Object.create(null);
       const bridge=window.webkit?.messageHandlers?.interfaceHost;
       if(bridge&&Array.isArray(nativeMethods)){
