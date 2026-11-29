@@ -111,7 +111,8 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
   }
   function armInterface(current, reason, ms=5050) {
     clearTimeout(current.deadline);
-    current.deadline=setTimeout(()=>{if(live===current)closeInterface(reason,true)},ms);
+    current.deadlineReason=reason;current.deadlineMilliseconds=ms;
+    if(!current.paused)current.deadline=setTimeout(()=>{if(live===current&&!current.paused)closeInterface(reason,true)},ms);
   }
   async function openInterface(message) {
     if(!interfaceWorkerSource||!message.files||typeof message.files!=="object"){
@@ -119,7 +120,7 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
     }
     closeInterface("Replaced");
     const current={id:message.id,compileID:"interface:"+message.id,worker:null,url:null,
-      deadline:null,heartbeat:null,lastPong:performance.now(),ready:false,eventID:null,
+      deadline:null,deadlineReason:null,deadlineMilliseconds:0,heartbeat:null,lastPong:performance.now(),ready:false,paused:false,eventID:null,
       methods:new Set(Array.isArray(message.methods)?message.methods.filter(x=>typeof x==="string"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(x)).slice(0,64):[]),rpc:new Set()};
     live=current;
     armInterface(current,"Interface compilation timed out.",30000);
@@ -148,27 +149,28 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
           if(!Number.isSafeInteger(value.frame?.revision)||value.frame.revision<1){closeInterface("Invalid interface frame.",true);return}
           reply({type:"interface-frame",id:current.id,frame:value.frame});
         }else if(value.type==="ready"&&!current.ready){
-          current.ready=true;clearTimeout(current.deadline);current.lastPong=performance.now();
+          current.ready=true;clearTimeout(current.deadline);current.deadlineReason=null;current.lastPong=performance.now();
           reply({type:"interface-ready",id:current.id});
           current.heartbeat=setInterval(()=>{
-            if(live!==current)return;
+            if(live!==current||current.paused)return;
             if(performance.now()-current.lastPong>10000){closeInterface("Interface stopped responding.",true);return}
             current.worker.postMessage({type:"ping"});
           },3000);
         }else if(value.type==="pong")current.lastPong=performance.now();
         else if(value.type==="event-result"&&current.eventID!==null&&value.id===current.eventID){
-          current.eventID=null;clearTimeout(current.deadline);
+          current.eventID=null;clearTimeout(current.deadline);current.deadlineReason=null;
           reply({type:"interface-event-result",id:current.id,eventID:value.id,accepted:value.accepted===true});
         }else if(value.type==="rpc"){
           const id=value.id;
           if(typeof id!=="string"||!/^rpc-\d+$/.test(id)||current.rpc.has(id))return;
-          if(!current.methods.has(value.method)||current.rpc.size>=16){
+          if(current.paused||!current.methods.has(value.method)||current.rpc.size>=16){
             current.worker.postMessage({type:"rpc-result",id,ok:false,error:"[interface:bridge_denied]"});return;
           }
           current.rpc.add(id);
           reply({type:"interface-rpc",id:current.id,rpcID:id,method:value.method,args:value.args});
         }else if(value.type==="error")closeInterface(String(value.message??"Interface execution failed.").slice(0,512),true);
       };
+      if(current.paused)current.worker.postMessage({type:"pause"});
       current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports,fileSnapshot:prepared.fileSnapshot},route:message.route,methods:[...current.methods]});
     }catch{if(live===current)closeInterface("Interface preview failed.",true)}
   }
@@ -183,13 +185,18 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
       return true;
     }
     if(message.type==="interface-pause"||message.type==="interface-resume"){
-      if(message.type==="interface-pause"){current.rpc.clear();current.worker?.postMessage({type:"pause"})}
-      else {current.lastPong=performance.now();current.worker?.postMessage({type:"resume"})}
+      if(message.type==="interface-pause"&&!current.paused){
+        current.paused=true;clearTimeout(current.deadline);current.rpc.clear();current.worker?.postMessage({type:"pause"})
+      }else if(message.type==="interface-resume"&&current.paused){
+        current.paused=false;current.lastPong=performance.now();
+        current.worker?.postMessage({type:"resume"});
+        if(current.deadlineReason)armInterface(current,current.deadlineReason,current.deadlineMilliseconds);
+      }
       return true;
     }
     let bytes;
     try{bytes=JSON.stringify(message.event).length}catch{bytes=Infinity}
-    if(!current.ready||current.eventID!==null||typeof message.eventID!=="string"||bytes>64*1024){
+    if(!current.ready||current.paused||current.eventID!==null||typeof message.eventID!=="string"||bytes>64*1024){
       reply({type:"interface-event-result",id:message.id,eventID:message.eventID,accepted:false});return true;
     }
     current.eventID=message.eventID;
