@@ -96,14 +96,17 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         }, "*");
       });
     },
-    async openInterface({files, route, onFrame, onError = () => {}, onNotice = () => {}, signal}) {
+    async openInterface({files, route, onFrame, onError = () => {}, onNotice = () => {}, signal, rpc = {}}) {
       await ready;
       if(destroyed||signal?.aborted)throw new Error("Preview sandbox closed");
       if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
       liveInterface?.close();
       const id = `ui-${++sequence}`;
       let closed=false, started=false, eventSequence=0, timer;
-      const events=new Map(), waiting=[];
+      const events=new Map(), waiting=[], requests=new Map();
+      const methods=Object.keys(rpc).filter(key=>typeof rpc[key]==="function"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(key)).slice(0,64);
+      const granted=new Map(methods.map(key=>[key,rpc[key]]));
+      let paused=false;
       let inFlight=null;
       let resolveStarted, rejectStarted;
       const startedPromise=new Promise((resolve,reject)=>{resolveStarted=resolve;rejectStarted=reject});
@@ -114,7 +117,27 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         try{send({type:"interface-close"})}catch{}
         if(!started)rejectStarted(new Error(reason));
         for(const {resolve,timeout} of events.values()){clearTimeout(timeout);resolve(false)}
-        events.clear();waiting.length=0;inFlight=null;if(liveInterface?.id===id)liveInterface=null;
+        events.clear();waiting.length=0;inFlight=null;cancelRequests();if(liveInterface?.id===id)liveInterface=null;
+      }
+      function cancelRequests(){for(const request of requests.values()){clearTimeout(request.timeout);request.controller.abort()}requests.clear()}
+      async function receiveRPC(message){
+        const rpcID=message.rpcID, fn=granted.get(message.method);
+        if(typeof rpcID!=="string"||!/^rpc-\d+$/.test(rpcID)||requests.has(rpcID))return;
+        const reject=error=>send({type:"interface-rpc-result",rpcID,ok:false,error});
+        if(closed||paused||!fn||requests.size>=16){reject("[interface:bridge_denied]");return}
+        const controller=new AbortController();
+        const request={controller,timeout:setTimeout(()=>{
+          if(requests.delete(rpcID)){controller.abort();reject("[interface:bridge_timeout]")}
+        },4500)};
+        requests.set(rpcID,request);
+        try{
+          const value=await fn(message.args,{signal:controller.signal});
+          if(closed||paused||requests.get(rpcID)!==request)return;
+          const encoded=JSON.stringify(value??null);
+          if(!encoded||encoded.length>512*1024)throw Error("[interface:payload_limit]");
+          send({type:"interface-rpc-result",rpcID,ok:true,value:JSON.parse(encoded)});
+        }catch(error){if(!closed&&!paused&&requests.get(rpcID)===request)reject(String(error?.message??"[interface:bridge_error]").slice(0,512))}
+        finally{clearTimeout(request.timeout);if(requests.get(rpcID)===request)requests.delete(rpcID)}
       }
       const abort=()=>close("Interface preview cancelled");
       function fail(reason){if(!closed){close(reason);onError(reason)}}
@@ -130,7 +153,8 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         id,close,
         receive(message){
           if(closed)return;
-          if(message.type==="interface-frame"){
+          if(message.type==="interface-rpc"){void receiveRPC(message)}
+          else if(message.type==="interface-frame"){
             try{onFrame(message.frame)}catch{fail("Interface renderer rejected a frame.")}
           }else if(message.type==="interface-ready"&&!started){
             started=true;clearTimeout(timer);resolveStarted(handle);
@@ -141,8 +165,10 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
             }
           }else if(message.type==="interface-error"||message.type==="interface-closed")fail(String(message.message||"Interface preview closed"));
         },
+        pause(){if(!closed&&!paused){paused=true;cancelRequests();send({type:"interface-pause"})}},
+        resume(){if(!closed&&paused){paused=false;send({type:"interface-resume"})}},
         dispatch(event){
-          if(closed||!started)return Promise.resolve(false);
+          if(closed||!started||paused)return Promise.resolve(false);
           if(events.size>=64){
             const last=waiting.at(-1),item=events.get(last);
             if(event.kind==="onInput"&&item?.event.kind==="onInput"&&item.event.id===event.id){
@@ -160,7 +186,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
       signal?.addEventListener("abort",abort,{once:true});
       if(signal?.aborted){abort();return startedPromise}
       timer=setTimeout(()=>fail("Interface preview did not start."),40000);
-      try{send({type:"interface-open",files,route})}catch{fail("Interface preview could not be sent.")}
+      try{send({type:"interface-open",files,route,methods})}catch{fail("Interface preview could not be sent.")}
       return startedPromise;
     },
     destroy() {

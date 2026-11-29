@@ -9,7 +9,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   const nodes = new WeakSet();
   let inputAck=null;
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, requests = 0, closed = false, active = true, queue = Promise.resolve();
-  const initial = normalizeRoute(route?.path, route?.params);
+  let currentRoute=normalizeRoute(route?.path,route?.params);
+  const history=[];
+  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext"];
   const fail = code => { throw new Error(`[interface:${code}]`); };
   const requireOpen = () => { if (closed) fail("closed"); };
   function createElement(tag, props, children) {
@@ -98,17 +100,17 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   }
   function on(event, fn) {
     requireOpen();
-    if (!["pause","resume","close"].includes(event) || typeof fn !== "function") fail("invalid_lifecycle");
+    if (!["pause","resume","close","navigate"].includes(event) || typeof fn !== "function") fail("invalid_lifecycle");
     if (!lifecycle.has(event)) lifecycle.set(event, new Set());
     const listeners = lifecycle.get(event);
     if (listeners.size >= 32) fail("listener_limit");
     listeners.add(fn);
     return () => listeners.delete(fn);
   }
-  function emit(event) {
+  function emit(event, value) {
     const results=[];
     for(const fn of [...(lifecycle.get(event)??[])]){
-      try{results.push(Promise.resolve(fn()).catch(error=>{if(!closed)onError(error)}))}
+      try{results.push(Promise.resolve(fn(value)).catch(error=>{if(!closed)onError(error)}))}
       catch(error){if(!closed)onError(error)}
     }
     return Promise.allSettled(results);
@@ -136,16 +138,26 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     closing=emit("close"); lifecycle.clear(); allowed.clear();
     return closing;
   }
-  const $ui = Object.freeze({getParams:()=>initial.params, getPath:()=>initial.path, on, request,
-    isAvailable:()=>!closed,
-    capabilities:()=>Object.freeze([...allowed]),
+  async function navigate(path,params){
+    requireOpen();if(!active)fail("paused");
+    if(history.length>=64)fail("navigation_limit");
+    const next=normalizeRoute(path,params);
+    history.push(currentRoute);currentRoute=next;
+    await emit("navigate",currentRoute);return true;
+  }
+  async function back(){
+    requireOpen();if(!active)fail("paused");
+    if(!history.length)return false;
+    currentRoute=history.pop();await emit("navigate",currentRoute);return true;
+  }
+  const $ui = Object.freeze({getParams:()=>currentRoute.params, getPath:()=>currentRoute.path, on, request,
+    isAvailable:(method)=>!closed&&active&&(method===undefined||localMethods.includes(method)||allowed.has(method)),
+    capabilities:()=>Object.freeze(closed?[]:[...new Set([...localMethods,...allowed])]),
     close:()=>request("ui.close"),
     reloadWidget:()=>request("ui.reloadWidget"),
-    navigate:(path,params)=>request("ui.navigate",normalizeRoute(path,params)),
-    back:()=>request("ui.back"),
-    open:(path,params)=>request("ui.open",normalizeRoute(path,params)),
+    navigate, back, open:navigate,
     url:(path,params)=>request("ui.url",normalizeRoute(path,params)),
-    getContext:()=>request("ui.getContext")
+    getContext:async()=>Object.freeze({path:currentRoute.path,params:currentRoute.params,canGoBack:history.length>0})
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});

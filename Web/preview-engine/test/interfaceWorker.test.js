@@ -22,3 +22,5 @@ test("preview worker does not grant native methods",async()=>{
   await receive({data:{type:"start",prepared:{ok:true,interface:{entry:"app.jsx"},code:'async function $main(){await $ui.request("calendar.read");}'}}});
   assert.equal(sent.at(-1).type,"error");
 });
+
+test("host RPC round trip and default deny",async()=>{const sent=[];let receive;const scope={postMessage:value=>sent.push(JSON.parse(value)),addEventListener:(_type,fn)=>{receive=fn}};interfaceWorkerBootstrap(launchInterface,scope);const starting=receive({data:{type:"start",methods:["ui.close"],prepared:{ok:true,interface:{entry:"app.jsx"},code:'async function $main(){const answer=await $ui.close();$render($element.createElement("text",{},[answer]))}'}}});await Promise.resolve();const call=sent.find(m=>m.type==="rpc");assert.equal(call.method,"ui.close");await receive({data:{type:"rpc-result",id:call.id,ok:true,value:"closed"}});await starting;assert.equal(sent.find(m=>m.type==="frame").frame.tree.children[0],"closed");await receive({data:{type:"close"}})});

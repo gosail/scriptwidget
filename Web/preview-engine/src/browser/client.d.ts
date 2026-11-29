@@ -16,6 +16,8 @@ export interface ExecuteJob {
 export interface InterfaceFrame { revision: number; tree: unknown; inputAck?: { id: string; sequence: number } }
 export interface InterfacePreviewHandle {
   dispatch(event: { revision: number; id: string; kind: string; value?: unknown; inputSequence?: number }): Promise<boolean>;
+  pause(): void;
+  resume(): void;
   close(): void;
 }
 export interface PreviewSandbox {
@@ -28,6 +30,7 @@ export interface PreviewSandbox {
     onError?(message: string): void;
     onNotice?(message: string): void;
     signal?: AbortSignal;
+    rpc?: Record<string, (args: unknown, context: { signal: AbortSignal }) => unknown | Promise<unknown>>;
   }): Promise<InterfacePreviewHandle>;
   destroy(): void;
 }

@@ -90,6 +90,7 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
     if (!live) return;
     const current = live; live = null;
     clearTimeout(current.deadline); clearInterval(current.heartbeat);
+    current.rpc.clear();
     const waiting=pending.get(current.compileID);
     pending.delete(current.compileID);
     waiting?.({ok:false});
@@ -118,7 +119,8 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
     }
     closeInterface("Replaced");
     const current={id:message.id,compileID:"interface:"+message.id,worker:null,url:null,
-      deadline:null,heartbeat:null,lastPong:performance.now(),ready:false,eventID:null};
+      deadline:null,heartbeat:null,lastPong:performance.now(),ready:false,eventID:null,
+      methods:new Set(Array.isArray(message.methods)?message.methods.filter(x=>typeof x==="string"&&/^[a-z][A-Za-z0-9.]{0,63}$/.test(x)).slice(0,64):[]),rpc:new Set()};
     live=current;
     armInterface(current,"Interface compilation timed out.",30000);
     try{
@@ -157,17 +159,34 @@ export function sandboxFrame(compilerWorkerSource, executorWorkerSource, interfa
         else if(value.type==="event-result"&&current.eventID!==null&&value.id===current.eventID){
           current.eventID=null;clearTimeout(current.deadline);
           reply({type:"interface-event-result",id:current.id,eventID:value.id,accepted:value.accepted===true});
-        }else if(value.type==="error")closeInterface("Interface execution failed.",true);
+        }else if(value.type==="rpc"){
+          const id=value.id;
+          if(typeof id!=="string"||!/^rpc-\d+$/.test(id)||current.rpc.has(id))return;
+          if(!current.methods.has(value.method)||current.rpc.size>=16){
+            current.worker.postMessage({type:"rpc-result",id,ok:false,error:"[interface:bridge_denied]"});return;
+          }
+          current.rpc.add(id);
+          reply({type:"interface-rpc",id:current.id,rpcID:id,method:value.method,args:value.args});
+        }else if(value.type==="error")closeInterface(String(value.message??"Interface execution failed.").slice(0,512),true);
       };
-      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports},route:message.route});
+      current.worker.postMessage({type:"start",prepared:{ok:true,code:prepared.code,interface:prepared.interface,imports:prepared.imports},route:message.route,methods:[...current.methods]});
     }catch{if(live===current)closeInterface("Interface preview failed.",true)}
   }
   function handleInterface(message) {
     if(message.type==="interface-open"){void openInterface(message);return true}
-    if(!["interface-event","interface-close"].includes(message.type))return false;
+    if(!["interface-event","interface-close","interface-rpc-result","interface-pause","interface-resume"].includes(message.type))return false;
     if(!live||live.id!==message.id)return true;
     if(message.type==="interface-close"){closeInterface("Closed");return true}
     const current=live;
+    if(message.type==="interface-rpc-result"){
+      if(current.rpc.delete(message.rpcID))current.worker?.postMessage({type:"rpc-result",id:message.rpcID,ok:message.ok,value:message.value,error:message.error});
+      return true;
+    }
+    if(message.type==="interface-pause"||message.type==="interface-resume"){
+      if(message.type==="interface-pause"){current.rpc.clear();current.worker?.postMessage({type:"pause"})}
+      else {current.lastPong=performance.now();current.worker?.postMessage({type:"resume"})}
+      return true;
+    }
     let bytes;
     try{bytes=JSON.stringify(message.event).length}catch{bytes=Infinity}
     if(!current.ready||current.eventID!==null||typeof message.eventID!=="string"||bytes>64*1024){
