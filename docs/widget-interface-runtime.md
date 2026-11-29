@@ -16,7 +16,10 @@ Default tap: dispatch the existing explicit hit target first (button, toggle, li
 - `Web/preview-engine/test/interfaceSession.test.js`: state, stale events, lifecycle, denied methods, malformed payloads and close-during-request tests.
 - `Web/preview-engine/src/interface/renderer.js`: initial DOM adapter for basic stacks, text, inputs, buttons, selects and sliders; data-only text rendering and revision-bound events. WebView requires an explicitly supplied isolated platform adapter, and does not fall back to raw HTML injection.
 - `Web/preview-engine/test/interfaceRenderer.test.js`: mock DOM tests for input events, stale snapshots, unsupported elements and WebView resource cleanup.
-- No production runtime, manifest reader, compiler or UI is wired yet. Installed widget behavior remains unchanged. The manifest changes must be coordinated with the Swift readers and generated shared assets before activation.
+- `Web/preview-engine/src/interface/prepare.js`: experimental preflight checks explicit opt-in and the existing manifest before compiling only app.jsx through the shared compiler.
+- `Web/preview-engine/src/interface/launch.js`: same-realm startup, first-render requirement and failed-launch cleanup.
+- `Web/preview-engine/test/interfaceLaunch.test.js`: real bundled-Babel integration tests (not yet run in a checkout), plus `test/fixtures/interface/app.jsx`.
+- Production manifest readers, compiler worker and native UI remain unchanged. Installed widget behavior remains unchanged. The manifest changes must be coordinated with the Swift readers and generated shared assets before activation.
 
 ## PR scope / acceptance (unchecked until verified)
 
