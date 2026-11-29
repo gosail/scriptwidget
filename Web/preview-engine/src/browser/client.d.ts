@@ -32,6 +32,9 @@ export interface PreviewSandbox {
     signal?: AbortSignal;
     rpc?: Record<string, (args: unknown, context: { signal: AbortSignal }) => unknown | Promise<unknown>>;
   }): Promise<InterfacePreviewHandle>;
+  /** Pause or resume even while openInterface is waiting for startup. */
+  pauseInterface(): void;
+  resumeInterface(): void;
   destroy(): void;
 }
 
