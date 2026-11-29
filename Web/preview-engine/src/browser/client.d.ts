@@ -13,9 +13,9 @@ export interface ExecuteJob {
   timeoutMilliseconds?: number;
 }
 
-export interface InterfaceFrame { revision: number; tree: unknown }
+export interface InterfaceFrame { revision: number; tree: unknown; inputAck?: { id: string; sequence: number } }
 export interface InterfacePreviewHandle {
-  dispatch(event: { revision: number; id: string; kind: string; value?: unknown }): Promise<boolean>;
+  dispatch(event: { revision: number; id: string; kind: string; value?: unknown; inputSequence?: number }): Promise<boolean>;
   close(): void;
 }
 export interface PreviewSandbox {
@@ -26,6 +26,7 @@ export interface PreviewSandbox {
     route?: { path?: string; params?: Record<string, string | number | boolean | null> };
     onFrame(frame: InterfaceFrame): void;
     onError?(message: string): void;
+    onNotice?(message: string): void;
     signal?: AbortSignal;
   }): Promise<InterfacePreviewHandle>;
   destroy(): void;

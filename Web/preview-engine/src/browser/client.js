@@ -96,7 +96,7 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         }, "*");
       });
     },
-    async openInterface({files, route, onFrame, onError = () => {}, signal}) {
+    async openInterface({files, route, onFrame, onError = () => {}, onNotice = () => {}, signal}) {
       await ready;
       if(destroyed||signal?.aborted)throw new Error("Preview sandbox closed");
       if(typeof onFrame!=="function")throw new TypeError("onFrame is required");
@@ -143,7 +143,12 @@ export function createPreviewSandbox({ sandboxDocument, sandboxURL, assetBaseURL
         },
         dispatch(event){
           if(closed||!started)return Promise.resolve(false);
-          if(events.size>=64){onError("Interface input queue is full; retry the action.");return Promise.resolve(false)}
+          if(events.size>=64){
+            const last=waiting.at(-1),item=events.get(last);
+            if(event.kind==="onInput"&&item?.event.kind==="onInput"&&item.event.id===event.id){
+              events.delete(last);waiting.pop();item.resolve(false);
+            }else{onNotice("Interface input queue is full; retry the action.");return Promise.resolve(false)}
+          }
           const eventID=`event-${++eventSequence}`;
           return new Promise(resolve=>{
             events.set(eventID,{resolve,timeout:null,event});

@@ -7,6 +7,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   const allowed = new Set(methods);
   const lifecycle = new Map();
   const nodes = new WeakSet();
+  let inputAck=null;
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, requests = 0, closed = false, active = true, queue = Promise.resolve();
   const initial = normalizeRoute(route?.path, route?.params);
   const fail = code => { throw new Error(`[interface:${code}]`); };
@@ -48,7 +49,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
         if (item === undefined) continue;
         if (["onClick","onChange","onInput","onSubmit","onMessage"].includes(key)) {
           if (typeof item !== "function") fail("invalid_handler");
-          const identity=JSON.stringify([path,value.tag,key]);
+          const identity=JSON.stringify([path,value.tag,value.props.key??null,value.tag==="webview"?[value.props.html??null,value.props.src??null]:null,key]);
           const existing=identities.get(identity);
           const id=existing?.id ?? "e"+(++serial);
           const first=existing?.first ?? nextRevision;
@@ -65,7 +66,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     const tree = visit(root, 0, 'root');
     if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
     // Publish a data-only snapshot; callbacks stay in this realm.
-    const snapshot = {revision:nextRevision, tree};
+    const snapshot = {revision:nextRevision, tree, ...(inputAck?{inputAck}:{})};
     const previous = handlers, previousIdentities = identities, previousRevision = revision;
     handlers = nextHandlers; identities=nextIdentities; revision = nextRevision;
     try { publish(snapshot); }
@@ -89,8 +90,10 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
       if(closed || !active || generation!==epoch)return false;
       const current=handlers.get(event.id);
       if(!current || event.revision<current.first || current.kind!==event.kind)return false;
+      inputAck=Number.isSafeInteger(event.inputSequence)&&event.inputSequence>0?{id:event.id,sequence:event.inputSequence}:null;
       try {await current.fn(value);return !closed && active && generation===epoch;}
       catch(error){if(!closed && active && generation===epoch)onError(error);return false;}
+      finally {inputAck=null}
     }).finally(()=>pending--);
   }
   function on(event, fn) {
