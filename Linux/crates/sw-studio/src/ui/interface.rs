@@ -576,7 +576,7 @@ impl NativeInterfaceView {
                 let mut header = h_flex().gap_2().child(div().flex_1().font_semibold()
                     .child(SharedString::from(node.props.opt_string("title"))));
                 if !token.is_empty() {
-                    header = header.child(Button::new((id.clone(), "dismiss")).label("Close").outline().disabled(!enabled)
+                    header = header.child(Button::new(SharedString::from(format!("{}-dismiss", node.identity))).label("Close").outline().disabled(!enabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this.node(&identity).and_then(|node| node.handler("onChange")) == Some(token.as_str()) {
                                 this.send(&identity, "onChange", json!(false), false, window, cx);
