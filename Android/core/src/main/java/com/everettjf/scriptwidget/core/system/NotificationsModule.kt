@@ -175,6 +175,13 @@ class NotificationsModule(
             SystemGate.validate(context, PERMISSION, writing = true, grants = grants)
             if (!NotificationRules.hasCapacity(all, entry.owner, entry.key)) throw SystemServiceError.LIMIT_EXCEEDED.reject()
             if (!store.save(all.filterNot { it.owner == entry.owner && it.key == entry.key } + entry)) throw SystemServiceError.UNAVAILABLE.reject()
+            try {
+                SystemGate.validate(context, PERMISSION, writing = true, grants = grants)
+                if (!platform.enabled()) throw SystemServiceError.PERMISSION_DENIED.reject()
+            } catch (error: Exception) {
+                if (!store.save(all)) throw SystemServiceError.OUTCOME_UNKNOWN.reject()
+                throw error
+            }
             try { platform.schedule(entry, NotificationRules.nextTrigger(entry, clock.now(), zone())) } catch (error: Exception) {
                 store.save(all.filterNot { it.owner == entry.owner && it.key == entry.key })
                 throw SystemServiceError.UNAVAILABLE.reject()

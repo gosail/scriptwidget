@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -86,6 +87,10 @@ private fun prepare(context: Context, installation: String): InterfacePackage {
 private class AndroidInterfaceSession(context: Context, private val source: InterfacePackage) : AutoCloseable {
     private val stores = SystemModules.stores(context)
     private val calendar = stores.calendar
+    fun readImage(path: String): ByteArray? {
+        if (!source.isCurrent()) return null
+        return (source.item.files as? com.everettjf.scriptwidget.core.pkg.DiskPackageFiles)?.readInterfaceImage(path)
+    }
     private fun currentActionLease(): String? = executor.currentActionLease()
     private val request = ExecutionRequest(
         prepared = PreparedPackage(source.prepared.getString("code"), emptyMap(),
@@ -103,10 +108,12 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
                 (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update", "calendar.delete") else emptySet()) else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "photos")) setOf("photos.authorizationStatus", "photos.items") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "music")) setOf("music.authorizationStatus", "music.current") else emptySet()) +
-            (if (RuntimePolicy.hasPermission(request, "location")) setOf("location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates") else emptySet())
+            (if (RuntimePolicy.hasPermission(request, "location")) setOf("location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates") else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "notifications")) setOf("notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel") else emptySet())
         override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
             if (method == "http.request") return fetch(arguments)
             if (method.startsWith("calendar.")) return calendarCall(method, arguments)
+            if (method.startsWith("notifications.")) return notificationCall(method, arguments)
             if (method in setOf("photos.authorizationStatus", "photos.items", "music.authorizationStatus", "music.current", "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates")) return dataRead(method, arguments)
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
@@ -158,6 +165,36 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
             }
             if (method.endsWith(".authorizationStatus") || method == "location.isAuthorizedForWidgetUpdates") deliver(true, module.call(request, method, null))
             else module.start(request, method, JSONObject().apply { if (arguments is JSONObject) put("options", arguments) }, ::deliver)
+        } catch (error: Exception) { fail(error.message ?: "[interface:bridge_denied]") }
+        return result
+    }
+
+    private fun notificationCall(method: String, arguments: Any?): CompletableFuture<String> {
+        val result = CompletableFuture<String>()
+        fun fail(message: String) { result.complete(JSONObject().put("ok", false).put("error", message.take(512)).toString()) }
+        result.whenComplete { _, _ -> if (result.isCancelled) request.session.finished = true }
+        try {
+            check(!request.session.finished && source.isCurrent() && method in api.methods) { "[interface:bridge_denied]" }
+            val payload = JSONObject()
+            when (method) {
+                "notifications.status", "notifications.pending" -> check(arguments == null || arguments == JSONObject.NULL)
+                "notifications.schedule" -> {
+                    check(currentActionLease() != null && arguments is JSONObject) { "[interface:user_action_required]" }
+                    payload.put("options", arguments)
+                }
+                "notifications.cancel" -> {
+                    check(currentActionLease() != null && arguments is String) { "[interface:user_action_required]" }
+                    payload.put("key", arguments)
+                }
+                else -> error("[interface:bridge_denied]")
+            }
+            stores.notifications.start(request, method, payload) { ok, json ->
+                try {
+                    if (request.session.finished || !source.isCurrent()) fail("[interface:identity_changed]")
+                    else if (!ok) fail(runCatching { JSONTokener(json ?: "null").nextValue().toString() }.getOrDefault("[interface:notification_failed]"))
+                    else result.complete(JSONObject().put("ok", true).put("value", JSONTokener(json ?: "null").nextValue()).toString())
+                } catch (_: Exception) { fail("[interface:invalid_response]") }
+            }
         } catch (error: Exception) { fail(error.message ?: "[interface:bridge_denied]") }
         return result
     }
@@ -442,12 +479,14 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                     TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
                 }
                 current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
-                    if (AppServices.library.findByInstallation(installation)?.permissions?.any { it in setOf("calendar", "photos", "music", "location") } == true) {
+                    if (AppServices.library.findByInstallation(installation)?.permissions?.any { it in setOf("calendar", "photos", "music", "location", "notifications") } == true) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { stop(); navigation.navigate("system-access") }) { Text("Data Access") }
                         }
                     }
-                    NativeNodes(current.nodes, current, completed, active && !suspended && !transitioning, ::send)
+                    CompositionLocalProvider(LocalInterfaceImageReader provides session?.let { currentSession -> { path: String -> currentSession.readImage(path) } }) {
+                        NativeNodes(current.nodes, current, completed, active && !suspended && !transitioning, ::send)
+                    }
                     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
                 else -> CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -455,6 +494,8 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
         }
     }
 }
+
+private val LocalInterfaceImageReader = staticCompositionLocalOf<((String) -> ByteArray?)?> { null }
 
 @Composable
 private fun NativeNodes(nodes: List<NativeNode>, frame: NativeFrame, completed: Int, active: Boolean,
@@ -488,6 +529,26 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
                     }
                 }
             }
+        }
+        "image" -> {
+            val reader = LocalInterfaceImageReader.current
+            val path = node.string("src")
+            val bitmap by produceState<android.graphics.Bitmap?>(null, reader, path) {
+                value = null
+                value = withContext(Dispatchers.IO) {
+                    val data = reader?.invoke(path) ?: return@withContext null
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                    if (bounds.outMimeType !in setOf("image/png", "image/jpeg") || bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) return@withContext null
+                    val options = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = if (maxOf(bounds.outWidth, bounds.outHeight) > 2048) 2 else 1
+                    }
+                    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, options)
+                }
+            }
+            val image = bitmap
+            if (image != null) androidx.compose.foundation.Image(bitmap = image.asImageBitmap(), contentDescription = node.string("accessibilityLabel"), modifier = modifier.heightIn(max = 320.dp))
+            else Text("Image unavailable", modifier)
         }
         "datepicker", "timepicker" -> {
             val context = LocalContext.current

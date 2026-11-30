@@ -47,6 +47,13 @@ class DiskPackageFiles(root: File) : PackageFiles {
     /** Bytes of a file, or null when it is missing, refused, or larger than 16 MiB. */
     override fun readBytes(path: String): ByteArray? = readBytes(path, PackageLimits.MAX_BINARY_READ_BYTES.toLong())
 
+    /** Package-local interface images; no path aliases or unrestricted binary reads. */
+    fun readInterfaceImage(path: String): ByteArray? {
+        if (path.length > 1024 || path.substringAfterLast('.', "").lowercase() !in setOf("png", "jpg", "jpeg") ||
+            path.split('/').any { it.equals("__compiled", true) }) return null
+        return readBytes(path, 2L * 1024 * 1024)
+    }
+
     /** [readBytes] with an explicit bound, for callers with their own limit (manifest, export). */
     internal fun readBytes(path: String, maximumBytes: Long): ByteArray? = resolve(path)?.let { SafeFiles.readBounded(it, maximumBytes) }
 
