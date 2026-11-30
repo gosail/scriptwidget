@@ -16,6 +16,14 @@ public interface IInterfaceRpc
     Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation);
 }
 
+/// <summary>Draft preview has no installed-package or system authority.</summary>
+public sealed class IsolatedInterfaceRpc : IInterfaceRpc
+{
+    public IReadOnlySet<string> Methods { get; } = new HashSet<string>();
+    public Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation) =>
+        Task.FromResult("{\"ok\":false,\"error\":\"[interface:preview_denied]\"}");
+}
+
 /// <summary>One persistent QuickJS realm. All engine operations, including disposal,
 /// run on the dedicated large-stack JS worker. UI callers await data-only results.</summary>
 public sealed class NativeInterfaceExecutor : IDisposable

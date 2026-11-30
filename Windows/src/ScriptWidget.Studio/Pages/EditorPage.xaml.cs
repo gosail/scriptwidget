@@ -219,6 +219,15 @@ public sealed partial class EditorPage : Page
         if (current == saved) MainWindow.Current.Notify(Loc.T("editor.saved"));
     }
 
+    private async void OnPreviewInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || path is not { } selected || switching || editor is null) return;
+        if (await editor.ContentAsync() is not { } text || path != selected || package != installed) {
+            MainWindow.Current.Notify("Editor content changed or is unavailable."); return;
+        }
+        InterfaceWindow.OpenPreview(installed.Installation, selected, text);
+    }
+
     private async void OnOpenInterface(object sender, RoutedEventArgs arguments)
     {
         if (package is not { } installed || path is not { } selected || switching) return;
