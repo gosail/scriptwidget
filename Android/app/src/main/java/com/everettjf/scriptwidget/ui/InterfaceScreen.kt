@@ -590,6 +590,7 @@ private fun NativeChart(node: NativeNode, modifier: Modifier) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, active: Boolean,
                           send: (NativeNode, String, Any?, Boolean) -> Int) {
@@ -697,24 +698,61 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         "slider" -> {
             val low = node.number("min", 0f, -1000000f, 999999f)
             val high = node.number("max", 100f, low + 1f, 1000000f)
-            val handler = if (node.events.has("onInput")) "onInput" else "onChange"
-            Slider(node.number("value", low, low, high), { send(node, handler, it.toDouble(), true) }, modifier = modifier,
-                enabled = enabled, valueRange = low..high)
+            val step = node.number("step", 1f, 0.00001f, high - low)
+            val inputToken = node.events.optString("onInput")
+            val changeToken = node.events.optString("onChange")
+            val value = node.number("value", low, low, high)
+            fun snap(raw: Float): Float {
+                if (raw >= high) return high
+                return (low.toDouble() + kotlin.math.round((raw.toDouble() - low) / step) * step)
+                    .coerceIn(low.toDouble(), high.toDouble()).toFloat()
+            }
+            var draft by remember(low, high, step, inputToken, changeToken) { mutableFloatStateOf(value) }
+            var pending by remember(low, high, step, inputToken, changeToken) { mutableIntStateOf(0) }
+            var dragging by remember(low, high, step, inputToken, changeToken) { mutableStateOf(false) }
+            LaunchedEffect(frame.revision, completed, dragging, low, high, step, inputToken, changeToken) {
+                if (pending > 0 && completed >= pending) pending = 0
+                if (!dragging && pending == 0) draft = value
+            }
+            Slider(draft, { raw ->
+                dragging = true
+                draft = snap(raw)
+                if (inputToken.isNotEmpty()) {
+                    val seq = send(node, "onInput", draft.toDouble(), true)
+                    if (seq > 0) pending = seq
+                }
+            }, modifier = modifier, enabled = enabled && (inputToken.isNotEmpty() || changeToken.isNotEmpty()),
+                valueRange = low..high, onValueChangeFinished = {
+                    if (dragging && changeToken.isNotEmpty()) {
+                        val seq = send(node, "onChange", draft.toDouble(), true)
+                        if (seq > 0) pending = seq
+                    }
+                    dragging = false
+                })
         }
         "dialog", "sheet" -> {
             val dismiss = { if (enabled && node.events.has("onChange")) send(node, "onChange", false, false); Unit }
-            Dialog(onDismissRequest = dismiss, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
-                Surface(shape = MaterialTheme.shapes.large) {
-                    Column(Modifier.padding(16.dp).heightIn(max = 560.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(node.string("title"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                            if (node.events.has("onChange")) TextButton(onClick = dismiss, enabled = enabled) { Text("Close") }
-                        }
-                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                            NativeNodes(node.children, frame, completed, enabled, send)
-                        }
+            val content: @Composable () -> Unit = {
+                Column(Modifier.padding(16.dp).heightIn(max = 560.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(node.string("title"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        if (node.events.has("onChange")) TextButton(onClick = dismiss, enabled = enabled) { Text("Close") }
+                    }
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                        NativeNodes(node.children, frame, completed, enabled, send)
                     }
                 }
+            }
+            if (node.tag == "sheet") {
+                // The script remains the owner of open state. Drag/back
+                // cannot independently hide a controlled native sheet.
+                val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true,
+                    confirmValueChange = { it != SheetValue.Hidden })
+                ModalBottomSheet(onDismissRequest = dismiss, sheetState = sheetState, dragHandle = null,
+                    properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false)) { content() }
+            } else Dialog(onDismissRequest = dismiss,
+                properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
+                Surface(shape = MaterialTheme.shapes.large) { content() }
             }
         }
         "select" -> {
@@ -733,11 +771,12 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
             } else if (node.string("presentation") == "sidebar") {
                 Column(modifier.widthIn(min = 100.dp, max = 180.dp)) {
                     options.forEachIndexed { index, option ->
-                        NavigationDrawerItem(label = {
-                            if (canSelect(option)) Text(option.text)
-                            else Text(option.text, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
-                        }, selected = index == selected,
-                            onClick = { if (canSelect(option)) send(node, "onChange", option.string("value"), false) })
+                        // A real disabled Button exposes the disabled state
+                        // to accessibility services, not just a faded label.
+                        if (index == selected) Button(onClick = { if (canSelect(option)) send(node, "onChange", option.string("value"), false) },
+                            modifier = Modifier.fillMaxWidth(), enabled = canSelect(option)) { Text(option.text) }
+                        else OutlinedButton(onClick = { if (canSelect(option)) send(node, "onChange", option.string("value"), false) },
+                            modifier = Modifier.fillMaxWidth(), enabled = canSelect(option)) { Text(option.text) }
                     }
                 }
             } else Box(modifier) {
