@@ -193,3 +193,10 @@ test("native images reject unsafe paths and enforce aggregate frame resource lim
  let failed=false;try{$render(Array.from({length:9},()=>image("a.png")))}catch(e){failed=e.message.includes("image_limit")}
  if(!failed||frames.length!==1)throw Error("aggregate image budget");
 });
+
+test("tabs reject oversized empty fragment trees before normalization",()=>{
+ const s=createInterfaceSession({publish:()=>{},invoke:async()=>null});const e=s.globals.$element.createElement;
+ let rejected=false;
+ try{e("tabs",{},Array(5000).fill(null))}catch(error){rejected=error.message.includes("component_limit")}
+ if(!rejected)throw Error("oversized fragment accepted");
+});

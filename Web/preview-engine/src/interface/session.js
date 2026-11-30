@@ -63,8 +63,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
         return createElement("vstack",base,bars);
       }
       const flattened=[];
+      let visited=0;
       const walk=(items,depth=0)=>{
-        if(depth>16||flattened.length>32)fail("component_limit");
+        if(++visited>4096||depth>16||flattened.length>32)fail("component_limit");
         if(Array.isArray(items)){for(const item of items)walk(item,depth+1);return}
         if(items===null||items===undefined||typeof items==="boolean")return;
         if(!nodes.has(items)||items.tag!=="tab")fail("invalid_component");

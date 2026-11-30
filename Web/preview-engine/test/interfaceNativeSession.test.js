@@ -263,3 +263,19 @@ test("native health, selected contacts and notification facades require explicit
  if(calls.length!==4||calls[3][0]!=="notifications.cancel"||calls[3][1]!=="test")throw Error("native mutation mapping");
  await session.close();
 });
+
+test("isolated draft manifest cannot mint production capabilities even during native actions",async()=>{
+ let frame,g,calls=0,denied=0;
+ const prepared={ok:true,interface:{entry:"app.jsx"},code:"",manifest:{permissions:["network","calendar","calendarWrite","remindersWrite","health","contacts","notifications"]},fileSnapshot:{"app.jsx":"draft","notes.txt":"preview only"}};
+ const {session,ready}=beginInterface({prepared,methods:[],publish:f=>frame=f,invoke:async()=>{calls++;throw Error("unexpected production RPC")},
+  evaluate:(_code,globals)=>{g=globals;g.$render(g.$element.createElement("button",{onClick:async()=>{
+   for(const op of [()=>g.$storage.setString("k","v"),()=>g.$calendar.delete({id:"x"}),()=>g.$reminders.delete({id:"x"}),()=>g.$notifications.schedule({key:"x"}),()=>g.$health.dailyStatistics({}),()=>g.$contacts.selected(),()=>g.fetch("https://example.com"),()=>g.$ui.reloadWidget()]){
+    try{await op()}catch(e){denied++}
+   }
+  }},["preview"]))}});
+ await ready;
+ if(g.$file.read("app.jsx")!=="draft"||g.$file.read("notes.txt")!=="preview only")throw Error("draft snapshot not available");
+ if(g.$health.isAvailable()||g.$contacts.isAvailable()||g.$notifications.isAvailable())throw Error("manifest granted capability");
+ if(!await session.dispatch({revision:frame.revision,id:frame.tree.events.onClick,kind:"onClick"})||calls!==0||denied!==8)throw Error("preview leaked production authority");
+ await session.close();
+});
