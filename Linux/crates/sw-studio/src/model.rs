@@ -183,14 +183,6 @@ pub(crate) struct InterfaceSession {
     pub title: String,
     pub close_requested: Arc<AtomicBool>,
 }
-struct IsolatedInterfaceRpc;
-impl sw_core::InterfaceRpc for IsolatedInterfaceRpc {
-    fn methods(&self) -> Vec<String> { Vec::new() }
-    fn invoke(&self, _: &str, _: serde_json::Value, _: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
-        done(Err("[interface:preview_denied]".into()));
-    }
-}
-
 struct InstalledInterfaceRpc {
     studio: Arc<Studio>,
     package: InstalledPackage,
@@ -323,7 +315,7 @@ impl Studio {
         text.insert("widget.json".into(), manifest.to_string());
         let prepared = self.runtime.compiler().prepare_interface(&MemoryPackageFiles::new(text, binary)).map_err(|error| StudioError(error.message))?;
         let owner: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || alive.load(Ordering::Acquire));
-        let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, Arc::new(IsolatedInterfaceRpc))?);
+        let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, Arc::new(sw_core::interface::IsolatedInterfaceRpc))?);
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(error.to_string()))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The draft did not render.".into()))); }
@@ -603,6 +595,33 @@ impl Studio {
     }
 
     /// Saves a file through the package store: written beside the old file and renamed over it.
+    /// Explicit opt-in, without discarding an existing interface source.
+    pub fn toggle_interface(&self, name: &str, installation: &str) -> Result<bool, StudioError> {
+        let package = self.installed(name)?;
+        if package.installation != installation { return Err(StudioError("Installation changed.".into())); }
+        let files = package.files();
+        let raw = files.read_text("widget.json").ok_or_else(|| StudioError("A valid widget.json is required.".into()))?;
+        let mut manifest: serde_json::Value = serde_json::from_str(&raw).map_err(|error| StudioError(error.to_string()))?;
+        let object = manifest.as_object_mut().ok_or_else(|| StudioError("Invalid manifest.".into()))?;
+        let enable = !package.has_interface();
+        if enable {
+            let aliases: Vec<_> = files.paths().into_iter().filter(|path| path.eq_ignore_ascii_case("app.jsx")).collect();
+            if aliases.len() > 1 || aliases.iter().any(|path| path != "app.jsx") {
+                return Err(StudioError("Resolve ambiguous app.jsx filenames first.".into()));
+            }
+            if object.contains_key("interface") { return Err(StudioError("Repair the existing interface configuration first.".into())); }
+            if aliases.is_empty() { self.library.write_file(name, "app.jsx", b"$render(<vstack><text>Interface</text></vstack>);")?; }
+            object.insert("interface".into(), serde_json::json!({"entry":"app.jsx"}));
+        } else { object.remove("interface"); }
+        let latest = self.installed(name)?;
+        if latest.installation != installation || latest.files().read_text("widget.json").as_deref() != Some(raw.as_str()) {
+            return Err(StudioError("Manifest changed; reopen the editor.".into()));
+        }
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(|error| StudioError(error.to_string()))?;
+        self.library.write_file(name, "widget.json", &encoded)?;
+        Ok(enable)
+    }
+
     pub fn save_text(&self, name: &str, path: &str, text: &str) -> Result<(), StudioError> {
         Ok(self.library.write_file(name, path, text.as_bytes())?)
     }

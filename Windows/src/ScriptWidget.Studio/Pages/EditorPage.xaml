@@ -30,6 +30,7 @@
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
                 <ToggleButton x:Name="AiToggle" Click="OnAi" Content="{s:T Key=nav.ai}" />
                 <Button Click="OnFormat" Content="{s:T Key=action.format}" />
+                <Button Click="OnToggleInterface" Content="Enable / disable app.jsx" ToolTipService.ToolTip="Keep existing app.jsx source" />
                 <Button Click="OnPreviewInterface" Content="Preview draft" ToolTipService.ToolTip="Isolated native preview without saving" />
                 <Button Click="OnOpenInterface" Content="Open Interface" ToolTipService.ToolTip="Save and open the installed native interface" />
             </StackPanel>

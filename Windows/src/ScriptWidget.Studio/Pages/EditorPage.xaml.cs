@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
@@ -217,6 +218,45 @@ public sealed partial class EditorPage : Page
     {
         await SaveAsync();
         if (current == saved) MainWindow.Current.Notify(Loc.T("editor.saved"));
+    }
+
+    private async void OnToggleInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || switching) return;
+        if (path is { } selected && editor is not null)
+        {
+            if (await editor.ContentAsync() is not { } content || path != selected || package != installed) {
+                MainWindow.Current.Notify("Editor content is unavailable."); return;
+            }
+            current = content;
+            await SaveTextAsync(content);
+            if (path != selected || current != saved || installed.Files.ReadText(selected) != content) return;
+        }
+        try
+        {
+            var latest = AppServices.Library.FindByInstallation(installed.Installation);
+            if (latest is null || latest.Name != installed.Name) throw new InvalidOperationException("Installation changed.");
+            var raw = latest.Files.ReadText("widget.json");
+            if (raw is null || JsonNode.Parse(raw) is not JsonObject manifest) throw new InvalidOperationException("A valid widget.json is required.");
+            var enabling = !latest.HasInterface;
+            if (enabling)
+            {
+                var aliases = latest.Files.Paths().Where(file => file.Equals("app.jsx", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (aliases.Any(file => file != "app.jsx") || aliases.Length > 1) throw new InvalidOperationException("Resolve ambiguous app.jsx filenames first.");
+                if (manifest.ContainsKey("interface")) throw new InvalidOperationException("Repair the existing interface configuration first.");
+                if (aliases.Length == 0) AppServices.Library.WriteFile(latest.Name, "app.jsx", Encoding.UTF8.GetBytes("$render(<vstack><text>Interface</text></vstack>);"));
+                manifest["interface"] = new JsonObject { ["entry"] = "app.jsx" };
+            }
+            else manifest.Remove("interface");
+            if (AppServices.Library.FindByInstallation(installed.Installation)?.Files.ReadText("widget.json") != raw) throw new InvalidOperationException("Manifest changed; reopen the editor.");
+            AppServices.Library.WriteFile(latest.Name, "widget.json", Encoding.UTF8.GetBytes(manifest.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })));
+            package = AppServices.Library.FindByInstallation(installed.Installation);
+            // Do not write old editor contents over the manifest just changed.
+            path = null; saved = current = "";
+            LoadFiles(enabling ? "app.jsx" : "widget.json");
+            MainWindow.Current.Notify(enabling ? "Interface enabled." : "Interface disabled; app.jsx retained.");
+        }
+        catch (Exception error) { MainWindow.Current.Notify(error.Message, InfoBarSeverity.Error); }
     }
 
     private async void OnPreviewInterface(object sender, RoutedEventArgs arguments)

@@ -22,6 +22,15 @@ pub trait InterfaceRpc: Send + Sync + 'static {
     fn invoke(&self, method: &str, args: Value, cancelled: Arc<AtomicBool>, done: RpcCompletion);
 }
 
+/// No production capability is granted to editor preview realms.
+pub struct IsolatedInterfaceRpc;
+impl InterfaceRpc for IsolatedInterfaceRpc {
+    fn methods(&self) -> Vec<String> { Vec::new() }
+    fn invoke(&self, _: &str, _: Value, _: Arc<AtomicBool>, done: RpcCompletion) {
+        done(Err("[interface:preview_denied]".into()));
+    }
+}
+
 #[derive(Debug)]
 pub struct InterfaceTurn {
     pub accepted: bool,

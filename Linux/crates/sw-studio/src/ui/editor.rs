@@ -222,6 +222,23 @@ impl StudioWindow {
         });
     }
 
+    fn toggle_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return; };
+        let name = session.name.clone();
+        let Some(card) = self.studio.widget(&name) else { return; };
+        if session.dirty {
+            self.save(window, cx);
+            if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
+        }
+        match self.studio.toggle_interface(&name, &card.installation) {
+            Ok(enabled) => {
+                self.forget_thumbnail(&name);
+                self.open_editor(&name, Some(if enabled { "app.jsx".into() } else { "widget.json".into() }), window, cx);
+            }
+            Err(error) => self.notify_error(error.0, window, cx),
+        }
+    }
+
     fn preview_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.editor else { return; };
         let Some(editor) = &session.editor else { return; };
@@ -279,6 +296,7 @@ impl StudioWindow {
                 move |this, _, window, cx| this.export(name.clone(), window, cx)
             })))
             .child(Button::new("editor-add").label(t("action.addToDesktop")).outline().on_click(cx.listener(move |this, _, window, cx| this.add_to_desktop(name.clone(), Some(family.clone()), window, cx))))
+            .child(Button::new("editor-interface-toggle").label("Enable / disable app.jsx").outline().tooltip("Retain existing app.jsx source").on_click(cx.listener(|this, _, window, cx| this.toggle_interface(window, cx))))
             .child(Button::new("editor-interface-preview").label("Preview draft").outline().tooltip("Isolated native preview without saving").on_click(cx.listener(|this, _, window, cx| this.preview_interface(window, cx))))
             .child(Button::new("editor-interface").label("Open Interface").outline().tooltip("Save and open native interface").on_click(cx.listener(|this, _, window, cx| this.open_saved_interface(window, cx))))
             .child(Button::new("editor-save").label(t("action.save")).primary().tooltip(t("editor.saveHint")).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))));

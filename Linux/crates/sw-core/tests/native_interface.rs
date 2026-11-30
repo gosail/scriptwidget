@@ -51,3 +51,14 @@ fn persistent_babel_jsx_state_pause_and_owner_revocation() {
     owner.store(false, Ordering::Release);
     assert!(!await_turn(executor.dispatch(click)).accepted);
 }
+
+#[test]
+fn isolated_preview_has_no_native_authority() {
+    let scripts = Arc::new(SharedScripts::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/scriptwidget")).expect("shared scripts"));
+    let executor = NativeInterfaceExecutor::new(scripts, Arc::new(|| true), Arc::new(sw_core::interface::IsolatedInterfaceRpc)).expect("executor");
+    let prepared = json!({"ok":true,"interface":{"entry":"app.jsx"},"manifest":{"permissions":["network","calendarWrite","contacts"]},"code":r#"async function $main(){let denied=0;for(const f of [()=>$storage.setString("a","b"),()=>fetch("https://example.com"),()=>$calendar.delete({id:"x"}),()=>$contacts.selected()]){try{await f()}catch(e){denied++}};$render(String(denied))}"#});
+    let started = await_turn(executor.start(prepared, json!({})));
+    assert!(started.accepted, "{:?}", started.error);
+    let frame: Value = serde_json::from_str(&started.frame.unwrap()).unwrap();
+    assert_eq!(frame["tree"], "4");
+}

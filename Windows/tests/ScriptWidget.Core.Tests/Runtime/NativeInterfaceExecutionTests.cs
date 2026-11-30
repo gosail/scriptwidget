@@ -36,6 +36,25 @@ public sealed class NativeInterfaceExecutionTests(ScriptRuntimeFixture runtime) 
     }));
 
     [Fact]
+    public async Task DraftManifestDoesNotGrantSystemOrPersistentStorageAuthority()
+    {
+        var prepared = Prepare();
+        prepared["code"] = """
+            async function $main() {
+              let denied=0;
+              for(const f of [()=>$storage.setString("a","b"),()=>fetch("https://example.com"),()=>$calendar.delete({id:"x"}),()=>$contacts.selected()]){
+                try { await f() } catch(e) { denied++ }
+              }
+              $render(String(denied))
+            }
+            """;
+        using var executor = new NativeInterfaceExecutor(runtime.Scripts, () => true, new IsolatedInterfaceRpc());
+        var start = await executor.Start(prepared);
+        Assert.True(start.Accepted, start.Error);
+        Assert.Equal("4", Json.ParseObject(start.Frame!)["tree"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task PreservesStateAndRevokesOwner()
     {
         var owner = 1;
