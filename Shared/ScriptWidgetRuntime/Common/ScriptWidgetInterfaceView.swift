@@ -199,6 +199,12 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
             throw bridgeError("[interface:identity_changed] Reopen this widget.")
         }
         try scope.validate(name: package.name)
+        // A shared module edit must invalidate the live realm just like app.jsx.
+        for (path, captured) in sourceFiles where ["js", "jsx", "mjs"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()) {
+            guard package.readFile(relativePath: path).0 == captured else {
+                throw bridgeError("[interface:identity_changed] Reopen this widget.")
+            }
+        }
     }
 
     private var operationAllowed: Bool {
