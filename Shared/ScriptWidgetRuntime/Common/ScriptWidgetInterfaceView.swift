@@ -6,11 +6,43 @@ import ImageIO
 import AppKit
 #endif
 
+struct ScriptWidgetInterfaceDraft: Identifiable, Sendable {
+    let id = UUID()
+    let path: String
+    let content: String
+}
+
 /// App target only: never loaded by WidgetKit or extension rendering.
 @MainActor
 enum ScriptWidgetInterfacePackage {
     static func isEnabled(_ package: ScriptWidgetPackage) -> Bool {
         package.readManifest()?.interface?.entry == "app.jsx"
+    }
+
+    /// Create the entry only when absent; disabling never deletes source.
+    static func toggle(_ package: ScriptWidgetPackage) -> (Bool, String) {
+        guard !package.readonly, let scope = package.managedScope, scope.role == .source,
+              (try? scope.validate(name: package.name)) != nil,
+              package.readManifest() != nil,
+              let raw = ScriptWidgetPackageFiles.read(root: package.path, relative: "widget.json", maximumBytes: 2 * 1024 * 1024),
+              var object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              let names = ScriptWidgetPackageFiles.list(root: package.path) else { return (false, "A current installed package and valid widget.json are required.") }
+        let enable = !isEnabled(package)
+        if enable {
+            let aliases = names.filter { $0.lowercased() == "app.jsx" }
+            guard aliases.isEmpty || aliases == ["app.jsx"], object["interface"] == nil else { return (false, "Repair ambiguous app.jsx or interface configuration first.") }
+            if aliases.isEmpty {
+                let created = package.writeFile(relativePath: "app.jsx", content: "$render(<vstack><text>Interface</text></vstack>);")
+                guard created.0 else { return created }
+            } else {
+                guard ScriptWidgetPackageFiles.read(root: package.path, relative: "app.jsx", maximumBytes: 512 * 1024) != nil else { return (false, "Existing app.jsx cannot be read.") }
+            }
+            object["interface"] = ["entry": "app.jsx"]
+        } else { object.removeValue(forKey: "interface") }
+        guard ScriptWidgetPackageFiles.read(root: package.path, relative: "widget.json", maximumBytes: 2 * 1024 * 1024) == raw,
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let manifest = try? JSONDecoder().decode(WidgetPackageManifest.self, from: data) else { return (false, "Manifest changed; reopen the editor.") }
+        return package.writeManifest(manifest)
     }
 
     static func resolve(_ route: ScriptWidgetInterfaceRoute) -> ScriptWidgetPackage? {
@@ -181,6 +213,7 @@ private final class NativeInterfaceActionLease: @unchecked Sendable {
 
 private final class NativeInterfaceEngine: @unchecked Sendable {
     private let package: ScriptWidgetPackage
+    private let draft: ScriptWidgetInterfaceDraft?
     private let state: ScriptWidgetRunningState
     private let actionLease: NativeInterfaceActionLease
     private let report: (String) -> Void
@@ -198,12 +231,12 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     private static let storageMethods: Set<String> = ["getString", "setString", "getJSON", "setJSON", "compareAndSetString", "compareAndSetJSON", "remove", "keys", "clear"]
 
 
-    init(package: ScriptWidgetPackage, publish: @escaping (NativeInterfaceFrame) -> Void,
+    init(package: ScriptWidgetPackage, draft: ScriptWidgetInterfaceDraft? = nil, publish: @escaping (NativeInterfaceFrame) -> Void,
          report: @escaping (String) -> Void, onClose: @escaping () -> Void) {
-        self.package = package
+        self.package = package; self.draft = draft
         let lease = NativeInterfaceActionLease()
         self.actionLease = lease
-        self.state = ScriptWidgetRunningState(package: package, interfaceActionLease: { lease.current })
+        self.state = ScriptWidgetRunningState(package: draft == nil ? package : ScriptWidgetPackage.unavailable(), interfaceActionLease: { lease.current })
         self.publish = publish
         self.report = report
         self.onClose = onClose
@@ -213,6 +246,10 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         NSError(domain: "ScriptWidget.Interface", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
     }
     private func validateOwner() throws {
+        if draft != nil {
+            guard state.executionSession.isActive else { throw bridgeError("[interface:closed]") }
+            return
+        }
         guard state.isCurrentExecution, let scope = package.managedScope,
               let binding = scope.binding, scope.role == .source,
               ScriptWidgetInterfaceRoute.owner(of: package) == binding.ownerID,
@@ -259,7 +296,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         lock.lock()
         operation = token
         actionLease.revoke()
-        if userAction, foreground, let manifest {
+        if draft == nil, userAction, foreground, let manifest {
             actionLease.begin(token) {
                 // Re-read the primary manifest, not the captured build copy.
                 guard let bytes = ScriptWidgetPackageFiles.read(root: primary.path, relative: "widget.json", maximumBytes: 2 * 1024 * 1024) else { return false }
@@ -310,17 +347,27 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
 
     private func prepare() throws -> [String: Any] {
-        guard let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
-              WidgetPackageManifestValidator.validate(manifest, package: package).isValid,
-              let main = package.readFile(relativePath: manifest.entry).0 else {
-            throw bridgeError("The widget interface is disabled or invalid.")
+        let captured: ScriptWidgetPackage
+        var entry: String
+        if let draft {
+            guard draft.content.utf8.count <= 512 * 1024, let manifest = package.readManifest(),
+                  let scope = package.managedScope, scope.role == .source else { throw bridgeError("Invalid preview source.") }
+            try scope.validate(name: package.name)
+            entry = manifest.entry
+            captured = package
+        } else {
+            guard let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
+                  WidgetPackageManifestValidator.validate(manifest, package: package).isValid,
+                  let main = package.readFile(relativePath: manifest.entry).0 else {
+                throw bridgeError("The widget interface is disabled or invalid.")
+            }
+            try state.captureManagedEntry(main)
+            guard state.executionSnapshot != nil, state.isCurrentExecution else {
+                throw bridgeError("[interface:identity_changed] Reload the widget.")
+            }
+            entry = manifest.entry
+            captured = state.package
         }
-        // Capture through the same managed identity and storage namespace as main.jsx.
-        try state.captureManagedEntry(main)
-        guard state.executionSnapshot != nil, state.isCurrentExecution else {
-            throw bridgeError("[interface:identity_changed] Reload the widget.")
-        }
-        let captured = state.package
         let listed = captured.listFiles()
         guard listed.count <= 4096,
               let babel = ScriptWidgetSupportScriptCache.read("core.js", loader: {
@@ -339,6 +386,19 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
             guard total <= 8 * 1024 * 1024 else { throw bridgeError("Interface resources exceed the size budget.") }
             sourceFiles[path] = text
         }
+        if let draft {
+            guard let previous = sourceFiles[draft.path],
+                  total - previous.utf8.count + draft.content.utf8.count <= 8 * 1024 * 1024 else { throw bridgeError("Invalid draft path or resource budget.") }
+            sourceFiles[draft.path] = draft.content
+            guard let raw = sourceFiles["widget.json"], var manifest = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { throw bridgeError("Invalid preview manifest.") }
+            if manifest["interface"] == nil { manifest["interface"] = ["entry":"app.jsx"] }
+            guard let config = manifest["interface"] as? [String: Any], config["entry"] as? String == "app.jsx",
+                  let data = try? JSONSerialization.data(withJSONObject: manifest),
+                  let decoded = try? JSONDecoder().decode(WidgetPackageManifest.self, from: data), decoded.entry != "app.jsx",
+                  sourceFiles[decoded.entry] != nil else { throw bridgeError("Invalid preview entry configuration.") }
+            entry = decoded.entry
+            sourceFiles["widget.json"] = String(decoding: data, as: UTF8.self)
+        }
         guard let source = sourceFiles["app.jsx"] else { throw bridgeError("Missing app.jsx") }
         try validateOwner()
         func compile(_ input: String) throws -> String {
@@ -354,7 +414,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         let code = try compile(ScriptWidgetCompiler.wrappedSource(source))
         var imports: [String: Any] = [:]
         var moduleBytes = 0
-        for (path, text) in sourceFiles where path != manifest.entry && path != "app.jsx" &&
+        for (path, text) in sourceFiles where path != entry && path != "app.jsx" &&
             ["js", "jsx", "mjs"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()) {
             guard state.executionSession.isActive, imports.count < 128 else { throw bridgeError("[interface:import_limit]") }
             do {
@@ -370,6 +430,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         // Foundation-backed values can be captured on the execution lane.
         // Screen, appearance and other UI-dependent data require a separate
         // window snapshot; don't substitute fake defaults.
+        if draft != nil { return ["ok": true, "interface": ["entry": "app.jsx"], "code": code, "imports": imports, "fileSnapshot": sourceFiles] }
         let hostInfo: [String: Any] = [
             "system": [
                 "appInfo": ScriptWidgetRuntimeSystem.appInfo() ?? [:],
@@ -410,6 +471,9 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 context.scriptWidgetRunningState = state
                 context["console"] = ScriptWidgetRuntimeConsole.self
                 context["$console"] = ScriptWidgetRuntimeConsole.self
+                if draft != nil {
+                    context.evaluateScript("for (const name of ['Storage','HTTP','Calendar','Reminders','Photos','Music','Location','Health','Contacts','Notifications']) globalThis['__native'+name] = null;")
+                } else {
                 context["__nativeStorage"] = ScriptWidgetRuntimeStorage.self
                 storageObject = context.objectForKeyedSubscript("__nativeStorage")
                 // Capture existing JSExport services in a trusted closure. The
@@ -423,6 +487,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 context["__nativeHealth"] = ScriptWidgetRuntimeHealth.self
                 context["__nativeContacts"] = ScriptWidgetRuntimeContacts.self
                 context["__nativeNotifications"] = ScriptWidgetRuntimeNotifications.self
+                }
                 // Capture the trusted evaluator before installing the existing
                 // guarded dynamic-code wrappers. Only host-compiled source enters it.
                 let evaluator = context.evaluateScript(#"""
@@ -528,7 +593,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                     })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders, __nativePhotos, __nativeMusic, __nativeLocation, __nativeHealth, __nativeContacts, __nativeNotifications)
                     """#)
                 context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders; delete globalThis.__nativePhotos; delete globalThis.__nativeMusic; delete globalThis.__nativeLocation; delete globalThis.__nativeHealth; delete globalThis.__nativeContacts; delete globalThis.__nativeNotifications;")
-                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders", "__nativePhotos", ""__nativeMusic", "__nativeLocation", "__nativeHealth", "__nativeContacts", "__nativeNotifications"].allSatisfy({
+                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders", "__nativePhotos", "__nativeMusic", "__nativeLocation", "__nativeHealth", "__nativeContacts", "__nativeNotifications"].allSatisfy({
                     context.objectForKeyedSubscript($0)?.isUndefined == true
                 }) else { throw bridgeError("[interface:bridge_exposed]") }
                 ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession,
@@ -615,6 +680,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
 
     private var methods: [String] {
+        if draft != nil { return [] }
         var methods = ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
         if let manifest = package.readManifest() {
             if manifest.permissions.contains(.network) { methods.append("http.request") }
@@ -731,13 +797,13 @@ private final class NativeInterfaceModel: ObservableObject {
     @Published private(set) var completedSequence = 0
     private var waiting: [Event] = []
 
-    func start(package: ScriptWidgetPackage, route: [String: Any], onClose: @escaping () -> Void) {
+    func start(package: ScriptWidgetPackage, route: [String: Any], draft: ScriptWidgetInterfaceDraft? = nil, onClose: @escaping () -> Void) {
         stop()
         failure = nil; notice = nil
         guard let bytes = try? JSONSerialization.data(withJSONObject: route),
               let routeJSON = String(data: bytes, encoding: .utf8) else { failure = "Invalid interface route."; return }
         let token = generation
-        let next = NativeInterfaceEngine(package: package, publish: { [weak self] frame in
+        let next = NativeInterfaceEngine(package: package, draft: draft, publish: { [weak self] frame in
             DispatchQueue.main.async {
                 guard let self, self.generation == token, frame.revision > (self.frame?.revision ?? 0) else { return }
                 self.frame = frame
@@ -771,7 +837,7 @@ private final class NativeInterfaceModel: ObservableObject {
     }
     /// Keep the frame and view identities mounted during an idle suspension.
     /// Discard an executing realm at the background boundary, not its authority.
-    func sceneChanged(active: Bool, package: ScriptWidgetPackage, route: [String: Any], onClose: @escaping () -> Void) {
+    func sceneChanged(active: Bool, package: ScriptWidgetPackage, route: [String: Any], draft: ScriptWidgetInterfaceDraft? = nil, onClose: @escaping () -> Void) {
         desiredActive = active
         if !active {
             interactive = false
@@ -784,7 +850,7 @@ private final class NativeInterfaceModel: ObservableObject {
             return
         }
         if engine == nil {
-            if failure == nil { start(package: package, route: route, onClose: onClose) }
+            if failure == nil { start(package: package, route: route, draft: draft, onClose: onClose) }
             return
         }
         if lifecycleBusy { return }
@@ -1003,6 +1069,7 @@ struct ScriptWidgetInterfaceView: View {
     let package: ScriptWidgetPackage
     var route: [String: Any] = ["path": "/", "params": [:]]
     var onClose: (() -> Void)? = nil
+    var draft: ScriptWidgetInterfaceDraft? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = NativeInterfaceModel()
@@ -1013,12 +1080,13 @@ struct ScriptWidgetInterfaceView: View {
     private var photosDeclared: Bool { package.readManifest()?.permissions.contains(.photos) == true }
     private var musicDeclared: Bool { package.readManifest()?.permissions.contains(.music) == true }
     private var hasDataAccess: Bool { calendarDeclared || remindersDeclared || photosDeclared || musicDeclared }
-    private var hasAccessControls: Bool { hasDataAccess || ScriptWidgetSystemAccessView.supports(package) }
+    private var hasAccessControls: Bool { draft == nil && (hasDataAccess || ScriptWidgetSystemAccessView.supports(package)) }
     private var managingAccess: Bool { showingAccess || showingPackageAccess }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
+                if draft != nil { HStack { Text("Isolated draft preview — system APIs disabled").font(.caption); Spacer(); Button("Close", action: close) }.padding(8) }
                 if hasAccessControls {
                     HStack {
                         Spacer()
@@ -1039,7 +1107,7 @@ struct ScriptWidgetInterfaceView: View {
                     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let frame = model.frame, model.ready {
                     VStack {
-                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, package: package, model: model) }
+                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, package: draft == nil ? package : ScriptWidgetPackage.unavailable(), model: model) }
                         if let notice = model.notice { Text(notice).font(.caption) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -1071,16 +1139,16 @@ struct ScriptWidgetInterfaceView: View {
         .sheet(isPresented: $showingPackageAccess, onDismiss: resumeAfterAccess) {
             ScriptWidgetSystemAccessView(package: package)
         }
-        .task { model.sceneChanged(active: scenePhase == .active && !managingAccess, package: package, route: route, onClose: close) }
+        .task { model.sceneChanged(active: scenePhase == .active && !managingAccess, package: package, route: route, draft: draft, onClose: close) }
         .onChange(of: scenePhase) { phase in
-            model.sceneChanged(active: phase == .active && !managingAccess, package: package, route: route, onClose: close)
+            model.sceneChanged(active: phase == .active && !managingAccess, package: package, route: route, draft: draft, onClose: close)
         }
         .onDisappear { model.stop() }
     }
 
     private func resumeAfterAccess() {
         guard !managingAccess else { return }
-        model.sceneChanged(active: scenePhase == .active, package: package, route: route, onClose: close)
+        model.sceneChanged(active: scenePhase == .active, package: package, route: route, draft: draft, onClose: close)
     }
 
     private func close() {
@@ -1089,7 +1157,7 @@ struct ScriptWidgetInterfaceView: View {
     }
     @MainActor private func load() {
         guard scenePhase == .active else { return }
-        model.start(package: package, route: route, onClose: close)
+        model.start(package: package, route: route, draft: draft, onClose: close)
     }
 }
 
