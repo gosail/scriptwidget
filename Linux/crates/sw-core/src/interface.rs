@@ -157,6 +157,32 @@ fn valid_method(name: &str) -> bool {
         name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
+// Preserve stable, explicitly known codes without forwarding potentially
+// private paths, native exception text, or untrusted service response bodies.
+fn public_rpc_error(error: &str) -> &'static str {
+    let code = error.split_once(']').map(|(head, _)| head);
+    match code {
+        Some("[permission_denied") => "[permission_denied]",
+        Some("[invalid_options") => "[invalid_options]",
+        Some("[unavailable") => "[unavailable]",
+        Some("[query_limit") => "[query_limit]",
+        Some("[read_only") => "[read_only]",
+        Some("[scope_changed") => "[scope_changed]",
+        Some("[limit_exceeded") => "[limit_exceeded]",
+        Some("[outcome_unknown") => "[outcome_unknown]",
+        Some("[request_conflict") => "[request_conflict]",
+        Some("[interface:cancelled") | Some("[storage:cancelled") => "[interface:cancelled]",
+        Some("[interface:identity_changed") => "[interface:identity_changed]",
+        Some("[interface:user_action_required") => "[interface:user_action_required]",
+        Some("[interface:invalid_arguments") => "[interface:invalid_arguments]",
+        Some("[interface:bridge_denied") => "[interface:bridge_denied]",
+        Some("[interface:bridge_timeout") => "[interface:bridge_timeout]",
+        Some("[interface:invalid_key") => "[interface:invalid_key]",
+        Some("[interface:payload_limit") => "[interface:payload_limit]",
+        _ => "[interface:bridge_error]",
+    }
+}
+
 #[derive(Default)]
 struct State {
     turn: String,
@@ -224,7 +250,7 @@ fn run_lane(
                     if cancelled.load(Ordering::Acquire) { return; }
                     let response = match result {
                         Ok(value) => json!({"ok":true,"value":value}),
-                        Err(_) => json!({"ok":false,"error":"[interface:bridge_error]"}),
+                        Err(error) => json!({"ok":false,"error":public_rpc_error(&error)}),
                     }.to_string();
                     let response = if response.len() > FRAME_BYTES { r#"{"ok":false,"error":"[interface:payload_limit]"}"#.into() } else { response };
                     let _ = deliver.try_send((id, response));
@@ -327,4 +353,17 @@ fn run_lane(
     }
     // Dropping the engine on this lane destroys all user callbacks and the realm.
     drop(engine);
+}
+
+#[cfg(test)]
+mod rpc_error_tests {
+    use super::public_rpc_error;
+    #[test]
+    fn only_known_rpc_codes_cross_the_native_boundary() {
+        assert_eq!(public_rpc_error("[permission_denied] private text"), "[permission_denied]");
+        assert_eq!(public_rpc_error("[storage:cancelled]"), "[interface:cancelled]");
+        assert_eq!(public_rpc_error("[interface:user_action_required]"), "[interface:user_action_required]");
+        assert_eq!(public_rpc_error("[unknown] /private/path"), "[interface:bridge_error]");
+        assert_eq!(public_rpc_error("unstructured exception"), "[interface:bridge_error]");
+    }
 }
