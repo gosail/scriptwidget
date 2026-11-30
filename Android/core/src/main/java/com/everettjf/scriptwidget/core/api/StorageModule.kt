@@ -17,13 +17,17 @@ import java.util.concurrent.ConcurrentHashMap
 class StorageModule(private val directory: File) : NativeModule {
     override fun handles(operation: String): Boolean = operation.startsWith("storage.")
 
-    override fun call(request: ExecutionRequest, operation: String, payload: String?): String? {
+    override fun call(request: ExecutionRequest, operation: String, payload: String?): String? =
+        callGuarded(request, operation, payload) { true }
+
+    fun callGuarded(request: ExecutionRequest, operation: String, payload: String?, ownerIsCurrent: () -> Boolean): String? {
         val arguments = if (payload == null) JSONObject() else JSONObject(payload)
         val key = arguments.optString("key")
         val writes = operation in setOf("storage.set", "storage.cas", "storage.remove", "storage.clear")
         if (writes && RuntimePolicy.isTimelineProjection(request)) return "false"
         val file = fileFor(request.packageID)
         synchronized(lockFor(file.path)) {
+            check(!request.session.finished && ownerIsCurrent()) { "[storage:cancelled]" }
             return when (operation) {
                 "storage.get" -> if (!validKey(key)) "null" else read(file).optJSONObject(key)?.toString() ?: "null"
                 "storage.keys" -> JSONArray(read(file).keys().asSequence().sorted().toList()).toString()
@@ -57,7 +61,7 @@ class StorageModule(private val directory: File) : NativeModule {
                     store.remove(key)
                     write(file, store).toString()
                 }
-                "storage.clear" -> { if (file.exists()) file.delete(); "true" }
+                "storage.clear" -> (!file.exists() || file.delete()).toString()
                 else -> throw IllegalArgumentException("Unsupported operation $operation")
             }
         }
@@ -98,7 +102,7 @@ class StorageModule(private val directory: File) : NativeModule {
         return File(directory, "$digest.json")
     }
 
-    private fun read(file: File): JSONObject = if (!file.isFile) JSONObject() else runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
+    private fun read(file: File): JSONObject = if (!file.isFile || file.length() > MAXIMUM_TOTAL_BYTES) JSONObject() else runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
 
     private fun write(file: File, store: JSONObject): Boolean {
         val text = store.toString()
