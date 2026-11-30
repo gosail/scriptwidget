@@ -213,7 +213,7 @@ impl StudioWindow {
 
     /// Goes to `target`, asking first when the editor holds unsaved changes.
     pub(super) fn navigate(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let unsaved = self.editor.as_ref().filter(|session| self.page == Page::Editor && session.dirty).map(|session| session.path.clone());
+        let unsaved = self.editor.as_ref().filter(|_| self.page == Page::Editor).and_then(|session| session.unsaved_paths());
         let this = cx.weak_entity();
         if self.draft_has_unsaved_widget() {
             // A widget that was made and not saved: its conversation stays a file, the window shows it no more.
@@ -242,7 +242,7 @@ impl StudioWindow {
         if self.close_confirmed {
             return true;
         }
-        let unsaved = self.editor.as_ref().filter(|session| self.page == Page::Editor && session.dirty).map(|session| session.path.clone());
+        let unsaved = self.editor.as_ref().filter(|_| self.page == Page::Editor).and_then(|session| session.unsaved_paths());
         let (title, detail, confirm) = match unsaved {
             Some(path) => (t("editor.discard.title"), tf("editor.discard.detail", &[&path]), t("editor.close.confirm")),
             None if self.draft_has_unsaved_widget() => (t("ai.leave.title"), t("ai.leave.detail"), t("editor.close.confirm")),
