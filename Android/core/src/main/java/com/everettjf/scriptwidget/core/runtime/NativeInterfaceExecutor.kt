@@ -134,7 +134,7 @@ class NativeInterfaceExecutor(
         current.setDeadline(remaining)
         check(current.call("__swInterfaceCommand", token, kind, first, second) == "1") { "[interface:command_denied]" }
         while (true) {
-            checkOwner()
+            check(!closed.get()) { "[interface:closed]" }
             check(System.nanoTime() < deadline) { "[interface:timeout]" }
             current.runJobs()
             failure?.let { error(it) }
@@ -145,6 +145,7 @@ class NativeInterfaceExecutor(
                 current.call("__swInterfaceCommand", token, "resolve", reply.id.toString(), reply.value)
             }
         }
+        checkOwner()
         // Detached requests would retain stale operation authority. Fail closed.
         check(pending.isEmpty()) { "[interface:detached_rpc]" }
         current.setDeadline(0)
@@ -217,8 +218,10 @@ class NativeInterfaceExecutor(
     override fun close() {
         foreground.set(false)
         if (closed.compareAndSet(false, true)) {
-            lane.execute { destroy() }
-            lane.shutdown()
+            // A failed turn may already be shutting the lane down; it owns disposal.
+            try { lane.execute { destroy() } }
+            catch (_: java.util.concurrent.RejectedExecutionException) { }
+            finally { lane.shutdown() }
         }
     }
 
