@@ -26,6 +26,7 @@ import com.everettjf.scriptwidget.widget.WidgetScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,9 +46,12 @@ private data class InterfacePackage(val item: InstalledPackage, val prepared: JS
     fun isCurrent(): Boolean {
         val current = AppServices.library.findByInstallation(item.installation) ?: return false
         val snapshot = prepared.optJSONObject("fileSnapshot") ?: return false
-        return current.hasInterface() && current.directory == item.directory &&
-            current.files.readText("widget.json") == snapshot.optString("widget.json") &&
-            current.files.readText("app.jsx") == snapshot.optString("app.jsx")
+        if (!current.hasInterface() || current.directory != item.directory ||
+            !snapshot.has("widget.json") || !snapshot.has("app.jsx")) return false
+        val files = current.files
+        return snapshot.keys().asSequence().filter { path ->
+            path == "widget.json" || path.substringAfterLast('.', "").lowercase() in setOf("js", "jsx", "mjs")
+        }.all { path -> files.readText(path) == snapshot.getString(path) }
     }
 }
 
@@ -77,8 +81,12 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
                 val value = when (method) {
-                    "ui.close" -> { closeRequested.set(true); true }
+                    "ui.close" -> {
+                        check(arguments == null || arguments == JSONObject.NULL) { "[interface:invalid_arguments]" }
+                        closeRequested.set(true); true
+                    }
                     "ui.reloadWidget" -> {
+                        check(arguments == null || arguments == JSONObject.NULL) { "[interface:invalid_arguments]" }
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (lastReload != 0L && now - lastReload < 15000) false else {
                             lastReload = now
@@ -193,32 +201,83 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
         var frame by remember { mutableStateOf<NativeFrame?>(null) }
         var failure by remember { mutableStateOf<String?>(null) }
         var ready by remember { mutableStateOf(false) }
+        var suspended by remember { mutableStateOf(false) }
+        var transitioning by remember { mutableStateOf(false) }
+        var dispatching by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
         var completed by remember { mutableIntStateOf(0) }
         var sequence by remember { mutableIntStateOf(0) }
         var notice by remember { mutableStateOf<String?>(null) }
         val waiting = remember { mutableStateListOf<NativeEvent>() }
         fun stop() {
-            ready = false; waiting.clear()
+            ready = false; suspended = false; transitioning = false; dispatching = false
+            waiting.clear()
             session?.close(); session = null; frame = null
-        }
-        DisposableEffect(lifecycle) {
-            val observer = LifecycleEventObserver { _, _ ->
-                active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-                // Fail closed on backgrounding until retained-state activity
-                // lifecycle tests are available on real Android devices.
-                if (!active) stop()
-            }
-            lifecycle.addObserver(observer)
-            onDispose { lifecycle.removeObserver(observer); stop() }
+            sequence = 0; completed = 0
         }
         fun accept(turn: InterfaceTurn, current: AndroidInterfaceSession) {
-            if (session !== current || !active) return
+            if (session !== current) return
             if (current.closeRequested.get()) { stop(); navigation.popBackStack(); return }
             if (turn.error != null) { stop(); failure = turn.error; return }
             turn.frame?.let { text ->
                 try { frame = decodeFrame(text) }
                 catch (error: Exception) { stop(); failure = error.message ?: "Invalid native frame" }
             }
+        }
+        // The observer revokes foreground authority synchronously. Lifecycle
+        // work is independent of the active-keyed startup/dispatch coroutines.
+        fun changeSuspension(resume: Boolean) {
+            val current = session ?: return
+            if (transitioning) return
+            transitioning = true
+            // pause() sets the executor's foreground flag before queuing work.
+            val first = if (resume) current.executor.resume() else current.executor.pause()
+            scope.launch {
+                var resuming = resume
+                var future = first
+                try {
+                    while (session === current) {
+                        val result = withContext(Dispatchers.IO) { future.get(8, TimeUnit.SECONDS) }
+                        if (session !== current) return@launch
+                        if (!result.accepted || result.error != null) {
+                            stop(); failure = result.error ?: "Interface lifecycle transition failed."
+                            return@launch
+                        }
+                        suspended = !resuming
+                        accept(result, current)
+                        if (session !== current) return@launch
+                        if (active == suspended) {
+                            resuming = active
+                            future = if (resuming) current.executor.resume() else current.executor.pause()
+                        } else {
+                            transitioning = false
+                            return@launch
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    if (session === current) stop()
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (session === current) { stop(); failure = error.message ?: "Interface lifecycle transition failed." }
+                }
+            }
+        }
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, _ ->
+                val foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (active != foreground) {
+                    active = foreground
+                    if (!foreground) {
+                        waiting.clear(); completed = sequence
+                        // A running turn or a resuming realm may contain stale
+                        // continuations. Revoke and destroy rather than replay.
+                        if (!ready || dispatching || (transitioning && suspended)) stop()
+                        else if (!suspended && !transitioning) changeSuspension(false)
+                    } else if (ready && suspended && !transitioning) changeSuspension(true)
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer); stop() }
         }
         LaunchedEffect(active) {
             if (!active || failure != null || session != null) return@LaunchedEffect
@@ -238,24 +297,26 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                 stop(); failure = error.message ?: "Unable to open interface."
             }
         }
-        LaunchedEffect(session, active, ready) {
+        LaunchedEffect(session, active, ready, suspended, transitioning) {
             val current = session ?: return@LaunchedEffect
-            if (!active || !ready) return@LaunchedEffect
+            if (!active || !ready || suspended || transitioning) return@LaunchedEffect
             while (true) {
                 snapshotFlow { waiting.isNotEmpty() }.first { it }
                 val event = waiting.removeAt(0)
+                dispatching = true
                 val outcome = try {
                     withContext(Dispatchers.IO) { current.executor.dispatch(event.json).get(8, TimeUnit.SECONDS) }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { InterfaceTurn(false, null, error.message ?: "Interface action failed") }
                 if (session !== current || !active) break
+                dispatching = false
                 accept(outcome, current)
-                completed = maxOf(completed, event.sequence)
+                if (session === current) completed = maxOf(completed, event.sequence)
             }
         }
         fun send(node: NativeNode, kind: String, value: Any?, input: Boolean): Int {
             val current = frame ?: return 0
-            if (!ready || !active) return 0
+            if (!ready || !active || suspended || transitioning) return 0
             val id = node.events.optString(kind).takeIf { it.isNotEmpty() } ?: return 0
             val next = if (input) ++sequence else 0
             val json = JSONObject().put("revision", current.revision).put("kind", kind).put("id", id).put("value", value ?: JSONObject.NULL)
@@ -276,7 +337,7 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                     TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
                 }
                 current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
-                    NativeNodes(current.nodes, current, completed, active, ::send)
+                    NativeNodes(current.nodes, current, completed, active && !suspended && !transitioning, ::send)
                     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
                 else -> CircularProgressIndicator(Modifier.align(Alignment.Center))
