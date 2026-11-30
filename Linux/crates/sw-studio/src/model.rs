@@ -276,6 +276,47 @@ impl InstalledInterfaceRpc {
     }
 }
 
+// Editor previews own a bounded immutable resource snapshot. A missing or
+// over-limit binary remains a manifest path, never a live filesystem handle.
+fn snapshot_interface_preview(files: &DiskPackageFiles, draft: &(String, String), alive: &AtomicBool) -> Result<(MemoryPackageFiles, std::collections::HashSet<String>), StudioError> {
+    const MAX_TEXT: usize = 8 * 1024 * 1024;
+    const MAX_BINARY: usize = 16 * 1024 * 1024;
+    const MAX_ASSET: u64 = 2 * 1024 * 1024;
+    let paths = files.list()?;
+    if paths.len() > 4096 || !paths.contains(&draft.0) || !is_text_file(&draft.0) || draft.1.len() > 512 * 1024 {
+        return Err(StudioError("Invalid preview source.".into()));
+    }
+    let mut text = HashMap::new();
+    let mut binary = HashMap::new();
+    let mut image_paths = std::collections::HashSet::new();
+    let (mut total, mut binary_total) = (0usize, 0usize);
+    for path in paths {
+        if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+        if path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) { continue; }
+        let content = if path == draft.0 { Some(draft.1.clone()) } else if is_text_file(&path) { files.read_text(&path) } else { None };
+        if let Some(content) = content {
+            total = total.saturating_add(content.len());
+            if content.len() > MAX_ASSET as usize || total > MAX_TEXT { return Err(StudioError("Preview exceeds resource budget.".into())); }
+            text.insert(path, content);
+        } else {
+            let image = files.read_interface_image(&path);
+            if image.is_some() { image_paths.insert(path.clone()); }
+            let bytes = image.or_else(|| (!is_text_file(&path)).then(|| files.read_bytes_up_to(&path, MAX_ASSET)).flatten()).unwrap_or_default();
+            binary_total = binary_total.saturating_add(bytes.len());
+            if binary_total > MAX_BINARY { return Err(StudioError("Preview binary assets exceed resource budget.".into())); }
+            binary.insert(path, bytes);
+        }
+    }
+    if !text.contains_key("app.jsx") { return Err(StudioError("Create app.jsx first.".into())); }
+    let mut manifest: serde_json::Value = serde_json::from_str(text.get("widget.json").ok_or_else(|| StudioError("Missing widget.json.".into()))?)
+        .map_err(|error| StudioError(error.to_string()))?;
+    let object = manifest.as_object_mut().ok_or_else(|| StudioError("Invalid manifest.".into()))?;
+    if !object.contains_key("interface") { object.insert("interface".into(), serde_json::json!({"entry":"app.jsx"})); }
+    text.insert("widget.json".into(), manifest.to_string());
+    if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+    Ok((MemoryPackageFiles::new(text, binary), image_paths))
+}
+
 impl Studio {
     fn reserve_interface_refresh(&self, installation: &str) -> bool {
         let Ok(mut recent) = self.interface_refreshes.lock() else { return false; };
@@ -290,37 +331,21 @@ impl Studio {
     /// Call off the GPUI thread, because compilation and disk reads can block.
     pub(crate) fn open_interface_preview(self: &Arc<Self>, installation: &str, draft: (String, String), alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
         let item = self.library.find_by_installation(installation).ok_or_else(|| StudioError("Widget is no longer installed.".into()))?;
-        let files = item.files();
-        let paths = files.paths();
-        if paths.len() > 4096 || !paths.contains(&draft.0) || draft.1.len() > 512 * 1024 {
-            return Err(StudioError("Invalid preview source.".into()));
-        }
-        let mut text = HashMap::new();
-        let mut binary = HashMap::new();
-        let mut total = 0usize;
-        for path in paths {
-            if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
-            if path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) { continue; }
-            let content = if path == draft.0 { Some(draft.1.clone()) } else if is_text_file(&path) { files.read_text(&path) } else { None };
-            if let Some(content) = content {
-                total += content.len();
-                if content.len() > 2 * 1024 * 1024 || total > 8 * 1024 * 1024 { return Err(StudioError("Preview exceeds resource budget.".into())); }
-                text.insert(path, content);
-            } else { binary.insert(path, Vec::new()); }
-        }
-        if !text.contains_key("app.jsx") { return Err(StudioError("Create app.jsx first.".into())); }
-        let mut manifest: serde_json::Value = serde_json::from_str(text.get("widget.json").ok_or_else(|| StudioError("Missing widget.json.".into()))?)
-            .map_err(|error| StudioError(error.to_string()))?;
-        let object = manifest.as_object_mut().ok_or_else(|| StudioError("Invalid manifest.".into()))?;
-        if !object.contains_key("interface") { object.insert("interface".into(), serde_json::json!({"entry":"app.jsx"})); }
-        text.insert("widget.json".into(), manifest.to_string());
-        let prepared = self.runtime.compiler().prepare_interface(&MemoryPackageFiles::new(text, binary)).map_err(|error| StudioError(error.message))?;
+        let (snapshot, image_paths) = snapshot_interface_preview(&item.files(), &draft, &alive)?;
+        let snapshot = Arc::new(snapshot);
+        let prepared = self.runtime.compiler().prepare_interface(snapshot.as_ref()).map_err(|error| StudioError(error.message))?;
+        let preview_alive = alive.clone();
+        let image_reader = Arc::new(move |path: &str| {
+            if !preview_alive.load(Ordering::Acquire) || !image_paths.contains(path) { return None; }
+            let bytes = snapshot.read_bytes(path)?;
+            if preview_alive.load(Ordering::Acquire) { Some(bytes) } else { None }
+        });
         let owner: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || alive.load(Ordering::Acquire));
         let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, Arc::new(sw_core::interface::IsolatedInterfaceRpc))?);
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(error.to_string()))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The draft did not render.".into()))); }
-        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)), image_reader: None }, started))
+        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)), image_reader: Some(image_reader) }, started))
     }
 
     pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
@@ -774,6 +799,32 @@ pub fn write_atomically(target: &Path, bytes: &[u8], mode: u32) -> std::io::Resu
 mod tests {
     use super::*;
     use crate::testing::{Scratch, studio};
+
+    #[test]
+    fn isolated_interface_preview_snapshots_binary_assets_without_live_disk_access() {
+        let scratch = Scratch::new("interface-preview-assets");
+        let app = scratch.write("package/app.jsx", b"saved app");
+        scratch.write("package/widget.json", br#"{"entry":"main.jsx"}"#);
+        scratch.write("package/main.jsx", b"widget");
+        let image = scratch.write("package/assets/photo.png", b"old image");
+        scratch.write("package/assets/data.bin", b"binary");
+        let secret = scratch.write("secret.png", b"private");
+        std::os::unix::fs::symlink(&secret, app.parent().unwrap().join("linked.png")).unwrap();
+        let files = DiskPackageFiles::new(app.parent().unwrap());
+        let alive = AtomicBool::new(true);
+        let draft = ("app.jsx".to_owned(), "draft app".to_owned());
+        let (snapshot, images) = snapshot_interface_preview(&files, &draft, &alive).unwrap();
+        std::fs::write(&image, b"new image").unwrap();
+        assert_eq!(snapshot.read_text("app.jsx").as_deref(), Some("draft app"));
+        assert_eq!(snapshot.read_bytes("assets/photo.png").as_deref(), Some(b"old image".as_slice()));
+        assert_eq!(snapshot.read_bytes("assets/data.bin").as_deref(), Some(b"binary".as_slice()));
+        assert!(images.contains("assets/photo.png"));
+        assert!(!images.contains("assets/data.bin") && !images.contains("linked.png"));
+        assert!(!snapshot.exists("linked.png") && !snapshot.exists("../secret.png"));
+        assert_eq!(std::fs::read(&app).unwrap(), b"saved app");
+        alive.store(false, Ordering::Release);
+        assert!(snapshot_interface_preview(&files, &draft, &alive).is_err());
+    }
 
     #[test]
     fn the_engine_is_shared_between_threads() {
