@@ -583,12 +583,15 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         })
         "button" -> Button(onClick = { send(node, "onClick", null, false) }, modifier = modifier, enabled = enabled) { Text(node.text) }
         "textfield", "textarea" -> {
-            var draft by remember { mutableStateOf(node.string("value")) }
-            var pending by remember { mutableIntStateOf(0) }
-            var focused by remember { mutableStateOf(false) }
             val handler = if (node.events.has("onInput")) "onInput" else "onChange"
-            LaunchedEffect(frame.revision, completed, focused) {
-                if (pending > 0 && frame.ackID == node.events.optString(handler) && frame.ackSequence >= pending) {
+            val handlerToken = node.events.optString(handler)
+            // A new handler token revokes the preceding input authority even
+            // when the native control retains the same keyed identity.
+            var draft by remember(handlerToken) { mutableStateOf(node.string("value")) }
+            var pending by remember(handlerToken) { mutableIntStateOf(0) }
+            var focused by remember { mutableStateOf(false) }
+            LaunchedEffect(frame.revision, completed, focused, handlerToken) {
+                if (pending > 0 && frame.ackID == handlerToken && frame.ackSequence >= pending) {
                     pending = 0; draft = node.string("value")
                 } else {
                     if (pending > 0 && completed >= pending) pending = 0

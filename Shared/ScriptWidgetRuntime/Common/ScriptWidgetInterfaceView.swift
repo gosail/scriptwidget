@@ -922,6 +922,7 @@ private struct NativeInterfaceControl: View {
     @State private var draft: String
     @State private var pendingSequence: Int?
     @FocusState private var focused: Bool
+    private var inputToken: String? { node.events["onInput"] ?? node.events["onChange"] }
 
     init(node: NativeInterfaceNode, package: ScriptWidgetPackage, model: NativeInterfaceModel) {
         self.node = node; self.package = package; self.model = model
@@ -941,10 +942,16 @@ private struct NativeInterfaceControl: View {
             .modifier(ScriptWidgetAttributeBackgroundModifier(style, context))
             .modifier(ScriptWidgetAttributeCornerRadiusModifier(style))
             .modifier(ScriptWidgetAttributeOpacityModifier(style))
+            .onChange(of: inputToken) { _ in
+                // The native view can outlive its JS handler. A revoked
+                // token cannot retain a draft or an acknowledgement lock.
+                pendingSequence = nil
+                draft = node.string("value")
+            }
             .onChange(of: model.frame?.revision) { _ in
                 if let pendingSequence {
                     if let ack = model.frame?.inputAckSequence, ack >= pendingSequence,
-                       let id = model.frame?.inputAckID, node.events.values.contains(id) {
+                       let id = model.frame?.inputAckID, id == inputToken {
                         self.pendingSequence = nil
                         draft = node.string("value")
                     }
@@ -954,7 +961,7 @@ private struct NativeInterfaceControl: View {
                 if let pendingSequence, sequence >= pendingSequence {
                     self.pendingSequence = nil
                     if !focused || ((model.frame?.inputAckSequence ?? 0) >= pendingSequence &&
-                        node.events.values.contains(model.frame?.inputAckID ?? "")) { draft = node.string("value") }
+                        model.frame?.inputAckID != nil && model.frame?.inputAckID == inputToken) { draft = node.string("value") }
                 }
             }
             .onChange(of: focused) { active in
