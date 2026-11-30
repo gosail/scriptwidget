@@ -982,13 +982,14 @@ private struct NativeInterfacePackageImage: View {
                       let bytes = ScriptWidgetPackageFiles.read(root: root, relative: source, maximumBytes: 2 * 1024 * 1024),
                       let decoder = CGImageSourceCreateWithData(bytes as CFData, nil),
                       CGImageSourceGetCount(decoder) == 1,
+                      let type = CGImageSourceGetType(decoder) as String?, ["public.png", "public.jpeg"].contains(type),
                       let properties = CGImageSourceCopyPropertiesAtIndex(decoder, 0, nil) as? [CFString: Any],
                       let width = properties[kCGImagePropertyPixelWidth] as? Int,
                       let height = properties[kCGImagePropertyPixelHeight] as? Int,
                       (1...4096).contains(width), (1...4096).contains(height) else { return nil }
                 return CGImageSourceCreateThumbnailAtIndex(decoder, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 2048,
+                    kCGImageSourceThumbnailMaxPixelSize: 1024,
                     kCGImageSourceCreateThumbnailWithTransform: true
                 ] as CFDictionary)
             }.value

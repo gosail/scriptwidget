@@ -484,7 +484,8 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                             TextButton(onClick = { stop(); navigation.navigate("system-access") }) { Text("Data Access") }
                         }
                     }
-                    CompositionLocalProvider(LocalInterfaceImageReader provides session?.let { currentSession -> { path: String -> currentSession.readImage(path) } }) {
+                    val reader = remember(session) { session?.let { currentSession -> { path: String -> currentSession.readImage(path) } } }
+                    CompositionLocalProvider(LocalInterfaceImageReader provides reader) {
                         NativeNodes(current.nodes, current, completed, active && !suspended && !transitioning, ::send)
                     }
                     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -541,7 +542,11 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
                     android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
                     if (bounds.outMimeType !in setOf("image/png", "image/jpeg") || bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) return@withContext null
                     val options = android.graphics.BitmapFactory.Options().apply {
-                        inSampleSize = if (maxOf(bounds.outWidth, bounds.outHeight) > 2048) 2 else 1
+                        inSampleSize = when {
+                            maxOf(bounds.outWidth, bounds.outHeight) > 2048 -> 4
+                            maxOf(bounds.outWidth, bounds.outHeight) > 1024 -> 2
+                            else -> 1
+                        }
                     }
                     android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, options)
                 }

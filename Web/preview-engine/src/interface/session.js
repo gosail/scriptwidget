@@ -1,6 +1,7 @@
 // Persistent interface realm adapter. This is not a security sandbox: only
 // run within an isolated realm, with a separately authorized host adapter.
 import { normalizeRoute } from "./contract.js";
+import { normalizePackagePath } from "../packageFiles.js";
 import { copyJSON, boundedUTF8Length } from "./payload.js";
 export { copyJSON } from "./payload.js";
 
@@ -97,7 +98,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
     requireOpen();
     if (!active) fail("paused");
     const nextHandlers = new Map(), nextIdentities = new Map();
-    let count = 0, contentBytes = 0;
+    let count = 0, contentBytes = 0, images = 0;
     const charge = value => {contentBytes += boundedUTF8Length(JSON.stringify(value),512*1024-contentBytes,"tree_limit")};
     const nextRevision = revision + 1;
     // The DOM renderer flattens nested arrays and ignores empty children.
@@ -110,6 +111,11 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
       const index=siblings.index++;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
+      if(value.tag==="image"){
+        const source=value.props.src;
+        if(++images>8)fail("image_limit");
+        if(typeof source!=="string"||source.length>1024||normalizePackagePath(source)!==source||!(/\.(png|jpe?g)$/i.test(source))||source.includes(":")||source.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))fail("invalid_image");
+      }
       enabled = enabled && value.props.disabled !== true;
       const key=value.props.key;
       if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");

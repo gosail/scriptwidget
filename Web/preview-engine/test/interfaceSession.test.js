@@ -181,3 +181,15 @@ test("controlled tabs and sidebar revoke hidden page events without promoting se
  if(frame.tree.children[1].props.key!=="page-b")throw Error("incorrect page");
  await s.close();
 });
+
+test("native images reject unsafe paths and enforce aggregate frame resource limits",()=>{
+ const frames=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+ const {$element,$render}=s.globals;const image=src=>$element.createElement("image",{src},[]);
+ $render(Array.from({length:8},()=>image("assets/photo.jpg")));
+ for(const source of ["https://example.com/a.png","../private.png","assets/../a.png","assets/.secret.png","__compiled/a.png","/a.png","a.gif"]){
+  let failed=false;try{$render(image(source))}catch(e){failed=e.message.includes("invalid_image")}
+  if(!failed)throw Error("unsafe image accepted: "+source);
+ }
+ let failed=false;try{$render(Array.from({length:9},()=>image("a.png")))}catch(e){failed=e.message.includes("image_limit")}
+ if(!failed||frames.length!==1)throw Error("aggregate image budget");
+});
