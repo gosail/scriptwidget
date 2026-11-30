@@ -1,29 +1,38 @@
 package com.everettjf.scriptwidget.ui
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.util.Base64
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.webkit.RenderProcessGoneDetail
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.everettjf.scriptwidget.AppServices
 import com.everettjf.scriptwidget.InstalledPackage
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.everettjf.scriptwidget.core.runtime.ExecutionRequest
+import com.everettjf.scriptwidget.core.runtime.InterfaceRPC
+import com.everettjf.scriptwidget.core.runtime.InterfaceTurn
+import com.everettjf.scriptwidget.core.runtime.NativeInterfaceExecutor
+import com.everettjf.scriptwidget.core.runtime.PreparedPackage
+import com.everettjf.scriptwidget.widget.WidgetScheduler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
+import org.json.JSONTokener
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun InstalledPackage.hasInterface(): Boolean =
     !manifestUnreadable && manifest?.optJSONObject("interface")?.optString("entry") == "app.jsx"
@@ -32,120 +41,326 @@ internal fun InstalledPackage.interfaceDestination(): String =
     if (hasInterface()) "interface/${android.net.Uri.encode(installation)}"
     else "package/${android.net.Uri.encode(name)}"
 
-private data class InterfaceSnapshot(val html: String, val babel: String, val files: JSONObject, val resources: JSONObject)
+private data class InterfacePackage(val item: InstalledPackage, val prepared: JSONObject) {
+    fun isCurrent(): Boolean {
+        val current = AppServices.library.findByInstallation(item.installation) ?: return false
+        val snapshot = prepared.optJSONObject("fileSnapshot") ?: return false
+        return current.hasInterface() && current.directory == item.directory &&
+            current.files.readText("widget.json") == snapshot.optString("widget.json") &&
+            current.files.readText("app.jsx") == snapshot.optString("app.jsx")
+    }
+}
 
-private fun snapshot(context: Context, installation: String): InterfaceSnapshot {
-    val item = AppServices.library.findByInstallation(installation)
-        ?: error("Widget is no longer installed.")
+private fun prepare(installation: String): InterfacePackage {
+    val item = AppServices.library.findByInstallation(installation) ?: error("Widget is no longer installed.")
     check(item.hasInterface()) { "The interface is disabled." }
-    val packageFiles = item.files
-    AppServices.validatePackage(packageFiles)
-    val files = JSONObject()
-    val resources = JSONObject()
-    val textExtensions = setOf("js", "jsx", "mjs", "json", "txt", "md", "csv", "html", "htm", "css", "svg")
-    val mime = mapOf("png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg",
-        "gif" to "image/gif", "webp" to "image/webp", "woff" to "font/woff", "woff2" to "font/woff2",
-        "ttf" to "font/ttf", "otf" to "font/otf")
-    var total = 0L
-    for (path in packageFiles.paths()) {
-        val ext = path.substringAfterLast('.', "").lowercase()
-        if (ext !in textExtensions && ext !in mime) continue
-        val bytes = packageFiles.readBytes(path) ?: error("Unavailable package resource: $path")
-        check(bytes.size <= 2 * 1024 * 1024) { "Resource too large: $path" }
-        total += bytes.size
-        check(total <= 8 * 1024 * 1024) { "Interface exceeds resource budget." }
-        if (ext in textExtensions) {
-            val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-            files.put(path, text)
-        } else {
-            resources.put(path, "data:${mime[ext]};base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}")
+    val prepared = AppServices.runtime.compiler.prepareInterface(item.files)
+    return InterfacePackage(item, prepared).also { check(it.isCurrent()) { "The widget installation changed." } }
+}
+
+/** Translate only the declared storage methods to the existing Widget storage
+ * implementation. No generic operation names, file paths or owner IDs are
+ * accepted from the script. */
+private class AndroidInterfaceSession(context: Context, private val source: InterfacePackage) : AutoCloseable {
+    private val request = ExecutionRequest(
+        prepared = PreparedPackage(source.prepared.getString("code"), emptyMap(),
+            source.prepared.optJSONObject("manifest"), true, null, emptyMap()),
+        files = source.item.files, packageID = source.item.installation,
+    )
+    val closeRequested = AtomicBoolean(false)
+    private var lastReload = 0L
+    private val arity = mapOf("getString" to 1, "getJSON" to 1, "setString" to 2, "setJSON" to 2,
+        "compareAndSetString" to 3, "compareAndSetJSON" to 3, "remove" to 1, "keys" to 0, "clear" to 0)
+    private val api = object : InterfaceRPC {
+        override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget")
+        override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
+            val result = try {
+                check(source.isCurrent()) { "[interface:identity_changed]" }
+                val value = when (method) {
+                    "ui.close" -> { closeRequested.set(true); true }
+                    "ui.reloadWidget" -> {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (lastReload != 0L && now - lastReload < 15000) false else {
+                            lastReload = now
+                            WidgetScheduler.refreshPackage(context, source.item.installation)
+                            true
+                        }
+                    }
+                    else -> storage(method.removePrefix("storage."), arguments)
+                }
+                JSONObject().put("ok", true).put("value", value).toString()
+            } catch (error: Exception) {
+                JSONObject().put("ok", false).put("error", (error.message ?: "[interface:bridge_denied]").take(512)).toString()
+            }
+            return CompletableFuture.completedFuture(result)
         }
     }
-    check(files.has("app.jsx") && files.has("widget.json")) { "Missing interface files." }
-    return InterfaceSnapshot(
-        context.assets.open("interface-host.html").bufferedReader().use { it.readText() },
-        context.assets.open("scriptwidget/core.js").bufferedReader().use { it.readText() },
-        files, resources
-    )
+    val executor = NativeInterfaceExecutor(AppServices.runtime.scripts, source::isCurrent, api)
+
+    private fun storage(method: String, arguments: Any?): Any {
+        val args = arguments as? JSONArray ?: error("[interface:invalid_arguments]")
+        check(arity[method] == args.length()) { "[interface:invalid_arguments]" }
+        val payload = JSONObject()
+        if (args.length() > 0) {
+            val key = args.get(0) as? String ?: error("[interface:invalid_key]")
+            check(key.isNotEmpty() && key.toByteArray(Charsets.UTF_8).size <= 256)
+            payload.put("key", key)
+        }
+        val type = if (method.endsWith("JSON")) "j" else "s"
+        fun value(index: Int): String = if (type == "j") {
+            (args.get(index) as? JSONObject ?: error("[interface:invalid_arguments]")).toString()
+        } else args.get(index) as? String ?: error("[interface:invalid_arguments]")
+        val operation = when (method) {
+            "getString", "getJSON" -> "get"
+            "setString", "setJSON" -> { payload.put("t", type).put("v", value(1)); "set" }
+            "compareAndSetString", "compareAndSetJSON" -> {
+                payload.put("t", type).put("expected", value(1)).put("v", value(2)); "cas"
+            }
+            "remove", "keys", "clear" -> method
+            else -> error("[interface:bridge_denied]")
+        }
+        val answer = AppServices.runtime.storage.call(request, "storage.$operation", payload.toString()) ?: "null"
+        val decoded = JSONTokener(answer).nextValue()
+        return if (operation == "get") {
+            val stored = (decoded as? JSONObject)?.takeIf { it.optString("t") == type }?.optString("v")
+            if (type == "j") stored?.let { JSONObject(it) } ?: JSONObject() else stored.orEmpty()
+        } else decoded
+    }
+
+    override fun close() {
+        request.session.finished = true
+        executor.close()
+    }
 }
+
+private data class NativeNode(val id: String, val tag: String, val props: JSONObject, val events: JSONObject,
+                              val children: List<NativeNode>, val literal: String? = null) {
+    val text: String get() = literal ?: children.joinToString("") { it.text }
+    fun string(name: String): String = props.opt(name)?.takeUnless { it == JSONObject.NULL }?.toString().orEmpty()
+    fun number(name: String, fallback: Float, min: Float, max: Float): Float =
+        string(name).toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(min, max) ?: fallback.coerceIn(min, max)
+}
+private data class NativeFrame(val revision: Long, val nodes: List<NativeNode>, val ackID: String?, val ackSequence: Int)
+
+private fun decodeFrame(text: String): NativeFrame {
+    val json = JSONObject(text)
+    var count = 0
+    fun nodes(value: Any?, parent: String, depth: Int): List<NativeNode> {
+        val flattened = ArrayList<Any>()
+        fun flatten(item: Any?, level: Int) {
+            check(++count <= 4096 && level <= 48) { "[interface:tree_limit]" }
+            if (item is JSONArray) for (i in 0 until item.length()) flatten(item.opt(i), level + 1)
+            else if (item != null && item != JSONObject.NULL) flattened.add(item)
+        }
+        flatten(value, depth)
+        val keys = HashSet<String>()
+        return flattened.mapIndexed { index, item ->
+            if (item is String) NativeNode("$parent/i:$index:text", "#text", JSONObject(), JSONObject(), emptyList(), item)
+            else {
+                val obj = item as? JSONObject ?: error("[interface:invalid_tree]")
+                val tag = obj.getString("tag")
+                check(tag.matches(Regex("[a-z][a-z0-9-]{0,31}")) && tag !in setOf("webview","iframe","html","script","embed","object"))
+                val props = obj.getJSONObject("props")
+                val events = obj.getJSONObject("events")
+                check(props.length() <= 128)
+                check(events.keys().asSequence().all { it in setOf("onClick","onInput","onChange","onSubmit") &&
+                    events.getString(it).matches(Regex("e[0-9]+")) })
+                val rawKey = props.opt("key")
+                val key = if (rawKey == null) "i:$index" else {
+                    check((rawKey is String || rawKey is Number) && rawKey.toString().length <= 128)
+                    "k:$rawKey"
+                }
+                check(keys.add(key)) { "[interface:duplicate_key]" }
+                val id = "$parent/${key.length}:$key:$tag"
+                NativeNode(id, tag, props, events, nodes(obj.opt("children"), id, depth + 1))
+            }
+        }
+    }
+    val ack = json.optJSONObject("inputAck")
+    return NativeFrame(json.getLong("revision"), nodes(json.get("tree"), "root", 0), ack?.optString("id"), ack?.optInt("sequence") ?: 0)
+}
+
+private data class NativeEvent(val id: String, val kind: String, val sequence: Int, val json: JSONObject)
 
 @Composable
 internal fun InterfaceScreen(navigation: NavController, installation: String) {
-    val context = LocalContext.current
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var active by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     var generation by remember(installation) { mutableIntStateOf(0) }
-    var loaded by remember(installation, generation) { mutableStateOf<InterfaceSnapshot?>(null) }
-    var failure by remember(installation, generation) { mutableStateOf<String?>(null) }
-    LaunchedEffect(installation, generation) {
-        try {
-            loaded = withContext(Dispatchers.IO) { snapshot(context.applicationContext, installation) }
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { failure = error.message ?: "Unable to open interface." }
-    }
-    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-        val ready = loaded
-        val problem = failure
-        when {
-            problem != null -> Column(Modifier.align(Alignment.Center).padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(problem)
-                Button(onClick = { generation += 1 }) { Text("Restart") }
-                TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
+    key(installation, generation) {
+        var session by remember { mutableStateOf<AndroidInterfaceSession?>(null) }
+        var frame by remember { mutableStateOf<NativeFrame?>(null) }
+        var failure by remember { mutableStateOf<String?>(null) }
+        var ready by remember { mutableStateOf(false) }
+        var completed by remember { mutableIntStateOf(0) }
+        var sequence by remember { mutableIntStateOf(0) }
+        var notice by remember { mutableStateOf<String?>(null) }
+        val waiting = remember { mutableStateListOf<NativeEvent>() }
+        fun stop() {
+            ready = false; waiting.clear()
+            session?.close(); session = null; frame = null
+        }
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, _ ->
+                active = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                // Fail closed on backgrounding until retained-state activity
+                // lifecycle tests are available on real Android devices.
+                if (!active) stop()
             }
-            ready != null -> key(installation, generation) {
-                AndroidView(factory = { createInterfaceWebView(it, ready) { failure = it } },
-                    modifier = Modifier.fillMaxSize(), onRelease = { view ->
-                        view.stopLoading()
-                        view.webViewClient = WebViewClient()
-                        view.destroy()
-                    })
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer); stop() }
+        }
+        fun accept(turn: InterfaceTurn, current: AndroidInterfaceSession) {
+            if (session !== current || !active) return
+            if (current.closeRequested.get()) { stop(); navigation.popBackStack(); return }
+            if (turn.error != null) { stop(); failure = turn.error; return }
+            turn.frame?.let { text ->
+                try { frame = decodeFrame(text) }
+                catch (error: Exception) { stop(); failure = error.message ?: "Invalid native frame" }
             }
-            else -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+        }
+        LaunchedEffect(active) {
+            if (!active || failure != null || session != null) return@LaunchedEffect
+            var created: AndroidInterfaceSession? = null
+            try {
+                val source = withContext(Dispatchers.IO) { prepare(installation) }
+                val current = AndroidInterfaceSession(context, source)
+                created = current; session = current
+                val started = withContext(Dispatchers.IO) { current.executor.start(source.prepared).get(8, TimeUnit.SECONDS) }
+                accept(started, current)
+                if (session === current) ready = started.accepted
+            } catch (cancelled: CancellationException) {
+                created?.close()
+                if (session === created) stop()
+                throw cancelled
+            } catch (error: Exception) {
+                stop(); failure = error.message ?: "Unable to open interface."
+            }
+        }
+        LaunchedEffect(session, active, ready) {
+            val current = session ?: return@LaunchedEffect
+            if (!active || !ready) return@LaunchedEffect
+            while (true) {
+                snapshotFlow { waiting.isNotEmpty() }.first { it }
+                val event = waiting.removeAt(0)
+                val outcome = try {
+                    withContext(Dispatchers.IO) { current.executor.dispatch(event.json).get(8, TimeUnit.SECONDS) }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { InterfaceTurn(false, null, error.message ?: "Interface action failed") }
+                if (session !== current || !active) break
+                accept(outcome, current)
+                completed = maxOf(completed, event.sequence)
+            }
+        }
+        fun send(node: NativeNode, kind: String, value: Any?, input: Boolean): Int {
+            val current = frame ?: return 0
+            if (!ready || !active) return 0
+            val id = node.events.optString(kind).takeIf { it.isNotEmpty() } ?: return 0
+            val next = if (input) ++sequence else 0
+            val json = JSONObject().put("revision", current.revision).put("kind", kind).put("id", id).put("value", value ?: JSONObject.NULL)
+            if (next != 0) json.put("inputSequence", next)
+            if (json.toString().toByteArray(Charsets.UTF_8).size > 64 * 1024) return 0
+            if (kind == "onInput" && waiting.lastOrNull()?.let { it.id == id && it.kind == kind } == true) waiting.removeAt(waiting.lastIndex)
+            if (waiting.size >= 64) { notice = "Interface input queue is full."; return 0 }
+            waiting.add(NativeEvent(id, kind, next, json))
+            return next
+        }
+        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            val current = frame
+            val problem = failure
+            when {
+                problem != null -> Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(problem)
+                    Button(onClick = { generation++ }) { Text("Restart") }
+                    TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
+                }
+                current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
+                    NativeNodes(current.nodes, current, completed, active, ::send)
+                    notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                else -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+            }
         }
     }
 }
 
-/** The app-only host exposes no JavascriptInterface and grants no native permissions.
- *  The same opaque-origin sandbox/worker used by the offline shared page runs package code.
- */
-@SuppressLint("SetJavaScriptEnabled")
-private fun createInterfaceWebView(context: Context, snapshot: InterfaceSnapshot, failure: (String) -> Unit): WebView {
-    val host = "https://interface.scriptwidget.invalid/"
-    fun quote(value: String): String = JSONObject.quote(value).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    val view = WebView(context)
-    view.settings.apply {
-        javaScriptEnabled = true
-        allowFileAccess = false
-        allowContentAccess = false
-        domStorageEnabled = false
-        javaScriptCanOpenWindowsAutomatically = false
-        setSupportMultipleWindows(false)
-        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+@Composable
+private fun NativeNodes(nodes: List<NativeNode>, frame: NativeFrame, completed: Int, active: Boolean,
+                        send: (NativeNode, String, Any?, Boolean) -> Int) {
+    for (node in nodes) key(node.id) { NativeControl(node, frame, completed, active, send) }
+}
+
+@Composable
+private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, active: Boolean,
+                          send: (NativeNode, String, Any?, Boolean) -> Int) {
+    val enabled = active && !node.props.optBoolean("disabled")
+    val padding = node.number("padding", 0f, 0f, 128f).dp
+    val spacing = node.number("spacing", 0f, 0f, 128f).dp
+    val modifier = Modifier.padding(padding).then(if (node.string("frame") == "max") Modifier.fillMaxWidth() else Modifier)
+    when (node.tag) {
+        "vstack", "form" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "hstack" -> Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "zstack" -> Box(modifier) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "scrollview", "list" -> Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "text", "#text" -> Text(node.text, modifier, style = when(node.string("font")) {
+            "title" -> MaterialTheme.typography.headlineSmall
+            "headline" -> MaterialTheme.typography.titleMedium
+            "caption" -> MaterialTheme.typography.bodySmall
+            else -> MaterialTheme.typography.bodyMedium
+        })
+        "button" -> Button(onClick = { send(node, "onClick", null, false) }, modifier = modifier, enabled = enabled) { Text(node.text) }
+        "textfield", "textarea" -> {
+            var draft by remember { mutableStateOf(node.string("value")) }
+            var pending by remember { mutableIntStateOf(0) }
+            var focused by remember { mutableStateOf(false) }
+            val handler = if (node.events.has("onInput")) "onInput" else "onChange"
+            LaunchedEffect(frame.revision, completed, focused) {
+                if (pending > 0 && frame.ackID == node.events.optString(handler) && frame.ackSequence >= pending) {
+                    pending = 0; draft = node.string("value")
+                } else {
+                    if (pending > 0 && completed >= pending) pending = 0
+                    if (pending == 0 && !focused) draft = node.string("value")
+                }
+            }
+            OutlinedTextField(value = draft, onValueChange = {
+                draft = it
+                val seq = send(node, handler, it, true)
+                if (seq > 0) pending = seq
+            }, modifier = modifier.onFocusChanged { focused = it.isFocused }, enabled = enabled,
+                singleLine = node.tag == "textfield", placeholder = { Text(node.string("placeholder")) })
+        }
+        "toggle", "checkbox" -> Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            val checked = node.props.optBoolean("checked", node.props.optBoolean("value", false))
+            val handler = if (node.events.has("onChange")) "onChange" else "onInput"
+            if (node.tag == "toggle") Switch(checked, { send(node, handler, it, true) }, enabled = enabled)
+            else Checkbox(checked, { send(node, handler, it, true) }, enabled = enabled)
+            Text(node.text)
+        }
+        "slider" -> {
+            val low = node.number("min", 0f, -1000000f, 999999f)
+            val high = node.number("max", 100f, low + 1f, 1000000f)
+            val handler = if (node.events.has("onInput")) "onInput" else "onChange"
+            Slider(node.number("value", low, low, high), { send(node, handler, it.toDouble(), true) }, modifier = modifier,
+                enabled = enabled, valueRange = low..high)
+        }
+        "select" -> {
+            var expanded by remember { mutableStateOf(false) }
+            val options = node.children.filter { it.tag == "option" }
+            Box(modifier) {
+                TextButton(onClick = { expanded = true }, enabled = enabled) {
+                    Text(options.firstOrNull { it.string("value") == node.string("value") }?.text ?: node.string("value"))
+                }
+                DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                    options.forEach { option -> DropdownMenuItem(text = { Text(option.text) }, onClick = {
+                        expanded = false; send(node, "onChange", option.string("value"), false)
+                    }) }
+                }
+            }
+        }
+        "spacer" -> Spacer(modifier.size(8.dp))
+        "divider" -> HorizontalDivider(modifier)
+        "progress" -> LinearProgressIndicator(progress = { node.number("value", 0f, 0f, 1f) }, modifier = modifier)
+        else -> Text("Unsupported interface component: ${node.tag}", modifier, color = MaterialTheme.colorScheme.error)
     }
-    var started = false
-    view.webViewClient = object : WebViewClient() {
-        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-            request.url.scheme !in setOf("about", "blob") || request.isForMainFrame
-
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            if (request.url.scheme in setOf("about", "blob", "data")) return null
-            return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-        }
-
-        override fun onPageFinished(view: WebView, url: String) {
-            if (started || url != host) return
-            started = true
-            val route = """{"path":"/","params":{}}"""
-            view.evaluateJavascript(
-                "window.__swLaunchInterface(JSON.parse(" + quote(snapshot.files.toString()) + ")," +
-                    quote(snapshot.babel) + ",JSON.parse(" + quote(route) + "),JSON.parse(" +
-                    quote(snapshot.resources.toString()) + "));", null)
-        }
-
-        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            failure("Interface process stopped. Restart to recover.")
-            return true
-        }
-    }
-    view.loadDataWithBaseURL(host, snapshot.html, "text/html", "UTF-8", null)
-    return view
 }
