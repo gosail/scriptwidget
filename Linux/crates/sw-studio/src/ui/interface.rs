@@ -12,7 +12,25 @@ use gpui_kit::{AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusa
 use serde_json::{Value, json};
 use sw_core::{InterfaceFrame, InterfaceNode, InterfaceTurn};
 use sw_core::json::ObjectExt;
-use crate::model::{InterfaceSession, Studio};
+use crate::model::{InterfaceSession, Studio, Picture};
+use super::preview_pane::Shown;
+use gpui_kit::img;
+
+fn decode_interface_image(bytes: &[u8]) -> Option<Picture> {
+    use image::{ImageFormat, ImageReader};
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) { return None; }
+    let reader = || ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let (w,h) = reader().into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return None; }
+    let mut decoder = reader();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096); limits.max_image_height = Some(4096); limits.max_alloc = Some(96 * 1024 * 1024);
+    decoder.limits(limits);
+    let pixels = decoder.decode().ok()?.thumbnail(1024,1024).to_rgba8();
+    let (w,h) = pixels.dimensions();
+    Some(Picture { pixels: pixels.into_raw(), pixel_width:w, pixel_height:h, width:w as f32, height:h as f32 })
+}
 
 /// Open the opted-in application in its own GPUI window. Ordinary Widget
 /// previews do not load this view or allocate a persistent realm.
@@ -54,6 +72,8 @@ struct NativeInterfaceView {
     session: Option<InterfaceSession>,
     frame: Option<InterfaceFrame>,
     fields: HashMap<String, Field>,
+    images: HashMap<String, Option<Shown>>,
+    image_loading: bool,
     waiting: VecDeque<Event>,
     generation: u64,
     sequence: u64,
@@ -81,7 +101,7 @@ impl NativeInterfaceView {
             }
         });
         let mut view = Self { studio, installation, draft, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
-            fields: HashMap::new(), waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
+            fields: HashMap::new(), images: HashMap::new(), image_loading: false, waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
             busy: false, window_active: window.is_window_active(), system_blocked, paused: false,
             _activation: activation, _system_events: system_events, updating: false, error: None, notice: None };
         if view.can_run() { view.restart(window, cx); }
@@ -91,7 +111,7 @@ impl NativeInterfaceView {
         self.alive.store(false, Ordering::Release);
         if let Some(session) = self.session.take() { session.executor.close(); }
         self.generation = self.generation.wrapping_add(1);
-        self.fields.clear(); self.waiting.clear(); self.frame = None; self.busy = false;
+        self.fields.clear(); self.images.clear(); self.image_loading = false; self.waiting.clear(); self.frame = None; self.busy = false;
         self.sequence = 0; self.completed = 0; self.paused = false;
     }
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
@@ -200,8 +220,44 @@ impl NativeInterfaceView {
             }
         }
         self.sync_fields(window, cx);
+        self.sync_images(window, cx);
         cx.notify();
     }
+    fn sync_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return; };
+        let Some(reader) = self.session.as_ref().and_then(|session| session.image_reader.clone()) else { return; };
+        fn collect(nodes: &[InterfaceNode], paths: &mut HashSet<String>) {
+            for node in nodes {
+                if node.tag == "image" { paths.insert(node.props.opt_string("src")); }
+                collect(&node.children, paths);
+            }
+        }
+        let mut paths = HashSet::new();
+        collect(&frame.nodes, &mut paths);
+        self.images.retain(|path,_| paths.contains(path));
+        if self.image_loading || paths.len() > 8 { return; }
+        let missing: Vec<_> = paths.into_iter().filter(|path| !self.images.contains_key(path)).collect();
+        if missing.is_empty() { return; }
+        self.image_loading = true;
+        let generation = self.generation;
+        let alive = self.alive.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                missing.into_iter().map(|path| {
+                    let picture = if alive.load(Ordering::Acquire) { reader(&path).and_then(|bytes| decode_interface_image(&bytes)) } else { None };
+                    (path,picture)
+                }).collect::<Vec<_>>()
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation { return; }
+                this.image_loading = false;
+                for (path,picture) in result { this.images.insert(path,picture.and_then(Shown::from_picture)); }
+                this.sync_images(window,cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(frame) = &self.frame else { return; };
         let mut nodes = Vec::new();
@@ -357,6 +413,13 @@ impl NativeInterfaceView {
                 }).collect::<Vec<_>>();
                 h_flex().flex_wrap().gap_1().children(options).into_any_element()
             }
+            "image" => {
+                let source = node.props.opt_string("src");
+                if let Some(Some(shown)) = self.images.get(&source) {
+                    let (width,height) = shown.fitted(480.,320.);
+                    img(shown.image.clone()).w(px(width)).h(px(height)).into_any_element()
+                } else { div().child("Image unavailable").into_any_element() }
+            }
             "progress" => {
                 let value = node.props.opt_f64("value");
                 let fraction = if value.is_finite() { value.clamp(0., 1.) as f32 } else { 0. };
@@ -385,5 +448,17 @@ impl Render for NativeInterfaceView {
                 .into_any_element()
         } else { div().child(if self.can_run() { "Opening interface…" } else { "Interface suspended" }).into_any_element() };
         div().id("native-interface").size_full().bg(cx.theme().background).overflow_y_scrollbar().child(v_flex().p_3().child(content))
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::decode_interface_image;
+    #[test]
+    fn refuses_non_image_and_oversized_header() {
+        assert!(decode_interface_image(b"not an image").is_none());
+        // PNG signature + IHDR with dimensions above the permitted ceiling.
+        let data = [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,1,0,0,0,0,0,1,8,6,0,0,0,0,0,0,0];
+        assert!(decode_interface_image(&data).is_none());
     }
 }

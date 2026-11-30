@@ -45,6 +45,13 @@ impl DiskPackageFiles {
         Ok(result)
     }
 
+    /// Read only bounded, package-local PNG/JPEG assets for the native interface.
+    pub fn read_interface_image(&self, path: &str) -> Option<Vec<u8>> {
+        if path.len() > 1024 || path.contains(':') || path.split('/').any(|p| p.eq_ignore_ascii_case("__compiled")) ||
+            !path.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))) { return None; }
+        self.read_bytes_up_to(path, 2 * 1024 * 1024)
+    }
+
     /// Bytes of a file with an explicit bound, for callers with their own limit (manifest, export).
     pub fn read_bytes_up_to(&self, path: &str, maximum_bytes: u64) -> Option<Vec<u8>> {
         let parts = path_rules::visible_components(path)?;

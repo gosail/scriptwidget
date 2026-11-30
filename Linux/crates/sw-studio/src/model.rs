@@ -182,6 +182,7 @@ pub(crate) struct InterfaceSession {
     pub executor: Arc<sw_core::NativeInterfaceExecutor>,
     pub title: String,
     pub close_requested: Arc<AtomicBool>,
+    pub image_reader: Option<Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>>,
 }
 struct InstalledInterfaceRpc {
     studio: Arc<Studio>,
@@ -319,7 +320,7 @@ impl Studio {
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(error.to_string()))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The draft did not render.".into()))); }
-        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)) }, started))
+        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)), image_reader: None }, started))
     }
 
     pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
@@ -351,6 +352,13 @@ impl Studio {
         let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
         let close_requested = Arc::new(AtomicBool::new(false));
         let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0) });
+        let image_owner = owner.clone();
+        let image_files = item.files();
+        let image_reader = Arc::new(move |path: &str| {
+            if !image_owner() { return None; }
+            let bytes = image_files.read_interface_image(path)?;
+            if image_owner() { Some(bytes) } else { None }
+        });
         let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, rpc)?);
         let mut system = sw_core::api::system::system_info();
         let mut device = sw_core::api::system::device_info(sw_core::api::system::Screen::default());
@@ -361,7 +369,7 @@ impl Studio {
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(format!("Interface startup failed: {error}")))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The interface did not render.".into()))); }
-        Ok((InterfaceSession { executor, title: item.display_name(), close_requested }, started))
+        Ok((InterfaceSession { executor, title: item.display_name(), close_requested, image_reader: Some(image_reader) }, started))
     }
 
     /// The installation's runtime files and templates, and the user's data folder (`data`, or the environment's).
