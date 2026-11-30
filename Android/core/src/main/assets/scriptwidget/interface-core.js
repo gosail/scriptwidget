@@ -165,7 +165,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   const lifecycle = new Map();
   const nodes = new WeakSet();
   const pendingRequests = new Set();
-  let inputAck=null, userAction=false;
+  let inputAck=null, userAction=false, lifecyclePending=0;
   // Sensitive system operations require a real, currently dispatched native
   // activation, even if a method happens to be in the package capability set.
   // The native host independently enforces the same boundary.
@@ -410,17 +410,26 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     return () => listeners.delete(fn);
   }
   function emit(event, value) {
-    const results=[];
+    const results=[], generation=epoch;
+    const report=error=>{if(!closed&&generation===epoch)onError(error)};
     for(const fn of [...(lifecycle.get(event)??[])]){
-      try{results.push(Promise.resolve(fn(value)).catch(error=>{if(!closed)onError(error)}))}
-      catch(error){if(!closed)onError(error)}
+      // A callback may navigate again or start detached asynchronous work.
+      // Count it before invocation so it cannot inherit a click's mutation
+      // authority or escape the native driver's end-of-turn idle check.
+      lifecyclePending++;
+      try{
+        results.push(Promise.resolve(fn(value)).catch(report).finally(()=>lifecyclePending--));
+      }catch(error){
+        lifecyclePending--;
+        report(error);
+      }
     }
     return Promise.allSettled(results);
   }
   async function request(method, args = null) {
     requireOpen();
     if (!active || typeof method !== "string" || !allowed.has(method)) fail("bridge_denied");
-    if(actionMethods.has(method)&&!userAction)fail("user_action_required");
+    if(actionMethods.has(method)&&(!userAction||lifecyclePending!==0))fail("user_action_required");
     const data = copyJSON(args);
     // The host adapter independently validates owner, grants, session, and method.
     if(pendingRequests.size>=16)fail("bridge_busy");
@@ -447,7 +456,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   function resume() { if (!closed && !active) { active=true; return emit("resume"); } return Promise.resolve(); }
   // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
   // user continuations in flight. Detached RPC also prevents idle suspension.
-  const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0;
+  const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0&&lifecyclePending===0;
   let closing=null, signalClosed;
   const whenClosed=new Promise(resolve=>{signalClosed=resolve});
   function close() {
@@ -460,13 +469,15 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     requireOpen();if(!active)fail("paused");
     if(history.length>=64)fail("navigation_limit");
     const next=normalizeRoute(path,params);
+    const generation=epoch;
     history.push(currentRoute);currentRoute=next;
-    await emit("navigate",currentRoute);return true;
+    await emit("navigate",currentRoute);return !closed&&active&&generation===epoch;
   }
   async function back(){
     requireOpen();if(!active)fail("paused");
     if(!history.length)return false;
-    currentRoute=history.pop();await emit("navigate",currentRoute);return true;
+    const generation=epoch;
+    currentRoute=history.pop();await emit("navigate",currentRoute);return !closed&&active&&generation===epoch;
   }
   const $ui = Object.freeze({getParams:()=>currentRoute.params, getPath:()=>currentRoute.path, on, request,
     isAvailable:(method)=>!closed&&active&&(method===undefined||localMethods.includes(method)||allowed.has(method)),
@@ -778,8 +789,9 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
       },e=>{busy=false;finish(complete,false,message(e));error(e)});
     }catch(e){busy=false;finish(complete,false,message(e))}
   }
-  // Only an idle session can be retained safely. Hosts must terminate an
-  // in-flight realm instead of granting a new turn to stale continuations.
+  // Only an idle session (including lifecycle callbacks) can be retained
+  // safely. Hosts must terminate an in-flight realm instead of granting a
+  // new turn to stale continuations.
   function transition(from,during,to,action,complete){
     if(phase!==from||busy||!session||!session.isQuiescent()){finish(complete,false,"[interface:busy]");return}
     const epoch=generation;phase=during;busy=true;

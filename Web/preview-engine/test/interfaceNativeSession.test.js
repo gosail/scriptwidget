@@ -300,3 +300,17 @@ test("trusted mock preview is isolated, bounded, and ignores manifest and real g
  await session.close();await second.session.close();
  const third=await open(["preview.local"]);if(await third.g.$storage.getString("k")!=="")throw Error("restart retained storage");await third.session.close();
 });
+
+
+test("native driver refuses detached lifecycle work without requiring an RPC",async()=>{
+  const frames=[];let release;
+  const evaluate=(code,globals)=>new (Object.getPrototypeOf(async function(){}).constructor)(...Object.keys(globals),"wait",code)(...Object.values(globals),()=>new Promise(r=>release=r));
+  const driver=createNativeInterfaceDriver({evaluate,publish:j=>frames.push(JSON.parse(j)),invoke:async()=>'{"ok":true}'});
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:'async function $main(){$ui.on("navigate",async()=>{await wait();try{$render("late")}catch{}});$render($element.createElement("button",{onClick:()=>{void $ui.navigate("/next")}},[]))}'};
+  if(!await new Promise(r=>driver.start(JSON.stringify(prepared),"{}",r)))throw Error("startup failed");
+  const event={revision:1,id:frames[0].tree.events.onClick,kind:"onClick"};
+  const result=await new Promise(resolve=>driver.dispatch(JSON.stringify(event),(ok,detail)=>resolve({ok,detail})));
+  if(result.ok||!result.detail.includes("detached_rpc"))throw Error("detached lifecycle work accepted");
+  release();await Promise.resolve();await Promise.resolve();
+  if(frames.length!==1||await new Promise(r=>driver.dispatch(JSON.stringify(event),r)))throw Error("closed realm delivered late event");
+});

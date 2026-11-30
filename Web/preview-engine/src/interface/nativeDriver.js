@@ -60,8 +60,9 @@ export function createNativeInterfaceDriver({evaluate,evaluateImport,publish,inv
       },e=>{busy=false;finish(complete,false,message(e));error(e)});
     }catch(e){busy=false;finish(complete,false,message(e))}
   }
-  // Only an idle session can be retained safely. Hosts must terminate an
-  // in-flight realm instead of granting a new turn to stale continuations.
+  // Only an idle session (including lifecycle callbacks) can be retained
+  // safely. Hosts must terminate an in-flight realm instead of granting a
+  // new turn to stale continuations.
   function transition(from,during,to,action,complete){
     if(phase!==from||busy||!session||!session.isQuiescent()){finish(complete,false,"[interface:busy]");return}
     const epoch=generation;phase=during;busy=true;

@@ -240,3 +240,18 @@ test("select and tab authority follows enabled options across queued frames",asy
   if(await s.dispatch(input("x"))||!await s.dispatch(input("3"))||calls.join(",")!=="b,3")throw Error("direct select validation");
   await s.close();
 });
+
+
+test("navigation listeners cannot borrow click authority and stale navigation cannot report success",async()=>{
+  let frame,release;const writes=[];
+  const s=createInterfaceSession({methods:["calendar.create"],publish:f=>frame=f,invoke:async m=>{writes.push(m);return true}});
+  const {$ui,$element,$render}=s.globals;let denied=false;
+  const off=$ui.on("navigate",async()=>{try{await $ui.request("calendar.create",{})}catch(e){denied=e.message.includes("user_action_required")}});
+  $render($element.createElement("button",{onClick:async()=>{await $ui.navigate("/one");await $ui.request("calendar.create",{})}},[]));
+  if(!await s.dispatch({revision:1,id:frame.tree.events.onClick,kind:"onClick"})||!denied||writes.length!==1||!s.isQuiescent())throw Error("navigation borrowed click authority");
+  off();$ui.on("navigate",()=>new Promise(r=>release=r));
+  const pending=$ui.back();if(s.isQuiescent())throw Error("pending listener not counted");
+  await s.pause();await s.resume();release();
+  if(await pending||!s.isQuiescent())throw Error("stale navigation reported success");
+  await s.close();
+});
