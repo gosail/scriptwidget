@@ -372,6 +372,7 @@ class CalendarModule(
      * option errors, query budget, system authorization, then the native selection.
      */
     private fun admit(context: CallContext, invalid: String?, forEvents: Boolean): CalendarSelection {
+        if (!context.isActive) throw SystemReject("[interface:identity_changed]")
         if (!permitted(context)) { cache(context).delete(); throw SystemReject(INSTALL) }
         if (invalid != null) throw SystemReject(invalid)
         if (!context.consumeDataQuery()) throw SystemReject("[query_limit] Too many system data queries")
@@ -385,6 +386,7 @@ class CalendarModule(
 
     /** Authorization and selection are checked again immediately before a result is delivered. */
     private fun confirm(context: CallContext, selection: CalendarSelection) {
+        if (!context.isActive) throw SystemReject("[interface:identity_changed]")
         if (!permitted(context) || systemStatus() != "authorized") { cache(context).delete(); throw SystemReject("[permission_denied] Calendar access was revoked") }
         if (runCatching { selections.load() }.getOrNull() != selection) { cache(context).delete(); throw CalendarAccessError.CHANGED.reject() }
     }

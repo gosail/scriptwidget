@@ -38,6 +38,8 @@ class NativeInterfaceExecutor(
     private val closed = AtomicBoolean(false)
     private val busy = AtomicBoolean(false)
     private val foreground = AtomicBoolean(true)
+    private val actionLease = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    fun currentActionLease(): String? = if (closed.get() || !foreground.get()) null else actionLease.get()
     private val methods = rpc.methods.toSet().also {
         require(it.size <= 64 && it.all { name -> name.matches(Regex("[a-z][A-Za-z0-9.]{0,63}")) })
     }
@@ -64,6 +66,8 @@ class NativeInterfaceExecutor(
     /** Revoke background native authority immediately, before the JS lane catches up. */
     fun pause(): CompletableFuture<InterfaceTurn> {
         foreground.set(false)
+        actionLease.set(null)
+        if (busy.get()) close()
         return submit("pause")
     }
 
@@ -83,6 +87,7 @@ class NativeInterfaceExecutor(
                     destroy()
                     InterfaceTurn(false, null, (error.message ?: "Interface execution failed").take(512))
                 }
+                actionLease.set(null)
                 busy.set(false)
                 result.complete(outcome)
                 if (closed.get()) lane.shutdown()
@@ -125,6 +130,8 @@ class NativeInterfaceExecutor(
         if (second != null) check(second.toByteArray(Charsets.UTF_8).size <= 8192) { "[interface:payload_limit]" }
         if (kind == "resume") foreground.set(true)
         turn = kind
+        val eventKind = if (kind == "dispatch" && first != null) JSONObject(first).optString("kind") else ""
+        actionLease.set(if (eventKind in setOf("onClick", "onSubmit")) java.util.UUID.randomUUID().toString() else null)
         completion = null; failure = null; latestFrame = null
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TURN_MILLISECONDS)
         if (kind == "start") initialize()
@@ -217,6 +224,7 @@ class NativeInterfaceExecutor(
 
     override fun close() {
         foreground.set(false)
+        actionLease.set(null)
         if (closed.compareAndSet(false, true)) {
             // A failed turn may already be shutting the lane down; it owns disposal.
             try { lane.execute { destroy() } }

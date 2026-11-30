@@ -16,6 +16,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.everettjf.scriptwidget.AppServices
+import com.everettjf.scriptwidget.SystemModules
 import com.everettjf.scriptwidget.InstalledPackage
 import com.everettjf.scriptwidget.core.api.DeviceInfo
 import com.everettjf.scriptwidget.core.api.RuntimePolicy
@@ -79,10 +80,12 @@ private fun prepare(context: Context, installation: String): InterfacePackage {
  * implementation. No generic operation names, file paths or owner IDs are
  * accepted from the script. */
 private class AndroidInterfaceSession(context: Context, private val source: InterfacePackage) : AutoCloseable {
+    private val calendar = SystemModules.stores(context).calendar
+    private fun currentActionLease(): String? = executor.currentActionLease()
     private val request = ExecutionRequest(
         prepared = PreparedPackage(source.prepared.getString("code"), emptyMap(),
             source.prepared.optJSONObject("manifest"), true, null, emptyMap()),
-        files = source.item.files, packageID = source.item.installation, ownerIsCurrent = source::isCurrent,
+        files = source.item.files, packageID = source.item.installation, ownerIsCurrent = source::isCurrent, interfaceActionLease = ::currentActionLease,
     )
     val closeRequested = AtomicBoolean(false)
     private var lastReload = 0L
@@ -90,9 +93,12 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         "compareAndSetString" to 3, "compareAndSetJSON" to 3, "remove" to 1, "keys" to 0, "clear" to 0)
     private val api = object : InterfaceRPC {
         override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
-            if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()
+            (if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "calendar")) setOf("calendar.authorizationStatus", "calendar.requestAuthorization", "calendar.calendars", "calendar.events") +
+                (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update") else emptySet()) else emptySet())
         override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
             if (method == "http.request") return fetch(arguments)
+            if (method.startsWith("calendar.")) return calendarCall(method, arguments)
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
                 val value = when (method) {
@@ -118,7 +124,34 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
             return CompletableFuture.completedFuture(result)
         }
     }
-    val executor = NativeInterfaceExecutor(AppServices.runtime.scripts, source::isCurrent, api)
+    val executor: NativeInterfaceExecutor = NativeInterfaceExecutor(AppServices.runtime.scripts, source::isCurrent, api)
+
+    private fun calendarCall(method: String, arguments: Any?): CompletableFuture<String> {
+        val result = CompletableFuture<String>()
+        fun fail(message: String) { result.complete(JSONObject().put("ok", false).put("error", message.take(512)).toString()) }
+        result.whenComplete { _, _ -> if (result.isCancelled) request.session.finished = true }
+        try {
+            check(!request.session.finished && source.isCurrent() && method in api.methods) { "[interface:bridge_denied]" }
+            if (method in setOf("calendar.create", "calendar.update", "calendar.requestAuthorization")) {
+                check(currentActionLease() != null) { "[interface:user_action_required]" }
+            }
+            if (method in setOf("calendar.authorizationStatus", "calendar.calendars", "calendar.requestAuthorization")) {
+                check(arguments == null || arguments == JSONObject.NULL) { "[interface:invalid_arguments]" }
+            } else {
+                check(arguments is JSONObject || (method == "calendar.events" && (arguments == null || arguments == JSONObject.NULL))) { "[interface:invalid_arguments]" }
+            }
+            fun deliver(ok: Boolean, json: String?) {
+                try {
+                    if (request.session.finished || !source.isCurrent()) fail("[interface:identity_changed]")
+                    else if (!ok) fail(runCatching { JSONTokener(json ?: "null").nextValue().toString() }.getOrDefault("[interface:calendar_failed]"))
+                    else result.complete(JSONObject().put("ok", true).put("value", JSONTokener(json ?: "null").nextValue()).toString())
+                } catch (_: Exception) { fail("[interface:invalid_response]") }
+            }
+            if (method == "calendar.authorizationStatus") deliver(true, calendar.call(request, method, null))
+            else calendar.start(request, method, JSONObject().apply { if (arguments is JSONObject) put("options", arguments) }, ::deliver)
+        } catch (error: Exception) { fail(error.message ?: "[interface:bridge_denied]") }
+        return result
+    }
 
     private fun fetch(arguments: Any?): CompletableFuture<String> {
         val result = CompletableFuture<String>()
@@ -373,6 +406,11 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                     TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
                 }
                 current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
+                    if (AppServices.library.findByInstallation(installation)?.permissions?.contains("calendar") == true) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { stop(); navigation.navigate("system-access") }) { Text("Data Access") }
+                        }
+                    }
                     NativeNodes(current.nodes, current, completed, active && !suspended && !transitioning, ::send)
                     notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
