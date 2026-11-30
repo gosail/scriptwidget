@@ -13,7 +13,6 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.241114003" />
     <ProjectReference Include="..\ScriptWidget.Core\ScriptWidget.Core.csproj" />
     <Content Include="..\..\package\Assets\ScriptWidget.ico" Link="ScriptWidget.ico" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\\..\\..\\Shared\\ScriptWidgetRuntime\\Resource\\interface-host.html" Link="interface-host.html" CopyToOutputDirectory="PreserveNewest" Visible="false" />
     <!-- The code editor is the bundle the Apple and Android apps embed, built from Editor/editorfe. -->
     <Content Include="..\..\..\macOS\ScriptWidgetMac\StudioEditor.bundle\**" Link="StudioEditor\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
     <!-- The tile and taskbar images of the package. They are indexed into resources.pri with their
