@@ -23,27 +23,9 @@ class NativeInterfaceExecutionTest {
             override fun invoke(method: String, arguments: Any?) =
                 CompletableFuture.completedFuture("""{"ok":true,"value":"saved"}""")
         }
+        val source = """async function ${'$'}main(){let n=0;const name=await ${'$'}storage.getString("key");const draw=()=>${'$'}render(${'$'}element.createElement("button",{onClick:()=>{n++;draw()}},[name,n]));draw()}"""
         val prepared = JSONObject().put("ok", true).put("interface", JSONObject().put("entry", "app.jsx"))
-            .put("code", """async function ${'{let n=0;const name=await $storage.getString("key");const draw=()=>$render($element.createElement("button",{onClick:()=>{n++;draw()}},[name,n]));draw()}""")
-        NativeInterfaceExecutor(scripts, { current.get() }, rpc).use { executor ->
-            val started = executor.start(prepared).get(8, TimeUnit.SECONDS)
-            assertTrue(started.error, started.accepted)
-            val frame = JSONObject(started.frame!!)
-            val event = JSONObject().put("revision", frame.getLong("revision")).put("kind", "onClick")
-                .put("id", frame.getJSONObject("tree").getJSONObject("events").getString("onClick"))
-            val action = executor.dispatch(event).get(8, TimeUnit.SECONDS)
-            assertTrue(action.error, action.accepted)
-            assertEquals("1", JSONObject(action.frame!!).getJSONObject("tree").getJSONArray("children").getString(1))
-            assertTrue(executor.pause().get(8, TimeUnit.SECONDS).accepted)
-            assertTrue(executor.resume().get(8, TimeUnit.SECONDS).accepted)
-            val after = executor.dispatch(event).get(8, TimeUnit.SECONDS)
-            assertEquals("2", JSONObject(after.frame!!).getJSONObject("tree").getJSONArray("children").getString(1))
-            current.set(false)
-            assertFalse(executor.dispatch(event).get(8, TimeUnit.SECONDS).accepted)
-        }
-    }
-}
-}main(){let n=0;const name=await $storage.getString("key");const draw=()=>$render($element.createElement("button",{onClick:()=>{n++;draw()}},[name,n]));draw()}""".replace("function $main", "function " + '$' + "main"))
+            .put("code", source)
         NativeInterfaceExecutor(scripts, { current.get() }, rpc).use { executor ->
             val started = executor.start(prepared).get(8, TimeUnit.SECONDS)
             assertTrue(started.error, started.accepted)
