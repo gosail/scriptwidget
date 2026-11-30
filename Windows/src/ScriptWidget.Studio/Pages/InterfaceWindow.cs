@@ -1,30 +1,36 @@
 using System.Text;
-using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.Web.WebView2.Core;
 using ScriptWidget.Core;
+using ScriptWidget.Core.Api;
 using ScriptWidget.Core.Hosting;
-using ScriptWidget.Core.Packages;
+using ScriptWidget.Core.Runtime;
 using ScriptWidget.Studio.Services;
 
 namespace ScriptWidget.Studio.Pages;
 
-/// <summary>App-only offline host; it does not expose WebView2 host objects or native data.
-/// The package is re-resolved by the installation ID, never a manifest-supplied ID.</summary>
+/// <summary>Independent native app.jsx window. No browser is constructed.</summary>
 public sealed class InterfaceWindow : Window
 {
     private static readonly Dictionary<string, InterfaceWindow> Windows = new(StringComparer.Ordinal);
     private readonly string installation;
     private readonly Grid root = new();
+    private readonly StackPanel surface = new() { Spacing = 8, Margin = new Thickness(12) };
     private readonly TextBlock status = new() { Text = "Opening interface…", TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel recovery = new() { Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 560 };
     private readonly Button restart = new() { Content = "Restart" };
-    private readonly Button exit = new() { Content = "Back to Widgets", HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(12) };
-    private WebView2? web;
+    private readonly Button exit = new() { Content = "Back to Widgets" };
+    private readonly NativeInterfaceRenderer renderer;
+    private readonly List<QueuedEvent> waiting = [];
+    private NativeInterfaceExecutor? executor;
+    private NativeRpc? rpc;
     private CancellationTokenSource? loading;
-    private bool closed;
+    private InterfaceFrame? frame;
+    private bool closed, active = true, ready, suspended, transitioning, pumping, failed;
+    private int generation, sequence, completed;
+    private sealed record QueuedEvent(string Id, string Kind, int Sequence, JsonObject Payload);
 
     public static void Open(string installation)
     {
@@ -40,135 +46,210 @@ public sealed class InterfaceWindow : Window
         this.installation = installation;
         Title = "ScriptWidget";
         AppWindow.Resize(new global::Windows.Graphics.SizeInt32(900, 680));
-        recovery.Children.Add(status);
-        recovery.Children.Add(restart);
+        renderer = new(surface, Send);
+        root.Children.Add(surface);
+        recovery.Children.Add(status); recovery.Children.Add(restart); recovery.Children.Add(exit);
         root.Children.Add(recovery);
-        root.Children.Add(exit);
         Content = root;
         restart.Click += (_, _) => _ = LoadAsync();
         exit.Click += (_, _) => Close();
-        Closed += (_, _) =>
-        {
-            closed = true;
-            loading?.Cancel();
-            ReleaseWebView();
-            Windows.Remove(installation);
-        };
+        Activated += (_, args) => OnActivation(args.WindowActivationState != WindowActivationState.Deactivated);
+        Closed += (_, _) => { closed = true; Stop(); Windows.Remove(installation); };
     }
 
-    private sealed record Snapshot(string Title, bool FullScreen, string Html, string Babel,
-        Dictionary<string, string> Files, Dictionary<string, string> Resources);
-
-    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase) { ".js", ".jsx", ".mjs", ".json", ".txt", ".md", ".csv", ".html", ".htm", ".css", ".svg" };
-    private static readonly Dictionary<string, string> Media = new(StringComparer.OrdinalIgnoreCase)
+    private sealed record Snapshot(InstalledPackage Item, JsonObject Prepared, SharedScripts Scripts, StorageModule Storage)
     {
-        [".png"]="image/png", [".jpg"]="image/jpeg", [".jpeg"]="image/jpeg", [".gif"]="image/gif", [".webp"]="image/webp",
-        [".woff"]="font/woff", [".woff2"]="font/woff2", [".ttf"]="font/ttf", [".otf"]="font/otf"
-    };
-
-    private async Task<Snapshot> CaptureAsync(CancellationToken token)
-    {
-        return await AppServices.WithRuntime(runtime =>
+        public bool IsCurrent()
         {
-            token.ThrowIfCancellationRequested();
-            var item = AppServices.Library.FindByInstallation(installation);
-            if (item?.HasInterface != true) throw new InvalidOperationException("The widget interface is disabled or no longer installed.");
-            runtime.ValidatePackage(item.Files);
-            var disk = new DiskPackageFiles(item.Directory);
-            var files = new Dictionary<string,string>(StringComparer.Ordinal);
-            var resources = new Dictionary<string,string>(StringComparer.Ordinal);
-            var utf8 = new UTF8Encoding(false,true);
-            long total = 0;
-            foreach(var path in disk.Paths())
+            var current = AppServices.Library.FindByInstallation(Item.Installation);
+            var files = Prepared.OptObject("fileSnapshot");
+            if (current?.HasInterface != true || current.Directory != Item.Directory || files is null) return false;
+            var disk = current.Files;
+            return disk.ReadText("widget.json") == files.OptStringOrNull("widget.json")
+                && disk.ReadText("app.jsx") == files.OptStringOrNull("app.jsx");
+        }
+    }
+
+    private Task<Snapshot> CaptureAsync(CancellationToken token) => AppServices.WithRuntime(runtime =>
+    {
+        token.ThrowIfCancellationRequested();
+        var item = AppServices.Library.FindByInstallation(installation);
+        if (item?.HasInterface != true) throw new InvalidOperationException("The widget interface is disabled or no longer installed.");
+        var data = new Snapshot(item, runtime.Compiler.PrepareInterface(item.Files), runtime.Scripts, runtime.Storage);
+        token.ThrowIfCancellationRequested();
+        if (!data.IsCurrent()) throw new InvalidOperationException("The package changed while opening it.");
+        return data;
+    });
+
+    private sealed class NativeRpc : IInterfaceRpc
+    {
+        private readonly Snapshot source;
+        private readonly InterfaceStorage storage;
+        private long lastReload;
+        private int closeRequested;
+        public bool CloseRequested => Volatile.Read(ref closeRequested) != 0;
+        public IReadOnlySet<string> Methods { get; } = InterfaceStorage.Methods.Concat(new[] { "ui.close", "ui.reloadWidget" }).ToHashSet(StringComparer.Ordinal);
+        public NativeRpc(Snapshot source)
+        {
+            this.source = source;
+            storage = new(source.Storage, new ExecutionRequest
             {
-                token.ThrowIfCancellationRequested();
-                if(path.Split('/').Any(part => part.StartsWith('.') || part.Equals("__build",StringComparison.OrdinalIgnoreCase) || part.Equals("__compiled",StringComparison.OrdinalIgnoreCase))) continue;
-                var ext = Path.GetExtension(path);
-                if(!TextExtensions.Contains(ext) && !Media.ContainsKey(ext)) continue;
-                var bytes = disk.ReadBytes(path) ?? throw new IOException($"Unavailable resource: {path}");
-                total += bytes.Length;
-                if(bytes.Length > 2*1024*1024 || total > 8*1024*1024) throw new IOException("Interface resources exceed the size budget.");
-                if(TextExtensions.Contains(ext)) files[path]=utf8.GetString(bytes);
-                else resources[path]=$"data:{Media[ext]};base64,{Convert.ToBase64String(bytes)}";
+                Prepared = new PreparedPackage { Code = source.Prepared.OptString("code"), Manifest = source.Prepared.OptObject("manifest"), HasManifest = true },
+                Files = source.Item.Files, PackageID = source.Item.Installation,
+            });
+        }
+        public async Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!source.IsCurrent() || !Methods.Contains(method)) throw new InvalidOperationException("[interface:bridge_denied]");
+            JsonNode? value;
+            switch (method)
+            {
+                case "ui.close":
+                    if (arguments is not null) throw new ArgumentException("[interface:invalid_arguments]");
+                    Volatile.Write(ref closeRequested, 1); value = JsonValue.Create(true); break;
+                case "ui.reloadWidget":
+                    if (arguments is not null) throw new ArgumentException("[interface:invalid_arguments]");
+                    var now = Environment.TickCount64;
+                    if (lastReload != 0 && now - lastReload < 15000) value = JsonValue.Create(false);
+                    else
+                    {
+                        lastReload = now;
+                        var reply = await DesktopHost.SendAsync(new JsonObject { ["command"] = "refresh", ["package"] = source.Item.Installation }).WaitAsync(cancellation).ConfigureAwait(false);
+                        value = JsonValue.Create(reply.OptBoolean("ok"));
+                    }
+                    break;
+                default: value = storage.Invoke(method, arguments); break;
             }
-            if(!files.ContainsKey("app.jsx") || !files.ContainsKey("widget.json")) throw new IOException("Required interface files are missing.");
-            var current = AppServices.Library.FindByInstallation(installation);
-            if(current?.Directory != item.Directory || current.Manifest?.ToJsonString() != item.Manifest?.ToJsonString()) throw new IOException("The package changed while opening it.");
-            return new Snapshot(item.DisplayName,item.Manifest.OptObject("interface")?.OptString("presentation")=="fullscreen",
-                File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"interface-host.html"),utf8),
-                File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"assets","scriptwidget","core.js"),utf8),files,resources);
-        });
+            cancellation.ThrowIfCancellationRequested();
+            if (!source.IsCurrent()) throw new InvalidOperationException("[interface:identity_changed]");
+            return Json.Stringify(new JsonObject { ["ok"] = true, ["value"] = value });
+        }
     }
 
-    private void ReleaseWebView()
+    private void Stop()
     {
-        if(web is not { } old) return;
-        web=null;
-        root.Children.Remove(old);
-        old.Close();
+        generation++;
+        loading?.Cancel(); loading?.Dispose(); loading = null;
+        executor?.Dispose(); executor = null; rpc = null;
+        waiting.Clear(); frame = null; ready = suspended = transitioning = pumping = false;
+        sequence = completed = 0; renderer.Clear();
+    }
+    private void Fail(string message)
+    {
+        Stop(); failed = true;
+        status.Text = message; recovery.Visibility = Visibility.Visible; restart.IsEnabled = true;
     }
 
     private async Task LoadAsync()
     {
-        loading?.Cancel();
-        loading?.Dispose();
+        Stop(); failed = false;
+        if (closed || !active) return;
         var cancellation = loading = new CancellationTokenSource();
         var token = cancellation.Token;
-        ReleaseWebView();
-        recovery.Visibility = Visibility.Visible;
-        status.Text="Opening interface…";
-        restart.IsEnabled=false;
+        var epoch = generation;
+        recovery.Visibility = Visibility.Visible; status.Text = "Opening interface…"; restart.IsEnabled = false;
         try
         {
-            var data=await CaptureAsync(token);
-            token.ThrowIfCancellationRequested();
-            if(closed)return;
-            Title=data.Title;
-            var view=new WebView2();
-            web=view;root.Children.Insert(0,view);
-            await view.EnsureCoreWebView2Async();
-            token.ThrowIfCancellationRequested();
-            if(closed||web!=view)return;
-            var core=view.CoreWebView2;
-            core.Settings.AreDevToolsEnabled=false;
-            core.Settings.IsWebMessageEnabled=false;
-            core.Settings.AreHostObjectsAllowed=false;
-            core.Settings.IsPasswordAutosaveEnabled=false;
-            core.Settings.IsGeneralAutofillEnabled=false;
-            core.Settings.IsStatusBarEnabled=false;
-            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
-            static bool Local(string uri) => uri.StartsWith("about:",StringComparison.Ordinal) || uri.StartsWith("blob:",StringComparison.Ordinal) || uri.StartsWith("data:",StringComparison.Ordinal);
-            bool launched=false;
-            core.NavigationStarting += (_,args) => { if(launched || args.Uri!="about:blank")args.Cancel=true; };
-            core.FrameNavigationStarting += (_,args) => { if(!Local(args.Uri))args.Cancel=true; };
-            core.WebResourceRequested += (_,args) => { if(!Local(args.Request.Uri))args.Response=core.Environment.CreateWebResourceResponse(null,403,"Forbidden",""); };
-            core.NewWindowRequested += (_,args) => args.Handled=true;
-            core.PermissionRequested += (_,args) => args.State=CoreWebView2PermissionState.Deny;
-            core.DownloadStarting += (_,args) => args.Cancel=true;
-            core.ProcessFailed += (_,_) => { if(!closed&&web==view){status.Text="Interface process stopped. Restart to recover.";recovery.Visibility=Visibility.Visible;restart.IsEnabled=true;} };
-            var navigated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            core.NavigationCompleted += (_,args) => navigated.TrySetResult(args.IsSuccess);
-            core.NavigateToString(data.Html);
-            if(!await navigated.Task.WaitAsync(TimeSpan.FromSeconds(15),token))throw new IOException("Interface host could not load.");
-            launched=true;
-            string Encode<T>(T value)=>JsonSerializer.Serialize(value);
-            var launch = $"window.__swLaunchInterface({Encode(data.Files)},{Encode(data.Babel)},{{\"path\":\"/\",\"params\":{{}}}},{Encode(data.Resources)}).then(value=>window.__swLaunchResult=value).catch(()=>window.__swLaunchResult=false);";
-            await view.ExecuteScriptAsync(launch);
-            var deadline=DateTime.UtcNow.AddSeconds(45);
-            while(DateTime.UtcNow<deadline)
-            {
-                token.ThrowIfCancellationRequested();
-                var state=await view.ExecuteScriptAsync("window.__swLaunchResult");
-                if(state=="true"){recovery.Visibility=Visibility.Collapsed;if(data.FullScreen)AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);return;}
-                if(state=="false")throw new IOException("The interface could not start. Check app.jsx.");
-                await Task.Delay(100,token);
-            }
-            throw new TimeoutException("The interface did not start.");
+            var data = await CaptureAsync(token);
+            if (closed || epoch != generation || !active) return;
+            Title = data.Item.DisplayName;
+            var adapter = rpc = new NativeRpc(data);
+            var current = executor = new NativeInterfaceExecutor(data.Scripts, data.IsCurrent, adapter);
+            var result = await current.Start(data.Prepared);
+            if (closed || epoch != generation || executor != current) return;
+            if (adapter.CloseRequested) { Close(); return; }
+            if (!result.Accepted || result.Frame is null) throw new InvalidOperationException(result.Error ?? "The interface did not render.");
+            frame = InterfaceFrame.Decode(result.Frame);
+            ready = true;
+            renderer.Apply(frame, completed, active);
+            recovery.Visibility = Visibility.Collapsed;
+            if (data.Item.Manifest.OptObject("interface")?.OptString("presentation") == "fullscreen")
+                AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         }
-        catch(OperationCanceledException) when(token.IsCancellationRequested){}
-        catch(Exception error)
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) { if (!closed && epoch == generation) Fail(error.Message); }
+    }
+
+    private int Send(InterfaceNode node, string kind, JsonNode? value, bool input)
+    {
+        if (!active || !ready || suspended || transitioning || frame is null || executor is null) return 0;
+        var id = node.Handler(kind);
+        if (id.Length == 0) return 0;
+        var next = input ? ++sequence : 0;
+        var payload = new JsonObject { ["revision"] = frame.Revision, ["id"] = id, ["kind"] = kind, ["value"] = value };
+        if (input) payload["inputSequence"] = next;
+        if (Encoding.UTF8.GetByteCount(Json.Stringify(payload)) > 64 * 1024) return 0;
+        if (kind == "onInput" && waiting.LastOrDefault() is { } tail && tail.Id == id && tail.Kind == kind)
+            waiting.RemoveAt(waiting.Count - 1);
+        if (waiting.Count >= 64) return 0;
+        waiting.Add(new(id, kind, next, payload));
+        // Start after the native control records its pending input sequence.
+        DispatcherQueue.TryEnqueue(() => _ = PumpAsync());
+        return next;
+    }
+    private async Task PumpAsync()
+    {
+        if (pumping || !active || !ready || suspended || transitioning || executor is null) return;
+        var current = executor;
+        var epoch = generation;
+        pumping = true;
+        try
         {
-            if(!closed&&loading==cancellation){ReleaseWebView();status.Text=error.Message;recovery.Visibility=Visibility.Visible;restart.IsEnabled=true;}
+            while (waiting.Count > 0 && active && epoch == generation)
+            {
+                var next = waiting[0]; waiting.RemoveAt(0);
+                var result = await current.Dispatch(next.Payload);
+                if (closed || epoch != generation || current != executor) return;
+                if (rpc?.CloseRequested == true) { Close(); return; }
+                if (result.Error is not null) { Fail(result.Error); return; }
+                completed = Math.Max(completed, next.Sequence);
+                if (result.Frame is not null) frame = InterfaceFrame.Decode(result.Frame);
+                if (frame is not null) renderer.Apply(frame, completed, active);
+            }
         }
+        catch (Exception error) { if (!closed && epoch == generation) Fail(error.Message); }
+        finally { if (epoch == generation) pumping = false; }
+    }
+    private void OnActivation(bool foreground)
+    {
+        if (closed || foreground == active) return;
+        active = foreground;
+        renderer.SetActive(false);
+        if (!foreground)
+        {
+            waiting.Clear(); completed = sequence;
+            // An arbitrary in-flight user continuation cannot safely be retained.
+            if (!ready || pumping || transitioning) { Stop(); return; }
+            if (!suspended) _ = TransitionAsync(false);
+            return;
+        }
+        if (failed) return;
+        if (executor is null) { _ = LoadAsync(); return; }
+        if (!transitioning && suspended) _ = TransitionAsync(true);
+        else if (!transitioning && ready) renderer.SetActive(true);
+    }
+    private async Task TransitionAsync(bool resume)
+    {
+        var current = executor;
+        if (current is null || transitioning) return;
+        var epoch = generation;
+        transitioning = true;
+        try
+        {
+            var result = await (resume ? current.Resume() : current.Pause());
+            if (closed || epoch != generation || current != executor) return;
+            transitioning = false;
+            if (!result.Accepted || result.Error is not null)
+            {
+                Fail(result.Error ?? "Interface lifecycle transition failed."); return;
+            }
+            if (rpc?.CloseRequested == true) { Close(); return; }
+            suspended = !resume;
+            if (result.Frame is not null) frame = InterfaceFrame.Decode(result.Frame);
+            if (frame is not null) renderer.Apply(frame, completed, active && !suspended);
+            if (active == suspended) _ = TransitionAsync(active);
+        }
+        catch (Exception error) { if (!closed && epoch == generation) Fail(error.Message); }
     }
 }
