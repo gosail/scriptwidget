@@ -419,9 +419,12 @@ impl NativeInterfaceView {
             if self.fields.get(&node.identity).is_some_and(|field| field.handler != handler) { self.fields.remove(&node.identity); }
             if let Some(field) = self.fields.get_mut(&node.identity) {
                 let ack = if frame.ack_id.as_deref() == Some(field.handler.as_str()) { frame.ack_sequence } else { 0 };
-                if field.pending > 0 && (ack >= field.pending || self.completed >= field.pending) { field.pending = 0; }
+                let acknowledged = field.pending > 0 && ack >= field.pending;
+                if field.pending > 0 && (acknowledged || self.completed >= field.pending) { field.pending = 0; }
                 let focused = field.state.read(cx).focus_handle(cx).is_focused(window);
-                if field.pending == 0 && !focused && field.state.read(cx).value().to_string() != value {
+                // Only a matching acknowledgement can update a focused
+                // editor; unrelated frames must leave a newer draft intact.
+                if field.pending == 0 && (!focused || acknowledged) && field.state.read(cx).value().to_string() != value {
                     field.state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                 }
             } else {

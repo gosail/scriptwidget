@@ -198,13 +198,18 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     {
         var previous = record.Node;
         // A changed handler token means the previous interactive mount was invalidated.
-        if (previous.Handler("onInput") != node.Handler("onInput") || previous.Handler("onChange") != node.Handler("onChange"))
-            record.Pending = 0;
+        var handlerChanged = previous.Handler("onInput") != node.Handler("onInput") || previous.Handler("onChange") != node.Handler("onChange");
+        if (handlerChanged) record.Pending = 0;
         record.Node = node;
         var props = node.Props;
         var enabled = parentEnabled && !props.OptBoolean("disabled");
-        var ack = frame is not null && frame.AckId is { } id && node.Events.Any(x => x.Value?.AsText() == id) ? frame.AckSequence : 0;
-        if (record.Pending > 0 && (ack >= record.Pending || completed >= record.Pending)) record.Pending = 0;
+        var inputToken = node.Handler(record.Handler);
+        var matchesAck = frame?.AckId is { } id && (record.View is TextBox
+            ? inputToken.Length > 0 && id == inputToken
+            : node.Events.Any(x => x.Value?.AsText() == id));
+        var ack = matchesAck ? frame!.AckSequence : 0;
+        var acknowledged = record.Pending > 0 && ack >= record.Pending;
+        if (record.Pending > 0 && (acknowledged || completed >= record.Pending)) record.Pending = 0;
         record.Updating = true;
         try
         {
@@ -243,8 +248,21 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                 case Button button: button.Content = node.Text; button.IsEnabled = enabled && node.Handler("onClick").Length > 0; break;
                 case TextBox field:
                     field.PlaceholderText = props.OptString("placeholder");
-                    // Do not overwrite a focused edit/IME composition with an older frame.
-                    if (record.Pending == 0 && field.FocusState == FocusState.Unfocused && field.Text != props.OptString("value")) field.Text = props.OptString("value");
+                    // Never overwrite an unacknowledged edit. A matching
+                    // acknowledgement (or revoked handler) may synchronize
+                    // the controlled value even while the text box is focused.
+                    field.IsEnabled = enabled && inputToken.Length > 0;
+                    if (record.Pending == 0 && (handlerChanged || acknowledged || field.FocusState == FocusState.Unfocused) && field.Text != props.OptString("value"))
+                    {
+                        var start = field.SelectionStart;
+                        var length = field.SelectionLength;
+                        field.Text = props.OptString("value");
+                        if (field.FocusState != FocusState.Unfocused)
+                        {
+                            start = Math.Clamp(start, 0, field.Text.Length);
+                            field.Select(start, Math.Clamp(length, 0, field.Text.Length - start));
+                        }
+                    }
                     break;
                 case ToggleSwitch toggle:
                     toggle.Header = node.Text;
