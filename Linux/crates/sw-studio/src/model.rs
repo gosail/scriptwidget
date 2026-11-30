@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 use sw_core::compiler::is_text_file;
 use sw_core::json::ObjectExt;
@@ -69,6 +69,7 @@ pub struct WidgetCard {
     /// False when `widget.json` is present but cannot be read: such a package is listed and can be removed, nothing else.
     pub readable: bool,
     pub installation: String,
+    pub has_interface: bool,
 }
 
 impl WidgetCard {
@@ -172,7 +173,73 @@ pub struct Studio {
     engine: Mutex<()>,
 }
 
+
+/// App-only state. Native grants are scoped to one resolved installation;
+/// the QuickJS realm is never used for a Widget render.
+pub(crate) struct InterfaceSession {
+    pub executor: Arc<sw_core::NativeInterfaceExecutor>,
+    pub title: String,
+    pub close_requested: Arc<AtomicBool>,
+}
+struct InstalledInterfaceRpc {
+    studio: Arc<Studio>,
+    package: InstalledPackage,
+    prepared: sw_core::PreparedPackage,
+    owner: Arc<dyn Fn() -> bool + Send + Sync>,
+    close_requested: Arc<AtomicBool>,
+}
+impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
+    fn methods(&self) -> Vec<String> {
+        sw_core::interface_storage::INTERFACE_STORAGE_METHODS.iter().copied()
+            .chain(["ui.close"]).map(str::to_owned).collect()
+    }
+    fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
+        let result = if method == "ui.close" && args.is_null() {
+            self.close_requested.store(true, Ordering::Release);
+            Ok(serde_json::Value::Bool(true))
+        } else if sw_core::interface_storage::INTERFACE_STORAGE_METHODS.contains(&method) {
+            let files = self.package.files();
+            let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+            request.package_id = self.package.installation.clone();
+            sw_core::interface_storage::invoke_interface_storage(self.studio.runtime.storage(), &request, method, args)
+        } else { Err("[interface:bridge_denied]".into()) };
+        if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); }
+        else { done(result); }
+    }
+}
+
 impl Studio {
+    /// Compile and launch only the currently installed and enabled app.jsx.
+    /// Call off the GPUI thread, because compilation and disk reads can block.
+    pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
+        let item = self.library.find_by_installation(installation).filter(InstalledPackage::has_interface)
+            .ok_or_else(|| StudioError("The widget interface is disabled or no longer installed.".into()))?;
+        let prepared = self.runtime.compiler().prepare_interface(&item.files()).map_err(|error| StudioError(error.message))?;
+        let snapshot = prepared.opt_object("fileSnapshot").cloned().ok_or_else(|| StudioError("Missing interface snapshot".into()))?;
+        let expected = Arc::new(snapshot);
+        let studio = self.clone();
+        let owner_id = item.installation.clone();
+        let directory = item.directory.clone();
+        let owner: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            if !alive.load(Ordering::Acquire) { return false; }
+            let Some(current) = studio.library.find_by_installation(&owner_id) else { return false; };
+            if current.directory != directory || !current.has_interface() { return false; }
+            let files = current.files();
+            expected.iter().filter(|(path, _)| *path == "widget.json" || is_text_file(path) && (path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs")))
+                .all(|(path, value)| files.read_text(path).as_deref() == value.as_str())
+        });
+        if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
+        let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
+        let close_requested = Arc::new(AtomicBool::new(false));
+        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone() });
+        let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, rpc)?);
+        let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
+            .map_err(|error| StudioError(format!("Interface startup failed: {error}")))?;
+        if !started.accepted { return Err(StudioError(started.error.unwrap_or("The interface did not render.".into()))); }
+        Ok((InterfaceSession { executor, title: item.display_name(), close_requested }, started))
+    }
+
     /// The installation's runtime files and templates, and the user's data folder (`data`, or the environment's).
     pub fn open(data: Option<&Path>) -> Result<Self, StudioError> {
         let resources = Resources::locate()?;
@@ -497,6 +564,7 @@ fn card(package: &InstalledPackage) -> WidgetCard {
         families: package.families(),
         readable: !package.manifest_present || package.manifest.is_some(),
         installation: package.installation.clone(),
+        has_interface: package.has_interface(),
     }
 }
 
