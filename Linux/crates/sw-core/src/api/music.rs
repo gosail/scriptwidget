@@ -307,6 +307,24 @@ impl MusicModule {
         }
     }
 
+    /// Read-only native interface bridge. A fresh execution is used for each
+    /// user-requested snapshot, with the host's shared query budget.
+    pub fn interface_read(&self, context: &CallContext, execution: &Arc<ExecutionSession>, method: &str) -> Result<Value, SystemReject> {
+        let cancelled = || SystemReject("[interface:cancelled]".into());
+        if !context.is_active() { return Err(cancelled()); }
+        if !Self::permitted(context) { return Err(MusicError::Permission.reject()); }
+        let result = match method {
+            "music.authorizationStatus" => {
+                if !context.consume_data_query() { return Err(MusicError::QueryLimit.reject()); }
+                Ok(Value::String(self.authorization_status(context).into()))
+            }
+            "music.current" => self.current(context, execution).map(Value::Object),
+            _ => return Err(SystemReject("[interface:bridge_denied]".into())),
+        };
+        if !context.is_active() || execution.finished() { return Err(cancelled()); }
+        result
+    }
+
     /// The snapshot for this execution; `execution` identifies the execution whose calls share one read.
     pub fn current(&self, context: &CallContext, execution: &Arc<ExecutionSession>) -> Result<Object, SystemReject> {
         if !Self::permitted(context) {

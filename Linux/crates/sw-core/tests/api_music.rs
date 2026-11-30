@@ -196,3 +196,22 @@ fn a_script_reads_the_snapshot_and_nothing_else() {
     // There is nothing to control a player with.
     assert_eq!(run_as(OWNER, "$render(<text>{Object.keys($music).sort().join(',')}</text>);", &manifest(r#"["music"]"#), &player), "authorizationStatus,current,isAvailable");
 }
+
+#[test]
+fn native_interface_music_uses_live_owner_and_shared_budget() {
+    let player = FakePlayer::new(Ok(Some(playing())));
+    let module = module(&player);
+    let denied = CallContext::new(OWNER, true, &[], &[], Some("1.4"));
+    assert_eq!(module.interface_read(&denied, &session(), "music.current").unwrap_err().0, MusicError::Permission.message());
+    let spent = Arc::new(AtomicU32::new(0));
+    let count = spent.clone();
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let active = live.clone();
+    let context = context().with_probes(move || count.fetch_add(1, Ordering::SeqCst) < 2, || false, move || active.load(Ordering::SeqCst));
+    assert_eq!(module.interface_read(&context, &session(), "music.authorizationStatus").unwrap(), json!("authorized"));
+    assert_eq!(module.interface_read(&context, &session(), "music.current").unwrap()["title"], "Song");
+    assert_eq!(module.interface_read(&context, &session(), "music.current").unwrap_err().0, MusicError::QueryLimit.message());
+    live.store(false, Ordering::SeqCst);
+    assert_eq!(module.interface_read(&context, &session(), "music.current").unwrap_err().0, "[interface:cancelled]");
+    assert_eq!(player.reads.load(Ordering::SeqCst), 1);
+}

@@ -162,6 +162,10 @@ fn valid_method(name: &str) -> bool {
 fn public_rpc_error(error: &str) -> &'static str {
     let code = error.split_once(']').map(|(head, _)| head);
     match code {
+        Some("[music_permission") => "[music_permission]",
+        Some("[music_unavailable") => "[music_unavailable]",
+        Some("[music_snapshot") => "[music_snapshot]",
+        Some("[timeline_read_only") => "[timeline_read_only]",
         Some("[permission_denied") => "[permission_denied]",
         Some("[invalid_options") => "[invalid_options]",
         Some("[unavailable") => "[unavailable]",

@@ -208,6 +208,9 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         if sw_core::api::support::system_gate::validate(&context, "notifications", false).is_ok() {
             methods.extend(["notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel"].map(str::to_owned));
         }
+        if sw_core::api::music::MusicModule::permitted(&context) {
+            methods.extend(["music.authorizationStatus", "music.current"].map(str::to_owned));
+        }
         methods
     }
     fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
@@ -217,6 +220,10 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
         if method == "http.request" {
             self.start_http(args, cancelled, done);
+            return;
+        }
+        if matches!(method, "music.authorizationStatus" | "music.current") {
+            self.start_music(method, args, cancelled, done);
             return;
         }
         if matches!(method, "notifications.status" | "notifications.pending" | "notifications.schedule" | "notifications.cancel") {
@@ -248,6 +255,27 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
 }
 
 impl InstalledInterfaceRpc {
+    fn start_music(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::CallContext;
+        if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            || false, move || !cancelled.load(Ordering::Acquire) && owner(),
+        );
+        let module = sw_core::api::music::MusicModule::new(Arc::new(sw_core::api::music::MprisPlatform::new(self.studio.runtime.system().bus.clone())));
+        let method = method.to_owned();
+        let execution = request.session.clone();
+        sw_core::api::support::run_detached(move || {
+            done(module.interface_read(&context, &execution, &method).map_err(|error| error.0));
+        });
+    }
+
     // Writes require a native action lease, not a script-supplied flag.
     fn start_notification(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, action: Option<sw_core::interface::InterfaceActionLease>, done: sw_core::RpcCompletion) {
         use sw_core::api::support::CallContext;
