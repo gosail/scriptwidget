@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -19,8 +18,43 @@ public sealed class StorageModule(string directory) : INativeModule
     public const int MaximumKeys = 1024;
     public const int MaximumTotalBytes = 8 * 1024 * 1024;
 
-    private static readonly ConcurrentDictionary<string, object> Locks = new(StringComparer.OrdinalIgnoreCase);
-    private static object LockFor(string path) => Locks.GetOrAdd(path, _ => new object());
+    // The Studio and desktop Widget host are separate processes. A per-process
+    // monitor cannot protect the read/modify/write transaction or temporary file.
+    private sealed class StorageLease(Mutex mutex) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { mutex.ReleaseMutex(); }
+            finally { mutex.Dispose(); }
+        }
+    }
+
+    internal static string LockName(string path)
+    {
+        var canonical = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows()) canonical = canonical.ToUpperInvariant();
+        return "ScriptWidget.Storage." + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    private static StorageLease? TryLock(string path)
+    {
+        Mutex? mutex = null;
+        try
+        {
+            mutex = new Mutex(false, LockName(path));
+            try
+            {
+                if (!mutex.WaitOne(TimeSpan.FromSeconds(2))) { mutex.Dispose(); return null; }
+            }
+            catch (AbandonedMutexException) { /* The previous process exited; we now own the mutex. */ }
+            return new StorageLease(mutex);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        {
+            mutex?.Dispose();
+            return null;
+        }
+    }
 
     public bool Handles(string operation) => operation.StartsWith("storage.", StringComparison.Ordinal);
 
@@ -31,7 +65,9 @@ public sealed class StorageModule(string directory) : INativeModule
         var writes = operation is "storage.set" or "storage.cas" or "storage.remove" or "storage.clear";
         if (writes && RuntimePolicy.IsTimelineProjection(request)) return "false";
         var file = FileFor(request.PackageID);
-        lock (LockFor(file))
+        using var lease = TryLock(file);
+        if (lease is null) throw new IOException("[storage:busy]");
+        if (request.Session.Finished) throw new InvalidOperationException("[storage:cancelled]");
         {
             switch (operation)
             {
@@ -83,7 +119,8 @@ public sealed class StorageModule(string directory) : INativeModule
     public string GetString(string packageID, string key)
     {
         var file = FileFor(packageID);
-        lock (LockFor(file)) return Read(file).OptObject(key) is { } entry && entry.OptString("t") == "s" ? entry.OptString("v") : "";
+        using var lease = TryLock(file);
+        return lease is not null && Read(file).OptObject(key) is { } entry && entry.OptString("t") == "s" ? entry.OptString("v") : "";
     }
 
     /// <summary>Writes a string value on behalf of a native feature. Returns false when a limit rejects it.</summary>
@@ -91,7 +128,8 @@ public sealed class StorageModule(string directory) : INativeModule
     {
         if (!ValidKey(key) || !ValidValue("s", value)) return false;
         var file = FileFor(packageID);
-        lock (LockFor(file))
+        using var lease = TryLock(file);
+        if (lease is null) return false;
         {
             var store = Read(file);
             if (!store.Has(key) && store.Count >= MaximumKeys) return false;
@@ -104,13 +142,15 @@ public sealed class StorageModule(string directory) : INativeModule
     public JsonObject Snapshot(string packageID)
     {
         var file = FileFor(packageID);
-        lock (LockFor(file)) return Read(file);
+        using var lease = TryLock(file);
+        return lease is null ? new JsonObject() : Read(file);
     }
 
     public void Clear(string packageID)
     {
         var file = FileFor(packageID);
-        lock (LockFor(file)) { try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        using var lease = TryLock(file);
+        if (lease is not null) { try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
     private static bool ValidKey(string key) => key.Length > 0 && Encoding.UTF8.GetByteCount(key) <= 256;
@@ -128,8 +168,12 @@ public sealed class StorageModule(string directory) : INativeModule
 
     private static JsonObject Read(string file)
     {
-        if (!File.Exists(file)) return new JsonObject();
-        try { return Json.Parse(File.ReadAllText(file, Encoding.UTF8)) as JsonObject ?? new JsonObject(); }
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists || info.Length > MaximumTotalBytes) return new JsonObject();
+            return Json.Parse(File.ReadAllText(file, Encoding.UTF8)) as JsonObject ?? new JsonObject();
+        }
         catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException) { return new JsonObject(); }
     }
 
