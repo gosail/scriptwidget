@@ -21,6 +21,8 @@ public sealed class ExecutionRequest
     public long TimeoutMilliseconds { get; init; } = 5000;
     /// <summary>Package identity for storage namespaces and diagnostics.</summary>
     public string PackageID { get; init; } = "";
+    /// <summary>Optional live owner check for persistent interface requests.</summary>
+    public Func<bool>? OwnerIsCurrent { get; init; }
 
     /// <summary>Budgets and cancellation shared by every native call of this execution.</summary>
     public ExecutionSession Session { get; } = new();

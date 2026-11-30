@@ -57,7 +57,7 @@ public sealed class InterfaceWindow : Window
         Closed += (_, _) => { closed = true; Stop(); Windows.Remove(installation); };
     }
 
-    private sealed record Snapshot(InstalledPackage Item, JsonObject Prepared, SharedScripts Scripts, StorageModule Storage)
+    private sealed record Snapshot(InstalledPackage Item, JsonObject Prepared, SharedScripts Scripts, StorageModule Storage, FetchModule Fetch)
     {
         public bool IsCurrent()
         {
@@ -83,7 +83,10 @@ public sealed class InterfaceWindow : Window
         token.ThrowIfCancellationRequested();
         var item = AppServices.Library.FindByInstallation(installation);
         if (item?.HasInterface != true) throw new InvalidOperationException("The widget interface is disabled or no longer installed.");
-        var data = new Snapshot(item, runtime.Compiler.PrepareInterface(item.Files), runtime.Scripts, runtime.Storage);
+        var data = new Snapshot(item, runtime.Compiler.PrepareInterface(item.Files), runtime.Scripts, runtime.Storage, runtime.Fetch);
+        var device = DeviceInfo.Device(); device["isdarkmode"] = DeviceInfo.IsDarkMode();
+        var system = DeviceInfo.System(); system.Remove("thermalState"); system.Remove("brightness");
+        data.Prepared["hostInfo"] = new JsonObject { ["device"] = device, ["system"] = system };
         token.ThrowIfCancellationRequested();
         if (!data.IsCurrent()) throw new InvalidOperationException("The package changed while opening it.");
         return data;
@@ -93,18 +96,23 @@ public sealed class InterfaceWindow : Window
     {
         private readonly Snapshot source;
         private readonly InterfaceStorage storage;
+        private readonly ExecutionRequest request;
         private long lastReload;
         private int closeRequested;
         public bool CloseRequested => Volatile.Read(ref closeRequested) != 0;
-        public IReadOnlySet<string> Methods { get; } = InterfaceStorage.Methods.Concat(new[] { "ui.close", "ui.reloadWidget" }).ToHashSet(StringComparer.Ordinal);
+        public IReadOnlySet<string> Methods { get; }
         public NativeRpc(Snapshot source)
         {
             this.source = source;
-            storage = new(source.Storage, new ExecutionRequest
+            request = new ExecutionRequest
             {
                 Prepared = new PreparedPackage { Code = source.Prepared.OptString("code"), Manifest = source.Prepared.OptObject("manifest"), HasManifest = true },
-                Files = source.Item.Files, PackageID = source.Item.Installation,
-            });
+                Files = source.Item.Files, PackageID = source.Item.Installation, OwnerIsCurrent = source.IsCurrent,
+            };
+            storage = new(source.Storage, request);
+            var methods = InterfaceStorage.Methods.Concat(new[] { "ui.close", "ui.reloadWidget" }).ToHashSet(StringComparer.Ordinal);
+            if (RuntimePolicy.HasPermission(request, "network")) methods.Add("http.request");
+            Methods = methods;
         }
         public async Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation)
         {
@@ -127,11 +135,37 @@ public sealed class InterfaceWindow : Window
                         value = JsonValue.Create(reply.OptBoolean("ok"));
                     }
                     break;
+                case "http.request": value = await FetchAsync(arguments, cancellation).ConfigureAwait(false); break;
                 default: value = storage.Invoke(method, arguments, () => !cancellation.IsCancellationRequested && source.IsCurrent()); break;
             }
             cancellation.ThrowIfCancellationRequested();
             if (!source.IsCurrent()) throw new InvalidOperationException("[interface:identity_changed]");
             return Json.Stringify(new JsonObject { ["ok"] = true, ["value"] = value });
+        }
+
+        private async Task<JsonNode?> FetchAsync(JsonNode? arguments, CancellationToken cancellation)
+        {
+            if (arguments is not JsonObject job || !RuntimePolicy.HasPermission(request, "network") || request.Session.Finished)
+                throw new InvalidOperationException("[interface:bridge_denied]");
+            var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = cancellation.Register(() =>
+            {
+                request.Session.Finished = true;
+                request.Session.Cancellation.Cancel();
+                completion.TrySetCanceled(cancellation);
+            });
+            source.Fetch.Start(request, "http.request", job, (ok, json) =>
+            {
+                try
+                {
+                    if (request.Session.Finished || !source.IsCurrent())
+                        completion.TrySetException(new InvalidOperationException("[interface:identity_changed]"));
+                    else if (!ok) completion.TrySetException(new InvalidOperationException("[interface:network_failed]"));
+                    else completion.TrySetResult(JsonNode.Parse(json ?? "null"));
+                }
+                catch (Exception error) { completion.TrySetException(error); }
+            });
+            return await completion.Task.WaitAsync(cancellation).ConfigureAwait(false);
         }
     }
 

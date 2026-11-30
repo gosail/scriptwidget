@@ -17,6 +17,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.everettjf.scriptwidget.AppServices
 import com.everettjf.scriptwidget.InstalledPackage
+import com.everettjf.scriptwidget.core.api.DeviceInfo
+import com.everettjf.scriptwidget.core.api.RuntimePolicy
 import com.everettjf.scriptwidget.core.runtime.ExecutionRequest
 import com.everettjf.scriptwidget.core.runtime.InterfaceRPC
 import com.everettjf.scriptwidget.core.runtime.InterfaceTurn
@@ -63,10 +65,13 @@ private data class InterfacePackage(val item: InstalledPackage, val prepared: JS
     }
 }
 
-private fun prepare(installation: String): InterfacePackage {
+private fun prepare(context: Context, installation: String): InterfacePackage {
     val item = AppServices.library.findByInstallation(installation) ?: error("Widget is no longer installed.")
     check(item.hasInterface()) { "The interface is disabled." }
     val prepared = AppServices.runtime.compiler.prepareInterface(item.files)
+    val device = DeviceInfo.device(context).put("isdarkmode",
+        context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    prepared.put("hostInfo", JSONObject().put("device", device).put("system", DeviceInfo.system(context)))
     return InterfacePackage(item, prepared).also { check(it.isCurrent()) { "The widget installation changed." } }
 }
 
@@ -77,15 +82,17 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
     private val request = ExecutionRequest(
         prepared = PreparedPackage(source.prepared.getString("code"), emptyMap(),
             source.prepared.optJSONObject("manifest"), true, null, emptyMap()),
-        files = source.item.files, packageID = source.item.installation,
+        files = source.item.files, packageID = source.item.installation, ownerIsCurrent = source::isCurrent,
     )
     val closeRequested = AtomicBoolean(false)
     private var lastReload = 0L
     private val arity = mapOf("getString" to 1, "getJSON" to 1, "setString" to 2, "setJSON" to 2,
         "compareAndSetString" to 3, "compareAndSetJSON" to 3, "remove" to 1, "keys" to 0, "clear" to 0)
     private val api = object : InterfaceRPC {
-        override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget")
+        override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
+            if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()
         override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
+            if (method == "http.request") return fetch(arguments)
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
                 val value = when (method) {
@@ -112,6 +119,27 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         }
     }
     val executor = NativeInterfaceExecutor(AppServices.runtime.scripts, source::isCurrent, api)
+
+    private fun fetch(arguments: Any?): CompletableFuture<String> {
+        val result = CompletableFuture<String>()
+        fun fail(message: String) {
+            result.complete(JSONObject().put("ok", false).put("error", message.take(512)).toString())
+        }
+        result.whenComplete { _, _ -> if (result.isCancelled) request.session.finished = true }
+        try {
+            check(!request.session.finished && source.isCurrent() && RuntimePolicy.hasPermission(request, "network")) { "[interface:bridge_denied]" }
+            val job = arguments as? JSONObject ?: error("[interface:invalid_arguments]")
+            AppServices.runtime.fetch.start(request, "http.request", job) { ok, json ->
+                try {
+                    if (request.session.finished || !source.isCurrent()) fail("[interface:identity_changed]")
+                    else if (!ok) fail(runCatching { JSONTokener(json ?: "null").nextValue().toString() }.getOrDefault("[interface:network_failed]"))
+                    else result.complete(JSONObject().put("ok", true)
+                        .put("value", JSONTokener(json ?: "null").nextValue()).toString())
+                } catch (error: Exception) { fail("[interface:invalid_response]") }
+            }
+        } catch (error: Exception) { fail(error.message ?: "[interface:bridge_denied]") }
+        return result
+    }
 
     private fun storage(method: String, arguments: Any?): Any {
         val args = arguments as? JSONArray ?: error("[interface:invalid_arguments]")
@@ -291,7 +319,7 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
             if (!active || failure != null || session != null) return@LaunchedEffect
             var created: AndroidInterfaceSession? = null
             try {
-                val source = withContext(Dispatchers.IO) { prepare(installation) }
+                val source = withContext(Dispatchers.IO) { prepare(context, installation) }
                 val current = AndroidInterfaceSession(context, source)
                 created = current; session = current
                 val started = withContext(Dispatchers.IO) { current.executor.start(source.prepared).get(8, TimeUnit.SECONDS) }

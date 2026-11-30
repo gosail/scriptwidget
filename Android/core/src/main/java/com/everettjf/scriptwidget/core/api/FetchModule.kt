@@ -32,6 +32,7 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
     override fun start(request: ExecutionRequest, operation: String, payload: JSONObject?, done: (ok: Boolean, json: String?) -> Unit) {
         val job = payload ?: JSONObject()
         val fail = { message: String -> done(false, JSONObject.quote(message)) }
+        if (request.session.finished || request.ownerIsCurrent?.invoke() == false) return fail("[interface:identity_changed]")
         if (RuntimePolicy.isLiveActivity(request)) return fail("[live_activity_unavailable] Live Activity presentations cannot request network data; update their state from the app")
         if (RuntimePolicy.isTimelineProjection(request)) return fail("[timeline_read_only] Future entries cannot make live network requests; read a saved snapshot")
         val url = job.optString("url")
@@ -42,6 +43,7 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
 
         pool.execute {
             try {
+                if (request.session.finished || request.ownerIsCurrent?.invoke() == false) return@execute fail("[interface:identity_changed]")
                 val headers = HashMap<String, String>()
                 job.optJSONObject("headers")?.let { map -> map.keys().forEach { headers[it] = map.optString(it) } }
                 val body = if (job.has("body")) job.optString("body").toByteArray() else null
@@ -49,9 +51,10 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
                 if (body != null && body.size > MAXIMUM_REQUEST_BODY_BYTES) throw FetchException("Request body exceeds the $MAXIMUM_REQUEST_BODY_BYTES-byte limit")
                 val timeout = normalizedTimeout(if (job.has("timeout")) job.optDouble("timeout") else null)
                 val response = perform(job.optString("method", "GET"), uri, headers, body, timeout) { redirected ->
-                    !request.session.finished && validationError(redirected) == null && RuntimePolicy.packageAllowsHost(request, redirected.host)
+                    !request.session.finished && request.ownerIsCurrent?.invoke() != false && validationError(redirected) == null && RuntimePolicy.packageAllowsHost(request, redirected.host)
                 }
                 if (request.session.finished) return@execute
+                if (request.ownerIsCurrent?.invoke() == false) return@execute fail("[interface:identity_changed]")
                 val base64 = job.optBoolean("base64")
                 val text = if (base64) Base64.encodeToString(response.body, Base64.NO_WRAP) else decodeUtf8(response.body)
                 if (job.optBoolean("metadata")) {
