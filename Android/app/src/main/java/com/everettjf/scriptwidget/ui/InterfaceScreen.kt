@@ -517,7 +517,7 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
     val spacing = node.number("spacing", 0f, 0f, 128f).dp
     val modifier = Modifier.padding(padding).then(if (node.string("frame") == "max") Modifier.fillMaxWidth() else Modifier)
     when (node.tag) {
-        "vstack", "form" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "vstack", "form", "chartplot" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
         "hstack" -> Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
         "zstack" -> Box(modifier) { NativeNodes(node.children, frame, completed, enabled, send) }
         "scrollview", "list" -> Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }

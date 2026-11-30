@@ -92,7 +92,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         Panel? children = null;
         switch (node.Tag)
         {
-            case "vstack": case "hstack": case "form": case "list": case "section":
+            case "vstack": case "hstack": case "form": case "list": case "section": case "chartplot":
                 view = children = new StackPanel { Orientation = node.Tag == "hstack" ? Orientation.Horizontal : Orientation.Vertical }; break;
             case "zstack": case "grid": view = children = new Grid(); break;
             case "scrollview":

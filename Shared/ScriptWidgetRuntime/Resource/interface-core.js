@@ -176,6 +176,17 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext",...localCapabilities];
   const fail = code => { throw new Error(`[interface:${code}]`); };
   const requireOpen = () => { if (closed) fail("closed"); };
+  function plotData(type,data){
+    if(!["bar","line","pie"].includes(type)||!Array.isArray(data)||data.length<1||data.length>128)fail("invalid_component");
+    const labels=new Set();let sum=0;
+    const points=data.map(item=>{
+      if(!item||typeof item.label!=="string"||!item.label||item.label.length>128||labels.has(item.label)||
+         typeof item.value!=="number"||!Number.isFinite(item.value)||Math.abs(item.value)>1e12||(type==="pie"&&item.value<0))fail("invalid_component");
+      labels.add(item.label);sum+=item.value;return {label:item.label,value:item.value};
+    });
+    if(type==="pie"&&sum<=0)fail("invalid_component");
+    return points;
+  }
   function createElement(tag, props, children) {
     requireOpen();
     if (tag === "Fragment") return children ?? [];
@@ -204,6 +215,18 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
         return createElement("grid",{...base,columns:columns.length},cells);
       }
       if(tag==="chart"){
+        // Explicit chart types use native plots. Keep legacy progress bars
+        // unchanged for packages that did not opt into a plot type.
+        if(p.type!==undefined){
+          const data=plotData(p.type,p.data);
+          const maximum=Math.max(1,...data.map(item=>Math.abs(item.value)));
+          delete base.max;
+          const fallback=data.map((item,i)=>createElement("vstack",{key:"plot-row-"+i,spacing:3},[
+            createElement("hstack",{},[label(item.label,"label"),createElement("spacer",{},[]),label(item.value,"value")]),
+            ...(p.type==="line"?[]:[createElement("progress",{value:Math.abs(item.value)/maximum,accessibilityLabel:item.label+" "+item.value},[])])
+          ]));
+          return createElement("chartplot",{...base,data},fallback);
+        }
         const data=limit(p.data,128), maximum=p.max??Math.max(1,...data.map(item=>item?.value??0));
         if(typeof maximum!=="number"||!Number.isFinite(maximum)||maximum<=0)fail("invalid_component");
         delete base.data;delete base.max;
@@ -271,6 +294,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       const index=siblings.index++;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
+      if(value.tag==="chartplot")plotData(value.props.type,value.props.data);
       if(["dialog","sheet"].includes(value.tag)&&++modals>1)fail("modal_limit");
       if(value.tag==="image"){
         const source=value.props.src;

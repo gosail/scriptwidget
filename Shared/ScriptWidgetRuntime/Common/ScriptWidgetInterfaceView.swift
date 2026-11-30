@@ -2,6 +2,7 @@ import SwiftUI
 import JavaScriptCore
 import WidgetKit
 import ImageIO
+import Charts
 #if os(macOS)
 import AppKit
 #endif
@@ -1052,8 +1053,41 @@ private struct NativeInterfaceControl: View {
         case "spacer": Spacer(minLength: 0)
         case "image": NativeInterfacePackageImage(root: package.path, source: node.string("src"), label: node.string("accessibilityLabel"))
         case "icon": Image(systemName: node.string("systemName").isEmpty ? "questionmark.circle" : node.string("systemName"))
+        case "chartplot":
+            NativeInterfaceChart(node: node, package: package)
         case "progress": ProgressView(value: node.number("value", 0, min: 0, max: 1))
         default: Text("Unsupported interface component: \(node.tag)").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct NativeInterfaceChart: View {
+    let node: NativeInterfaceNode
+    let package: ScriptWidgetPackage
+    private struct Point: Identifiable {
+        let label: String
+        let value: Double
+        var id: String { label }
+    }
+    @ViewBuilder var body: some View {
+        let points = (node.props["data"] as? [[String: Any]] ?? []).compactMap { row -> Point? in
+            guard let label = row["label"] as? String, let number = row["value"] as? NSNumber else { return nil }
+            return Point(label: label, value: number.doubleValue)
+        }
+        if node.string("type") == "pie" {
+            if #available(iOS 17.0, macOS 14.0, *) {
+                Chart(points) { point in
+                    SectorMark(angle: .value("Value", point.value))
+                        .foregroundStyle(by: .value("Label", point.label))
+                }.frame(height: 240)
+            } else {
+                VStack(alignment: .leading) { ForEach(points) { point in Text("\(point.label): \(point.value)") } }
+            }
+        } else if let data = try? JSONSerialization.data(withJSONObject: node.props["data"] ?? []),
+                  let text = String(data: data, encoding: .utf8) {
+            let element = ScriptWidgetRuntimeElement(tagString: "chart", props: ["type": node.string("type"), "data": text], children: nil)
+            let context = ScriptWidgetElementContext(runtime: nil, debugMode: false, scriptName: package.name, scriptParameter: "", package: package)
+            ScriptWidgetElementTagChart.buildView(element, context).frame(height: 240)
         }
     }
 }

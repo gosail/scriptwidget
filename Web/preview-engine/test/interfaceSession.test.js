@@ -210,3 +210,13 @@ test("closed native modal removes child events and rejects multiple simultaneous
  let denied=false;try{render([e("dialog",{open:true},[]),e("sheet",{open:true},[])])}catch(e){denied=e.message.includes("modal_limit")}
  if(!denied)throw Error("multiple modals accepted");await s.close();
 });
+
+test("explicit native chart types validate signed values, unique labels and pie totals",()=>{
+ let frame;const s=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});const e=s.globals.$element.createElement;
+ s.globals.$render(e("chart",{type:"line",data:[{label:"A",value:-1},{label:"B",value:2}]},[]));
+ if(frame.tree.tag!=="chartplot"||frame.tree.props.data[0].value!==-1||frame.tree.children.length!==2)throw Error("native plot contract");
+ for(const props of [{type:"pie",data:[{label:"A",value:-1}]},{type:"pie",data:[{label:"A",value:0}]},{type:"line",data:[{label:"A",value:1},{label:"A",value:2}]},{type:"bar",data:[{label:"A",value:Infinity}]},{type:"unknown",data:[{label:"A",value:1}]}]){
+  let denied=false;try{s.globals.$render(e("chart",props,[]))}catch(e){denied=true}if(!denied)throw Error("invalid plot accepted");
+ }
+ let denied=false;try{s.globals.$render(e("chartplot",{type:"pie",data:[{label:"A",value:-1}]},[]))}catch(e){denied=true}if(!denied)throw Error("internal chart bypass");
+});

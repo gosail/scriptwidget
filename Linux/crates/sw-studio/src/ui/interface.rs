@@ -9,7 +9,7 @@ use gpui_kit::component::{checkbox::Checkbox, switch::Switch,
     slider::{Slider, SliderState, SliderEvent},
     date_picker::{DatePicker, DatePickerState, DatePickerEvent},
     time_field::{TimeField, TimeFieldState, TimeFieldEvent},
-    tab::{TabBar, Tab}};
+    tab::{TabBar, Tab}, chart::{LineChart,BarChart,PieChart}};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -574,6 +574,19 @@ impl NativeInterfaceView {
                     let (width,height) = shown.fitted(480.,320.);
                     img(shown.image.clone()).w(px(width)).h(px(height)).into_any_element()
                 } else { div().child("Image unavailable").into_any_element() }
+            }
+            "chartplot" => {
+                let points: Vec<(String,f64,usize)> = node.props.get("data").and_then(Value::as_array).into_iter().flatten().enumerate()
+                    .filter_map(|(index,row)|Some((row.get("label")?.as_str()?.to_owned(),row.get("value")?.as_f64()?,index))).collect();
+                let accent=cx.theme().primary;
+                let chart=match node.props.opt_string("type").as_str(){
+                    "line"=>LineChart::new(points).id(id).x(|p|p.0.clone()).y(|p|p.1).stroke(accent).linear().appear(false).into_any_element(),
+                    "bar"=>BarChart::new(points).id(id).band(|p|p.0.clone()).value(|p|p.1).fill(move |_,_,_,_|accent).value_axis(true).appear(false).into_any_element(),
+                    "pie"=>PieChart::new(points).id(id).value(|p|p.1 as f32).outer_radius(90.).label(|p|p.0.clone().into())
+                        .color(|p|gpui_kit::rgb([0x4f86c6,0x46a69c,0xd8974a,0xab6ec6,0xd06868,0x859249][p.2%6])).appear(false).into_any_element(),
+                    _=>div().into_any_element()
+                };
+                div().w_full().h(px(240.)).child(chart).into_any_element()
             }
             "progress" => {
                 let value = node.props.opt_f64("value");
