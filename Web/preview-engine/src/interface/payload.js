@@ -1,14 +1,23 @@
+// Shared exact UTF-8 budget, including JSON escaping and astral characters.
+// No TextEncoder dependency: this module runs in JavaScriptCore and QuickJS.
+export function boundedUTF8Length(text,limit,code="payload_limit"){
+  if(typeof text!=="string")throw Error("[interface:invalid_payload]");
+  let bytes=0;
+  for(const character of text){
+    const cp=character.codePointAt(0);
+    bytes+=cp<=0x7f?1:cp<=0x7ff?2:cp<=0xffff?3:4;
+    if(bytes>limit)throw Error("[interface:"+code+"]");
+  }
+  return bytes;
+}
+
 export function copyJSON(value) {
   let count=0, bytes=0;
   const seen=new Set();
   function charge(text){
     // Count UTF-8 bytes of the JSON representation without allocating a
     // second potentially huge byte array. Reject during traversal.
-    for(const character of text){
-      const code=character.codePointAt(0);
-      bytes+=code<=0x7f?1:code<=0x7ff?2:code<=0xffff?3:4;
-      if(bytes>512*1024)throw new Error("[interface:payload_limit]");
-    }
+    bytes+=boundedUTF8Length(text,512*1024-bytes);
   }
   function copy(v,depth) {
     if (++count>4096 || depth>24) throw new Error("[interface:payload_limit]");
@@ -43,6 +52,6 @@ export function copyJSON(value) {
     seen.delete(v);return out;
   }
   const result=copy(value,0);
-  if(JSON.stringify(result).length>512*1024)throw new Error("[interface:payload_limit]");
+  boundedUTF8Length(JSON.stringify(result),512*1024);
   return result;
 }
