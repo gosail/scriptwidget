@@ -13,6 +13,7 @@ import EventKit
     static func create(_ options: [String: Any]) -> ScriptWidgetRuntimePromise
     static func update(_ options: [String: Any]) -> ScriptWidgetRuntimePromise
     static func setCompleted(_ options: [String: Any]) -> ScriptWidgetRuntimePromise
+    static func delete(_ options: [String: Any]) -> ScriptWidgetRuntimePromise
 }
 
 struct ScriptWidgetRemindersQuery {
@@ -141,6 +142,12 @@ final class ScriptWidgetRemindersSystemProvider: ScriptWidgetRemindersProviding 
                 throw ScriptWidgetRemindersError.invalid("The reminder is unavailable in the selected list")
             }
             reminder = existing
+        }
+        if request.kind == .delete {
+            guard let id = request.id, !reminder.hasRecurrenceRules else { throw ScriptWidgetRemindersError.denied }
+            try beforeCommit()
+            try store.remove(reminder, commit: true)
+            return id
         }
         if let title = request.title { reminder.title = title }
         if let priority = request.priority { reminder.priority = priority }
@@ -315,6 +322,7 @@ enum ScriptWidgetRemindersCache {
     static func create(_ options: [String: Any]) -> ScriptWidgetRuntimePromise { mutate(.create, options) }
     static func update(_ options: [String: Any]) -> ScriptWidgetRuntimePromise { mutate(.update, options) }
     static func setCompleted(_ options: [String: Any]) -> ScriptWidgetRuntimePromise { mutate(.setCompleted, options) }
+    static func delete(_ options: [String: Any]) -> ScriptWidgetRuntimePromise { mutate(.delete, options) }
     private static func mutate(_ kind: ScriptWidgetReminderMutation.Kind, _ options: [String: Any]) -> ScriptWidgetRuntimePromise {
         let state = JSContext.current()?.scriptWidgetRunningState
         return ScriptWidgetRuntimePromise { resolve, reject in
@@ -329,7 +337,12 @@ enum ScriptWidgetRemindersCache {
             guard state.executionSession.registerDataQuery() else { reject.call(withArguments: ["[query_limit] Too many system data operations"]); return }
             queue.async {
                 do {
+                    let access = ScriptWidgetSystemAccessStore(container: snapshot.context.container, owner: snapshot.binding.ownerID, validate: { try snapshot.validateIdentity() })
+                    let deletionGrant = kind == .delete ? try access.load() : nil
                     func validate() throws {
+                        if let deletionGrant {
+                            guard deletionGrant.permissions.contains("remindersWrite"), try access.load() == deletionGrant else { throw ScriptWidgetRemindersError.denied }
+                        }
                         guard state.userActionLease == actionLease, ScriptWidgetReminderMutation.permitsAction(state), permitted(state),
                               state.package.readManifest()?.permissions.contains(.remindersWrite) == true,
                               status(state) == "authorized" else { throw ScriptWidgetRemindersError.denied }
@@ -487,7 +500,7 @@ struct RemindersAccessSheet: View {
 /// Validated native mutation input. Rendering environments cannot confer action
 /// authority. A request ID is reserved for durable duplicate-execution handling.
 struct ScriptWidgetReminderMutation {
-    enum Kind: String { case create, update, setCompleted }
+    enum Kind: String { case create, update, setCompleted, delete }
     let kind: Kind
     let requestID: String
     let listID: String
@@ -505,6 +518,7 @@ struct ScriptWidgetReminderMutation {
         case .create: fields = ["requestID", "listID", "title", "due", "priority"]
         case .update: fields = ["requestID", "listID", "id", "title", "due", "priority"]
         case .setCompleted: fields = ["requestID", "listID", "id", "completed"]
+        case .delete: fields = ["requestID", "listID", "id"]
         }
         guard Set(options.keys).isSubset(of: fields),
               let requestID = options["requestID"] as? String,
@@ -664,6 +678,7 @@ enum ScriptWidgetReminderMutationLedger {
                         guard try JSONEncoder().encode(completed).count <= maximumBytes else { throw Failure.full }
                         try save()
                         beganCommit = true
+                        try validate()
                     }
                 } catch {
                     if beganCommit { throw Failure.uncertain }

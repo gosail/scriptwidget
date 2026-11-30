@@ -392,6 +392,7 @@ class MutationLedger(private val file: PrivateFile, private val clock: SystemClo
                 if (reserved.toByteArray().size > MAXIMUM_BYTES) throw LedgerException(Failure.FULL)
                 if (!file.write(encode(entries, reserveLast = false))) throw LedgerException(Failure.UNCERTAIN)
                 began = true
+                validate()
             }
         } catch (error: Exception) {
             if (began) throw LedgerException(Failure.UNCERTAIN)

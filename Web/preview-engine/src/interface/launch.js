@@ -118,8 +118,8 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
       ...Object.fromEntries(writeNames.map(name=>[name,options=>request(name,options)]))
     });
   };
-  const $calendar=dataService("calendar",["calendars","events"],["create","update"]);
-  const $reminders=dataService("reminders",["lists","items"],["create","update","setCompleted"]);
+  const $calendar=dataService("calendar",["calendars","events"],["create","update","delete"]);
+  const $reminders=dataService("reminders",["lists","items"],["create","update","setCompleted","delete"]);
   const $photos=dataService("photos",["items"],[]);
   const $music=dataService("music",["current"],[]);
   const $location=dataService("location",["current","isAuthorizedForWidgetUpdates"],[]);

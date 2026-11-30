@@ -23,7 +23,7 @@ struct ScriptWidgetSystemAccessGrant: Codable, Equatable {
         let type: String
         let bytes: Int
     }
-    static let capabilities: Set<String> = ["notifications", "calendarWrite", "alarms", "documents", "contacts", "home", "maps", "weather"]
+    static let capabilities: Set<String> = ["notifications", "calendarWrite", "remindersWrite", "alarms", "documents", "contacts", "home", "maps", "weather"]
     var isValid: Bool {
         version == 1 && UUID(uuidString: generation)?.uuidString.lowercased() == generation &&
         Set(permissions).count == permissions.count && Set(permissions).isSubset(of: Self.capabilities) &&

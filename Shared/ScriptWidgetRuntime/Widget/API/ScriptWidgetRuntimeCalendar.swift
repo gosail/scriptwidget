@@ -14,6 +14,7 @@ import EventKit
     static func calendars() -> ScriptWidgetRuntimePromise
     static func create(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise
     static func update(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise
+    static func delete(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise
     static func events(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise
 }
 
@@ -413,6 +414,8 @@ struct ScriptWidgetCalendarProvider {
 
     static func create(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise { ScriptWidgetRuntimeCalendarWrites.mutate(options ?? [:], updating: false) }
     static func update(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise { ScriptWidgetRuntimeCalendarWrites.mutate(options ?? [:], updating: true) }
+    static func delete(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise { ScriptWidgetRuntimeCalendarWrites.mutate(options ?? [:], updating: false, deleting: true) }
+    static func invalidateCache(_ state: ScriptWidgetRunningState) { try? defaults(for: state).removeValue(forKey: cacheKey(state)) }
     static func events(_ options: [String: Any]?) -> ScriptWidgetRuntimePromise {
         do { return read(query: try ScriptWidgetCalendarQuery(options), error: nil) }
         catch { return read(query: nil, error: error.localizedDescription) }

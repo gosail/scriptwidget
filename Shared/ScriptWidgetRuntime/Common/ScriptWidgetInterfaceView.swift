@@ -429,6 +429,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                             "calendar.events": args => calendar.events(args),
                             "calendar.create": args => calendar.create(args),
                             "calendar.update": args => calendar.update(args),
+                            "calendar.delete": args => calendar.delete(args),
                             "calendar.requestAuthorization": args => {
                                 if (args !== null) throw Error("[interface:invalid_arguments]");
                                 if (calendar.authorizationStatus() !== "authorized") throw Error("[interface:authorization_required] Use the native interface access controls.");
@@ -440,6 +441,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                             "reminders.create": args => reminders.create(args),
                             "reminders.update": args => reminders.update(args),
                             "reminders.setCompleted": args => reminders.setCompleted(args),
+                            "reminders.delete": args => reminders.delete(args),
                             "reminders.requestAuthorization": args => {
                                 if (args !== null) throw Error("[interface:invalid_arguments]");
                                 if (reminders.authorizationStatus() !== "authorized") throw Error("[interface:authorization_required] Use the native interface access controls.");
@@ -486,7 +488,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 if (method.endsWith(".authorizationStatus") && args !== null) throw Error("[interface:invalid_arguments]");
                                 if ((["calendar.events","reminders.items","photos.items"].includes(method)) &&
                                     args !== null && (typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
-                                if (["calendar.create","calendar.update","reminders.create","reminders.update","reminders.setCompleted"].includes(method) &&
+                                if (["calendar.create","calendar.update","calendar.delete","reminders.create","reminders.update","reminders.setCompleted","reminders.delete"].includes(method) &&
                                     (!args || typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
                                 const value = await methods[method](args);
                                 if (authorize(method) !== token) throw Error("[interface:cancelled]");
@@ -601,11 +603,11 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
 #endif
             if manifest.permissions.contains(.calendar) {
                 methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events", "calendar.requestAuthorization"]
-                if manifest.permissions.contains(.calendarWrite) { methods += ["calendar.create", "calendar.update"] }
+                if manifest.permissions.contains(.calendarWrite) { methods += ["calendar.create", "calendar.update", "calendar.delete"] }
             }
             if manifest.permissions.contains(.reminders) {
                 methods += ["reminders.authorizationStatus", "reminders.lists", "reminders.items", "reminders.requestAuthorization"]
-                if manifest.permissions.contains(.remindersWrite) { methods += ["reminders.create", "reminders.update", "reminders.setCompleted"] }
+                if manifest.permissions.contains(.remindersWrite) { methods += ["reminders.create", "reminders.update", "reminders.setCompleted", "reminders.delete"] }
             }
         }
         return methods
@@ -614,7 +616,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     // Revalidate the live owner, manifest and foreground turn before invoking
     // an asynchronous service and again before its response enters the realm.
     // Writes require a native action lease; system prompts use native UI.
-    private static let actionMethods: Set<String> = ["calendar.create", "calendar.update", "calendar.requestAuthorization", "reminders.create", "reminders.update", "reminders.setCompleted", "reminders.requestAuthorization"]
+    private static let actionMethods: Set<String> = ["calendar.create", "calendar.update", "calendar.delete", "calendar.requestAuthorization", "reminders.create", "reminders.update", "reminders.setCompleted", "reminders.delete", "reminders.requestAuthorization"]
     private func authorizationToken(for method: String) -> String {
         guard methods.contains(method), (try? validateOwner()) != nil else { return "" }
         lock.lock(); defer { lock.unlock() }

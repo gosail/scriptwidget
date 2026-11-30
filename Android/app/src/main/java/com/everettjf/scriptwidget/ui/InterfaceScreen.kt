@@ -96,7 +96,7 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
             (if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "calendar")) setOf("calendar.authorizationStatus", "calendar.requestAuthorization", "calendar.calendars", "calendar.events") +
-                (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update") else emptySet()) else emptySet()) +
+                (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update", "calendar.delete") else emptySet()) else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "photos")) setOf("photos.authorizationStatus", "photos.items") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "music")) setOf("music.authorizationStatus", "music.current") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "location")) setOf("location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates") else emptySet())
@@ -164,7 +164,7 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         result.whenComplete { _, _ -> if (result.isCancelled) request.session.finished = true }
         try {
             check(!request.session.finished && source.isCurrent() && method in api.methods) { "[interface:bridge_denied]" }
-            if (method in setOf("calendar.create", "calendar.update", "calendar.requestAuthorization")) {
+            if (method in setOf("calendar.create", "calendar.update", "calendar.delete", "calendar.requestAuthorization")) {
                 check(currentActionLease() != null) { "[interface:user_action_required]" }
             }
             if (method in setOf("calendar.authorizationStatus", "calendar.calendars", "calendar.requestAuthorization")) {

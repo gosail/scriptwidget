@@ -154,3 +154,5 @@ test("sensitive native operations require an active click or submit, not startup
   await s.pause();await s.resume();if(calls.length!==3)throw Error("resume forwarded mutation");
   await s.close();
 });
+
+test("calendar and reminder deletion require live native user action",async()=>{let frame;const calls=[];const s=createInterfaceSession({methods:["calendar.delete","reminders.delete"],publish:f=>frame=f,invoke:async(m,args)=>{calls.push([m,args]);return true}});const {$ui,$render,$element}=s.globals;for(const m of ["calendar.delete","reminders.delete"]){let denied=false;try{await $ui.request(m,{id:"x"})}catch(e){denied=e.message.includes("user_action_required")}if(!denied)throw Error("startup delete allowed")} $render($element.createElement("button",{onClick:async()=>{await $ui.request("calendar.delete",{id:"x"});await $ui.request("reminders.delete",{id:"y"})}},[]));if(!await s.dispatch({revision:frame.revision,id:frame.tree.events.onClick,kind:"onClick"})||calls.length!==2)throw Error("native delete failed");await s.close();});

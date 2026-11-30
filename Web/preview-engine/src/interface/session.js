@@ -14,7 +14,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
   // Sensitive system operations require a real, currently dispatched native
   // activation, even if a method happens to be in the package capability set.
   // The native host independently enforces the same boundary.
-  const actionMethods=new Set(["calendar.create","calendar.update","calendar.requestAuthorization","reminders.create","reminders.update","reminders.setCompleted","reminders.requestAuthorization"]);
+  const actionMethods=new Set(["calendar.create","calendar.update","calendar.delete","calendar.requestAuthorization","reminders.create","reminders.update","reminders.setCompleted","reminders.delete","reminders.requestAuthorization"]);
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];

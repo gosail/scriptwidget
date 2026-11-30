@@ -98,7 +98,8 @@ struct ScriptWidgetSystemAccessView: View {
                         #endif
                     }
                 }
-                if declared("calendarWrite") { Section("Calendar Writes") { Text("Authorize Calendar and select calendars in app Settings. This API creates single events and updates only events this installation created. Recurring-event edits and deletion are not exposed.") } }
+                if declared("calendarWrite") { Section("Calendar Writes") { Text("Authorize Calendar and select calendars in app Settings. This API creates single events and updates only events this installation created. Deletion is limited to events this installation created; recurring events cannot be edited or deleted.") } }
+                if declared("remindersWrite") { Section("Reminder Deletion") { Text("Explicitly grant Reminder deletion for this widget. It may delete single nonrecurring reminders in selected lists through user actions, including reminders created outside this widget.") } }
                 if declared("maps") || declared("weather") { Section("Network Services") { Text("Map requests send the supplied place or coordinate to Apple Maps. Weather sends rounded coordinates to MET Norway and also requires network permission for api.met.no. No current device location is read automatically.") } }
                 if !message.isEmpty { Section { Text(message).accessibilityIdentifier("system-access-message") } }
             }
@@ -135,7 +136,7 @@ struct ScriptWidgetSystemAccessView: View {
         #endif
     }
     private static func label(_ name: String) -> String {
-        ["notifications":"Schedule local notifications", "calendarWrite":"Create and update this widget’s events", "maps":"Look up places and generate maps", "weather":"Fetch weather for supplied coordinates", "alarms":"Schedule alarms and timers", "documents":"Read imported JSON and CSV copies", "contacts":"Read selected contacts", "home":"Read and control selected Home items"][name] ?? name
+        ["notifications":"Schedule local notifications", "calendarWrite":"Create, update and delete this widget’s events", "remindersWrite":"Delete reminders in selected lists", "maps":"Look up places and generate maps", "weather":"Fetch weather for supplied coordinates", "alarms":"Schedule alarms and timers", "documents":"Read imported JSON and CSV copies", "contacts":"Read selected contacts", "home":"Read and control selected Home items"][name] ?? name
     }
     private func declared(_ name: String) -> Bool { package.readManifest()?.permissions.contains(where: { $0.rawValue == name }) == true }
     private func selection(_ path: WritableKeyPath<ScriptWidgetSystemAccessGrant, [String]>, id: String) -> Binding<Bool> {
