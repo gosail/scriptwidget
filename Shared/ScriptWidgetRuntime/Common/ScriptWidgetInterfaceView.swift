@@ -68,6 +68,17 @@ struct NativeInterfaceNode: Identifiable {
     let children: [NativeInterfaceNode]
     let literal: String?
     var text: String { literal ?? children.map(\.text).joined() }
+
+    /// The shared runtime allows one modal per frame. Preserve inherited
+    /// disabled state when the dialog is presented outside its layout parent.
+    static func dialog(in nodes: [NativeInterfaceNode], enabled: Bool = true) -> (node: NativeInterfaceNode, enabled: Bool)? {
+        for node in nodes {
+            let active = enabled && node.props["disabled"] as? Bool != true
+            if node.tag == "dialog" { return (node, active) }
+            if let found = dialog(in: node.children, enabled: active) { return found }
+        }
+        return nil
+    }
     func string(_ name: String) -> String {
         if let value = props[name] as? String { return value }
         if let value = props[name] as? NSNumber { return value.stringValue }
@@ -972,6 +983,19 @@ private struct NativeInterfaceControl: View {
     private func children() -> some View {
         ForEach(node.children) { child in NativeInterfaceControl(node: child, package: package, model: model) }
     }
+    private var modalBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(node.string("title")).font(.headline)
+                Spacer()
+                if node.events["onChange"] != nil {
+                    Button("Close") { model.send(node, "onChange", false) }
+                }
+            }
+            ScrollView { VStack(alignment: .leading, spacing: 8) { children() }.frame(maxWidth: .infinity, alignment: .leading) }
+        }.padding()
+    }
+
     @ViewBuilder private var content: some View {
         switch node.tag {
         case "vstack", "form": VStack(alignment: .leading, spacing: CGFloat(node.number("spacing", 0, min: 0, max: 128))) { children() }
@@ -1046,19 +1070,23 @@ private struct NativeInterfaceControl: View {
                     ForEach(choices) { option in Text(option.text).tag(option.string("value")).disabled(option.props["disabled"] as? Bool == true) }
                 }.disabled(!canSelect)
             }
-        case "dialog", "sheet":
+        case "dialog":
+            // The root presents this content in a centered, isolated native
+            // panel; never attach a second sheet to its original parent.
+            modalBody
+        case "sheet":
             Color.clear.frame(width: 0, height: 0)
                 .sheet(isPresented: Binding(get: { true }, set: { presented in
                     if !presented { model.send(node, "onChange", false) }
                 })) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text(node.string("title")).font(.headline)
-                            Spacer()
-                            if node.events["onChange"] != nil { Button("Close") { model.send(node, "onChange", false) } }
-                        }
-                        ScrollView { VStack(alignment: .leading, spacing: 8) { children() } }
-                    }.padding().interactiveDismissDisabled(true)
+                    modalBody
+#if os(iOS)
+                        .presentationDetents([.medium, .large])
+#endif
+#if os(macOS)
+                        .frame(minWidth: 360, idealWidth: 520, minHeight: 240, idealHeight: 480)
+#endif
+                        .interactiveDismissDisabled(true)
                 }
         case "divider": Divider()
         case "spacer": Spacer(minLength: 0)
@@ -1158,11 +1186,16 @@ struct ScriptWidgetInterfaceView: View {
     private var hasAccessControls: Bool { draft == nil && (hasDataAccess || ScriptWidgetSystemAccessView.supports(package)) }
     private var managingAccess: Bool { showingAccess || showingPackageAccess }
 
+    private var activeDialog: (node: NativeInterfaceNode, enabled: Bool)? {
+        guard model.ready, model.failure == nil, let frame = model.frame else { return nil }
+        return NativeInterfaceNode.dialog(in: frame.nodes)
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
                 if draft != nil { HStack { Text("Isolated draft preview — simulated data and temporary storage").font(.caption); Spacer(); Button("Close", action: close) }.padding(8) }
-                if hasAccessControls {
+                if hasAccessControls && activeDialog == nil {
                     HStack {
                         Spacer()
                         if hasDataAccess {
@@ -1181,10 +1214,24 @@ struct ScriptWidgetInterfaceView: View {
                         Button("Restart", action: load)
                     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let frame = model.frame, model.ready {
-                    VStack {
-                        ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, package: draft == nil ? package : ScriptWidgetPackage.unavailable(), model: model) }
-                        if let notice = model.notice { Text(notice).font(.caption) }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if let dialog = activeDialog {
+                        // Mount only the modal subtree: no background text
+                        // fields, focus targets, or accessibility actions.
+                        ZStack {
+                            Color.primary.opacity(0.12).ignoresSafeArea()
+                            NativeInterfaceControl(node: dialog.node, package: draft == nil ? package : ScriptWidgetPackage.unavailable(), model: model)
+                                .disabled(!dialog.enabled)
+                                .frame(maxWidth: 520, maxHeight: 480)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                                .padding(24)
+                                .accessibilityAddTraits(.isModal)
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack {
+                            ForEach(frame.nodes) { node in NativeInterfaceControl(node: node, package: draft == nil ? package : ScriptWidgetPackage.unavailable(), model: model) }
+                            if let notice = model.notice { Text(notice).font(.caption) }
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else {
                     ProgressView("Opening interface…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
