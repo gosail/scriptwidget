@@ -2,11 +2,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
+use futures::StreamExt as _;
+use super::interface_lifecycle;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
-use gpui_kit::{AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size};
+use gpui_kit::{AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size};
 use serde_json::{Value, json};
 use sw_core::{InterfaceFrame, InterfaceNode, InterfaceTurn};
 use sw_core::json::ObjectExt;
@@ -51,8 +53,10 @@ struct NativeInterfaceView {
     completed: u64,
     busy: bool,
     window_active: bool,
+    system_blocked: bool,
     paused: bool,
     _activation: Subscription,
+    _system_events: Task<()>,
     updating: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -63,11 +67,17 @@ impl NativeInterfaceView {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.activation_changed(window.is_window_active(), window, cx);
         });
+        let (system_blocked, mut changes) = interface_lifecycle::subscribe();
+        let system_events = cx.spawn_in(window, async move |this, cx| {
+            while let Some(change) = changes.next().await {
+                if this.update_in(cx, |this, window, cx| this.system_changed(change, window, cx)).is_err() { break; }
+            }
+        });
         let mut view = Self { studio, installation, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
             fields: HashMap::new(), waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
-            busy: false, window_active: window.is_window_active(), paused: false,
-            _activation: activation, updating: false, error: None, notice: None };
-        if view.window_active { view.restart(window, cx); }
+            busy: false, window_active: window.is_window_active(), system_blocked, paused: false,
+            _activation: activation, _system_events: system_events, updating: false, error: None, notice: None };
+        if view.can_run() { view.restart(window, cx); }
         view
     }
     fn stop(&mut self) {
@@ -79,6 +89,17 @@ impl NativeInterfaceView {
     }
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         self.stop(); self.error = Some(message); cx.notify();
+    }
+    fn can_run(&self) -> bool { self.window_active && !self.system_blocked }
+    fn system_changed(&mut self, change: interface_lifecycle::Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.system_blocked = change.blocked;
+        // A sleep/lock or clock reset invalidates the lease before this UI
+        // callback arrives. No old realm may be resumed after that boundary.
+        if change.blocked || change.reset || (self.session.is_some() && !self.alive.load(Ordering::Acquire)) {
+            self.stop();
+        }
+        self.reconcile_activity(window, cx);
+        cx.notify();
     }
     fn activation_changed(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_active == active { return; }
@@ -96,7 +117,7 @@ impl NativeInterfaceView {
     }
     fn reconcile_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.error.is_some() { return; }
-        if self.window_active {
+        if self.can_run() {
             if self.session.is_none() { self.restart(window, cx); }
             else if self.paused { self.transition(true, window, cx); }
             else { self.pump(window, cx); }
@@ -127,9 +148,10 @@ impl NativeInterfaceView {
     }
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(); self.error = None; self.notice = None;
-        if !self.window_active { cx.notify(); return; }
-        self.busy = true;
+        if !self.can_run() { cx.notify(); return; }
         self.alive = Arc::new(AtomicBool::new(true));
+        if !interface_lifecycle::register(&self.alive) { cx.notify(); return; }
+        self.busy = true;
         let alive = self.alive.clone();
         let studio = self.studio.clone();
         let installation = self.installation.clone();
@@ -224,7 +246,7 @@ impl NativeInterfaceView {
         find(&self.frame.as_ref()?.nodes, identity, true)
     }
     fn send(&mut self, identity: &str, kind: &str, value: Value, input: bool, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        if !self.window_active || self.paused || !self.alive.load(Ordering::Acquire) || self.session.is_none() || self.error.is_some() { return 0; }
+        if !self.can_run() || self.paused || !self.alive.load(Ordering::Acquire) || self.session.is_none() || self.error.is_some() { return 0; }
         let Some(id) = self.node(identity).and_then(|node| node.handler(kind)).map(str::to_owned) else { return 0; };
         let revision = self.frame.as_ref().map(|frame| frame.revision).unwrap_or_default();
         let sequence = if input { self.sequence += 1; self.sequence } else { 0 };
@@ -240,7 +262,7 @@ impl NativeInterfaceView {
         sequence
     }
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.window_active || self.paused || !self.alive.load(Ordering::Acquire) { return; }
+        if self.busy || !self.can_run() || self.paused || !self.alive.load(Ordering::Acquire) { return; }
         let Some(executor) = self.session.as_ref().map(|session| session.executor.clone()) else { return; };
         let Some(event) = self.waiting.pop_front() else { return; };
         let generation = self.generation;
@@ -326,10 +348,10 @@ impl Render for NativeInterfaceView {
                 .child(Button::new("interface-close").label("Back to Widgets").outline().on_click(cx.listener(|this, _, window, _| { this.stop(); window.remove_window(); })))
                 .into_any_element()
         } else if let Some(frame) = &self.frame {
-            v_flex().gap_2().children(self.render_nodes(&frame.nodes, self.window_active && !self.paused && self.alive.load(Ordering::Acquire), cx))
+            v_flex().gap_2().children(self.render_nodes(&frame.nodes, self.can_run() && !self.paused && self.alive.load(Ordering::Acquire), cx))
                 .children(self.notice.as_ref().map(|notice| div().text_color(cx.theme().muted_foreground).child(SharedString::from(notice.clone()))))
                 .into_any_element()
-        } else { div().child(if self.window_active { "Opening interface…" } else { "Interface suspended" }).into_any_element() };
+        } else { div().child(if self.can_run() { "Opening interface…" } else { "Interface suspended" }).into_any_element() };
         div().id("native-interface").size_full().bg(cx.theme().background).overflow_y_scrollbar().child(v_flex().p_3().child(content))
     }
 }

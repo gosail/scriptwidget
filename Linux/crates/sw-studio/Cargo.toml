@@ -16,7 +16,7 @@ publish.workspace = true
 # the strings), so `cargo test --workspace` stays quick and works on a Mac
 # and in CI.
 [features]
-ui = ["dep:gpui-kit", "dep:lsp-types", "dep:futures", "dep:image", "dep:smallvec"]
+ui = ["dep:gpui-kit", "dep:lsp-types", "dep:futures", "dep:image", "dep:smallvec", "dep:sw-host"]
 
 [[bin]]
 name = "scriptwidget-studio"
@@ -26,6 +26,7 @@ required-features = ["ui"]
 [dependencies]
 sw-core.workspace = true
 sw-render.workspace = true
+sw-host = { workspace = true, optional = true }
 serde_json.workspace = true
 libc.workspace = true
 getrandom.workspace = true
