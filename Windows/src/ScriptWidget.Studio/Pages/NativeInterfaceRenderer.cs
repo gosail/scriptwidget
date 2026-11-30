@@ -3,6 +3,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 using ScriptWidget.Core;
 using ScriptWidget.Core.Runtime;
 
@@ -19,6 +22,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public Panel? Children;
         public List<Record> Records = [];
         public int Pending;
+        public string? ImagePath;
+        public int ImageVersion;
         public bool Mounted = true, Updating;
         public string Handler => Node.Handler("onInput").Length > 0 ? "onInput" : "onChange";
     }
@@ -26,10 +31,11 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     private InterfaceFrame? frame;
     private int completed;
     private bool active;
+    public Func<string, byte[]?>? ReadImage { get; set; }
     public void Clear()
     {
         foreach (var record in records) Unmount(record);
-        records.Clear(); root.Children.Clear(); frame = null; completed = 0;
+        records.Clear(); root.Children.Clear(); frame = null; completed = 0; ReadImage = null;
     }
     public void Apply(InterfaceFrame next, int completedSequence, bool enabled)
     {
@@ -44,7 +50,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     }
     private static void Unmount(Record record)
     {
-        record.Mounted = false;
+        record.Mounted = false; record.ImageVersion++;
+        if (record.View is Image image) image.Source = null;
         foreach (var child in record.Records) Unmount(child);
     }
     private List<Record> Reconcile(Panel panel, List<Record> old, IReadOnlyList<InterfaceNode> nodes, bool enabled)
@@ -98,6 +105,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case "checkbox": view = new CheckBox(); break;
             case "slider": view = new Slider(); break;
             case "select": view = new ComboBox(); break;
+            case "image": view = new Image { MaxWidth = 480, MaxHeight = 320, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }; break;
             case "datepicker": view = new CalendarDatePicker(); break;
             case "timepicker": view = new TimePicker(); break;
             case "progress": view = new ProgressBar(); break;
@@ -152,6 +160,33 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         return record;
     }
+    private async Task LoadImageAsync(Record record, Image image, string path, int version, Func<string, byte[]?> reader)
+    {
+        try
+        {
+            var bytes = await Task.Run(() => reader(path));
+            if (bytes is null || bytes.Length > 2 * 1024 * 1024 || !record.Mounted || record.ImageVersion != version) return;
+            using var stream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(stream)) {
+                writer.WriteBytes(bytes); await writer.StoreAsync(); writer.DetachStream();
+            }
+            stream.Seek(0);
+            var decoder = await BitmapDecoder.CreateAsync(stream);
+            if (decoder.DecoderInformation.CodecId != BitmapDecoder.PngDecoderId && decoder.DecoderInformation.CodecId != BitmapDecoder.JpegDecoderId) return;
+            if (decoder.FrameCount != 1 || decoder.PixelWidth is < 1 or > 4096 || decoder.PixelHeight is < 1 or > 4096) return;
+            var ratio = Math.Min(1.0, 1024.0 / Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+            var transform = new BitmapTransform {
+                ScaledWidth = Math.Max(1u, (uint)(decoder.PixelWidth * ratio)),
+                ScaledHeight = Math.Max(1u, (uint)(decoder.PixelHeight * ratio))
+            };
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+            if (!record.Mounted || record.ImageVersion != version) return;
+            var source = new SoftwareBitmapSource();
+            await source.SetBitmapAsync(bitmap);
+            if (record.Mounted && record.ImageVersion == version) image.Source = source;
+        }
+        catch (Exception) { /* An unreadable image must not take down the interface. */ }
+    }
     private static bool TryDate(InterfaceNode node, out DateTimeOffset value) => DateTimeOffset.TryParse(node.Props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out value);
     private static double Number(JsonObject props, string key, double fallback, double min, double max)
     {
@@ -200,7 +235,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             {
                 case TextBlock text:
                     text.Text = node.Tag is "text" or "#text" or "label" or "date" ? node.Text : "Unsupported interface component: " + node.Tag;
-                    if (node.Tag == "date" && DateTimeOffset.TryParse(props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date)) text.Text = date.ToLocalTime().ToString("d");
+                    if (node.Tag == "date" && DateTimeOffset.TryParse(props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var displayDate)) text.Text = displayDate.ToLocalTime().ToString("d");
                     text.FontSize = props.OptString("font") switch { "title" => 24, "headline" => 18, "caption" => 12, _ => 14 };
                     text.FontWeight = props.OptString("fontWeight") == "bold" ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.Normal;
                     break;
@@ -235,6 +270,15 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                         foreach (var option in options) combo.Items.Add(new ComboBoxItem { Content = option.Label, Tag = option.Value });
                     }
                     if (record.Pending == 0) combo.SelectedIndex = Array.FindIndex(options, option => option.Value == props.OptString("value"));
+                    break;
+                case Image image:
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(image, props.OptString("accessibilityLabel"));
+                    var imagePath = props.OptString("src");
+                    if (record.ImagePath != imagePath) {
+                        record.ImagePath = imagePath; image.Source = null;
+                        var version = ++record.ImageVersion;
+                        if (ReadImage is { } reader) _ = LoadImageAsync(record, image, imagePath, version, reader);
+                    }
                     break;
                 case CalendarDatePicker date:
                     date.Header = props.OptString("title");

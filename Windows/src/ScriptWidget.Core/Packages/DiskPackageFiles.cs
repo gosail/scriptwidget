@@ -54,6 +54,14 @@ public sealed partial class DiskPackageFiles(string root) : IPackageFiles
     /// <summary>Bytes of a file, or null when it is missing, refused, or larger than 16 MiB.</summary>
     public byte[]? ReadBytes(string path) => ReadBytes(path, PackageLimits.MaxBinaryReadBytes);
 
+    /// <summary>Bounded package-local image data. No arbitrary paths or remote URLs.</summary>
+    public byte[]? ReadInterfaceImage(string path)
+    {
+        if (path.Length > 1024 || path.Contains(':') || path.Split('/').Any(part => part.Equals("__compiled", StringComparison.OrdinalIgnoreCase)) ||
+            Path.GetExtension(path).ToLowerInvariant() is not (".png" or ".jpg" or ".jpeg")) return null;
+        return ReadBytes(path, 2 * 1024 * 1024);
+    }
+
     /// <summary><see cref="ReadBytes(string)"/> with an explicit bound, for callers with their own limit (manifest, export).</summary>
     internal byte[]? ReadBytes(string path, long maximumBytes) => Resolve(path) is { } file ? SafeFiles.ReadBounded(file, maximumBytes) : null;
 

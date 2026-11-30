@@ -76,6 +76,17 @@ public sealed class DiskPackageFilesTests : IDisposable
     }
 
     [Fact]
+    public void InterfaceImagesRejectAliasesTraversalAndOversizedData()
+    {
+        Assert.NotNull(files.ReadInterfaceImage("image/logo.png"));
+        Write("image/large.jpg", Filled(2 * 1024 * 1024 + 1, 'x'));
+        Write("image/raw.gif", "GIF");
+        Write("__compiled/internal.png", "PNG");
+        foreach (var path in new[] { "image/large.jpg", "image/raw.gif", "__compiled/internal.png", "image/../image/logo.png", "https://example.com/a.png", "../outside/a.png" })
+            Assert.Null(files.ReadInterfaceImage(path));
+    }
+
+    [Fact]
     public void RejectsPathsThatAreNotNormalizedPackageRelativePaths()
     {
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(root)!, "sibling.js"), "sibling");

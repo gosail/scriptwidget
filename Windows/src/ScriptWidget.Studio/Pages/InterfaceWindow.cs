@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using ScriptWidget.Core;
 using ScriptWidget.Core.Api;
 using ScriptWidget.Core.Hosting;
+using ScriptWidget.Core.Packages;
 using ScriptWidget.Core.Runtime;
 using ScriptWidget.Studio.Services;
 
@@ -243,6 +244,7 @@ public sealed class InterfaceWindow : Window
             var data = await CaptureAsync(token);
             if (closed || epoch != generation || !active) return;
             Title = data.Item.DisplayName;
+            renderer.ReadImage = path => !token.IsCancellationRequested && data.IsCurrent() && data.Item.Files is DiskPackageFiles files ? files.ReadInterfaceImage(path) : null;
             var adapter = rpc = new NativeRpc(data);
             var current = executor = new NativeInterfaceExecutor(data.Scripts, data.IsCurrent, adapter);
             var result = await current.Start(data.Prepared);
