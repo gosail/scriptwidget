@@ -199,6 +199,42 @@ impl PackageCompiler {
         PreparedPackage::from_json(&prepared)
     }
 
+    /// Prepare an explicitly enabled app.jsx using the existing compiler thread.
+    /// The result contains data only; it grants no native authority.
+    pub fn prepare_interface(&self, files: &dyn PackageFiles) -> Result<Object, RuntimeError> {
+        let paths = files.paths();
+        if paths.len() > 4096 {
+            return Err(RuntimeError::new("resourceLimit", "Too many interface files"));
+        }
+        let mut text = Object::new();
+        let mut binaries = Vec::new();
+        let mut total = 0usize;
+        for path in paths {
+            if path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) {
+                continue;
+            }
+            match is_text_file(&path).then(|| files.read_text(&path)).flatten() {
+                Some(content) => {
+                    total = total.saturating_add(content.len());
+                    if content.len() > 2 * 1024 * 1024 || total > 8 * 1024 * 1024 {
+                        return Err(RuntimeError::new("resourceLimit", "Interface files exceed the resource budget"));
+                    }
+                    text.insert(path, Value::String(content));
+                }
+                None => binaries.push(Value::String(path)),
+            }
+        }
+        let result = self.object("__swPrepareInterface", vec![stringify(&json!({"files":text,"binaries":binaries}))])?;
+        if !result.opt_bool("ok", false) {
+            let error = result.opt_object("error");
+            return Err(RuntimeError {
+                kind: error.and_then(|e| e.opt_string_or_none("kind")).unwrap_or_else(|| "internalError".into()),
+                message: error.and_then(|e| e.opt_string_or_none("message")).unwrap_or_else(|| "Interface could not be prepared".into()),
+            });
+        }
+        Ok(result)
+    }
+
     /// Returns {ok, manifest?, error?, issues[]} from the shared manifest validator.
     pub fn validate_manifest(&self, manifest_text: &str, paths: &[String]) -> Result<Object, RuntimeError> {
         let paths_text = stringify(&Value::Array(paths.iter().cloned().map(Value::String).collect()));
