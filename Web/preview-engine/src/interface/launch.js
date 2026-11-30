@@ -11,18 +11,24 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   let count=0, launchError=null;
   const session=createInterfaceSession({route,invoke,methods,onError,publish:frame=>{publish(frame);count++}});
   const loaded=new Set(), loading=new Set();
+  // Apply the same path policy to imports and snapshot resources, even when
+  // the native compiler supplied the prepared data instead of prepareInterface.
+  const publicPath=path=>path!==null&&!path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase()));
+  const modules=Object.create(null);
+  for(const [path,module] of Object.entries(prepared.imports??{})){
+    if(normalizePackagePath(path)===path&&publicPath(path)&&/\.(jsx?|mjs)$/i.test(path)&&path.toLowerCase()!=="app.jsx"&&module?.ok===true&&typeof module.code==="string")modules[path]=module.code;
+  }
   const $import=relative=>{
     const path=normalizePackagePath(relative);
-    const module=path===null?null:prepared.imports?.[path];
-    if(path===null||!module?.ok||typeof evaluateImport!=="function")return false;
+    if(!publicPath(path)||!Object.hasOwn(modules,path)||typeof evaluateImport!=="function")return false;
     if(loaded.has(path))return true;
     if(loading.has(path))throw Error("[interface:cyclic_import]");
     loading.add(path);
-    try{evaluateImport(module.code);loaded.add(path);return true}finally{loading.delete(path)}
+    try{evaluateImport(modules[path]);loaded.add(path);return true}finally{loading.delete(path)}
   };
   const localFiles=Object.create(null);
   for(const [path,value] of Object.entries(prepared.fileSnapshot??{})){
-    if(typeof value==="string"&&normalizePackagePath(path)===path&&!path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))localFiles[path]=value;
+    if(typeof value==="string"&&normalizePackagePath(path)===path&&publicPath(path))localFiles[path]=value;
   }
   const readFile=path=>{const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)?localFiles[name]:""};
   const $file=Object.freeze({

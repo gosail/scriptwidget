@@ -84,3 +84,37 @@ test("busy native driver refuses suspension and rejects oversized JSON before ex
   release?.('{"ok":true,"value":"late"}');await Promise.resolve();
   if(frames.length!==1)throw Error("late frame");
 });
+
+test("native launch snapshots public compiled modules and rejects internal paths",async()=>{
+  const calls=[];
+  const imports=Object.assign(Object.create({"inherited.js":{ok:true,code:"inherited"}}),{
+    "lib/shared.jsx":{ok:true,code:"shared"},
+    ".private/secret.js":{ok:true,code:"secret"},
+    "__compiled/cache.js":{ok:true,code:"cache"},
+    "app.jsx":{ok:true,code:"entry"},
+    "lib/data.json":{ok:true,code:"data"},
+    "broken.js":{ok:true,code:42},
+    "lib/../alias.js":{ok:true,code:"alias"}
+  });
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:"",imports,fileSnapshot:{"public.txt":"visible",".private/secret.js":"hidden","__BUILD/cache.js":"hidden"}};
+  const {session,ready}=beginInterface({prepared,evaluate:(_code,g)=>{
+    imports["lib/shared.jsx"].code="mutated";
+    if(!g.$import("lib/shared.jsx")||!g.$import("./lib/shared.jsx"))throw Error("valid module rejected");
+    for(const path of ["inherited.js",".private/secret.js","__compiled/cache.js","app.jsx","lib/data.json","broken.js","alias.js","../lib/shared.jsx"]){
+      if(g.$import(path))throw Error("invalid import accepted: "+path);
+    }
+    if(g.$file.read("public.txt")!=="visible"||g.$file.exists(".private/secret.js")||g.$file.exists("__BUILD/cache.js"))throw Error("snapshot exposure");
+    g.$render("ready");
+  },evaluateImport:code=>calls.push(code),publish:()=>{},invoke:async()=>null});
+  await ready;
+  if(calls.join(",")!=="shared")throw Error("module cache or snapshot invalid");
+  await session.close();
+});
+test("native import detects cycles and does not cache failed evaluations",async()=>{
+  let globals,attempts=0;
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:"",imports:{"lib.js":{ok:true,code:"lib"}}},
+    evaluate:(_code,g)=>{globals=g;let failed=false;try{g.$import("lib.js")}catch(e){failed=e.message.includes("cyclic_import")}
+      if(!failed||!g.$import("lib.js")||!g.$import("lib.js"))throw Error("cycle recovery failed");g.$render("ready")},
+    evaluateImport:()=>{if(++attempts===1)globals.$import("lib.js")},publish:()=>{},invoke:async()=>null});
+  await ready;if(attempts!==2)throw Error("failed import cached or duplicate execution");await session.close();
+});
