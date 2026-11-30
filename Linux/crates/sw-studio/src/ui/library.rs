@@ -63,6 +63,13 @@ impl StudioWindow {
         let theme = cx.theme();
         let (muted, border, secondary, danger) = (theme.muted_foreground, theme.border, theme.secondary, theme.danger);
         let name = card.name.clone();
+        let installation = card.installation.clone();
+        let has_interface = card.has_interface;
+        let open_interface = cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| {
+            if let Err(error) = super::interface::open(this.studio.clone(), installation.clone(), cx) {
+                this.notify_error(error, window, cx);
+            }
+        });
         let detail = if card.readable { card.description.clone() } else { t("library.unreadable") };
         let (for_add, for_edit, for_export, for_remove) = (name.clone(), name.clone(), name.clone(), name);
         let add = cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| this.add_to_desktop(for_add.clone(), None, window, cx));
@@ -85,6 +92,7 @@ impl StudioWindow {
                     .gap_2()
                     .child(Button::new(("card-add", index)).label(t("action.addToDesktop")).small().primary().disabled(!card.readable).on_click(add))
                     .child(Button::new(("card-edit", index)).label(t("action.edit")).small().outline().disabled(!card.readable).on_click(edit))
+                    .when(has_interface, |row| row.child(Button::new(("card-interface", index)).label("Open").small().outline().on_click(open_interface)))
                     .child(div().flex_1())
                     .child(
                         Button::new(("card-export", index))
