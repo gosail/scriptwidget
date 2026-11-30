@@ -98,6 +98,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case "checkbox": view = new CheckBox(); break;
             case "slider": view = new Slider(); break;
             case "select": view = new ComboBox(); break;
+            case "datepicker": view = new CalendarDatePicker(); break;
+            case "timepicker": view = new TimePicker(); break;
             case "progress": view = new ProgressBar(); break;
             case "divider": view = new Border { Height = 1, Opacity = .35, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray) }; break;
             case "spacer": view = new Border { MinHeight = 8, MinWidth = 8 }; break;
@@ -126,6 +128,20 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                 check.Unchecked += (_, _) => Send(record, record.Node.Handler("onChange").Length > 0 ? "onChange" : "onInput", JsonValue.Create(false), true);
                 break;
             case Slider slider: slider.ValueChanged += (_, args) => Send(record, record.Handler, JsonValue.Create(args.NewValue), true); break;
+            case CalendarDatePicker date:
+                date.DateChanged += (_, args) => {
+                    if (args.NewDate is { } selected && TryDate(record.Node, out var original)) {
+                        var local = DateTime.SpecifyKind(selected.Date + original.LocalDateTime.TimeOfDay, DateTimeKind.Local);
+                        Send(record, "onChange", JsonValue.Create(new DateTimeOffset(local).ToString("O")), true);
+                    }
+                }; break;
+            case TimePicker time:
+                time.SelectedTimeChanged += (_, args) => {
+                    if (args.NewTime is { } selected && TryDate(record.Node, out var original)) {
+                        var local = DateTime.SpecifyKind(original.LocalDateTime.Date + selected, DateTimeKind.Local);
+                        Send(record, "onChange", JsonValue.Create(new DateTimeOffset(local).ToString("O")), true);
+                    }
+                }; break;
             case ComboBox combo:
                 combo.SelectionChanged += (_, _) =>
                 {
@@ -136,6 +152,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         return record;
     }
+    private static bool TryDate(InterfaceNode node, out DateTimeOffset value) => DateTimeOffset.TryParse(node.Props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out value);
     private static double Number(JsonObject props, string key, double fallback, double min, double max)
     {
         var value = props.OptDouble(key, fallback);
@@ -219,6 +236,14 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                     }
                     if (record.Pending == 0) combo.SelectedIndex = Array.FindIndex(options, option => option.Value == props.OptString("value"));
                     break;
+                case CalendarDatePicker date:
+                    date.Header = props.OptString("title");
+                    if (record.Pending == 0) date.Date = TryDate(node, out var day) ? day.ToLocalTime() : null;
+                    date.IsEnabled = enabled && node.Handler("onChange").Length > 0 && TryDate(node, out _); break;
+                case TimePicker time:
+                    time.Header = props.OptString("title");
+                    if (record.Pending == 0) time.SelectedTime = TryDate(node, out var instant) ? instant.LocalDateTime.TimeOfDay : null;
+                    time.IsEnabled = enabled && node.Handler("onChange").Length > 0 && TryDate(node, out _); break;
                 case ProgressBar progress: progress.Minimum = 0; progress.Maximum = 1; progress.Value = Number(props, "value", 0, 0, 1); break;
             }
         }

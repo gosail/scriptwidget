@@ -344,6 +344,12 @@ impl NativeInterfaceView {
                 }).collect::<Vec<_>>();
                 h_flex().flex_wrap().gap_1().children(options).into_any_element()
             }
+            "progress" => {
+                let value = node.props.opt_f64("value");
+                let fraction = if value.is_finite() { value.clamp(0., 1.) as f32 } else { 0. };
+                div().w(px(200.)).h(px(8.)).rounded_md().bg(cx.theme().border)
+                    .child(div().w(px(200. * fraction)).h(px(8.)).rounded_md().bg(cx.theme().foreground)).into_any_element()
+            }
             "divider" => div().h(px(1.)).w_full().bg(cx.theme().border).into_any_element(),
             "spacer" => div().flex_1().min_h(px(8.)).into_any_element(),
             _ => div().text_color(cx.theme().danger).child(SharedString::from(format!("Unsupported interface component: {}", node.tag))).into_any_element(),
