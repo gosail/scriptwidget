@@ -442,6 +442,7 @@ class CalendarModule(
      * is not recurring. The system write runs at most once per `requestID` through the replay ledger.
      */
     fun mutate(context: CallContext, options: JSONObject?, updating: Boolean, deleting: Boolean = false): JSONObject {
+        val grantGeneration = grants.generation()
         SystemGate.check(context, "calendarWrite", writing = true, grants = grants)
         val request = CalendarMutation.parse(options ?: JSONObject(), updating, deleting)
         val access = {
@@ -460,6 +461,7 @@ class CalendarModule(
             val receipt = try {
                 ledger.perform(request.requestID, request.fingerprint, request.calendarID, validate = {
                     SystemGate.validate(context, "calendarWrite", writing = true, grants = grants)
+                    if (grants.generation() != grantGeneration) throw SystemServiceError.PERMISSION_DENIED.reject()
                     access()
                     if (runCatching { selections.load() }.getOrNull() != selection) throw SystemServiceError.SCOPE_CHANGED.reject()
                 }) { beforeCommit ->

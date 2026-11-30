@@ -85,9 +85,9 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         Panel? children = null;
         switch (node.Tag)
         {
-            case "vstack": case "hstack": case "form": case "list":
+            case "vstack": case "hstack": case "form": case "list": case "section":
                 view = children = new StackPanel { Orientation = node.Tag == "hstack" ? Orientation.Horizontal : Orientation.Vertical }; break;
-            case "zstack": view = children = new Grid(); break;
+            case "zstack": case "grid": view = children = new Grid(); break;
             case "scrollview":
                 children = new StackPanel();
                 view = new ScrollViewer { Content = children, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -109,6 +109,11 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case Button button: button.Click += (_, _) => Send(record, "onClick", null, false); break;
             case TextBox text:
                 text.TextChanged += (_, _) => Send(record, record.Handler, JsonValue.Create(text.Text), true);
+                text.KeyDown += (_, args) => {
+                    if (record.Node.Tag == "textfield" && args.Key == Windows.System.VirtualKey.Enter && record.Node.Handler("onSubmit").Length > 0) {
+                        Send(record, "onSubmit", JsonValue.Create(text.Text), false); args.Handled = true;
+                    }
+                };
                 text.LostFocus += (_, _) =>
                 {
                     if (record.Mounted && frame is not null && record.Pending == 0)
@@ -160,10 +165,25 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             }
             if (record.Children is StackPanel stack) stack.Spacing = Number(props, "spacing", 0, 0, 128);
             if (record.Children is { } panel) record.Records = Reconcile(panel, record.Records, node.Children, enabled);
+            if (node.Tag == "grid" && record.Children is Grid grid) {
+                var columns = (int)Number(props, "columns", 2, 1, 8);
+                var rows = (grid.Children.Count + columns - 1) / columns;
+                if (grid.ColumnDefinitions.Count != columns) {
+                    grid.ColumnDefinitions.Clear();
+                    for (int i = 0; i < columns; i++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                }
+                if (grid.RowDefinitions.Count != rows) {
+                    grid.RowDefinitions.Clear();
+                    for (int i = 0; i < rows; i++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                }
+                grid.ColumnSpacing = grid.RowSpacing = Number(props, "spacing", 8, 0, 64);
+                for (int i = 0; i < grid.Children.Count; i++) { Grid.SetColumn(grid.Children[i], i % columns); Grid.SetRow(grid.Children[i], i / columns); }
+            }
             switch (view)
             {
                 case TextBlock text:
                     text.Text = node.Tag is "text" or "#text" or "label" or "date" ? node.Text : "Unsupported interface component: " + node.Tag;
+                    if (node.Tag == "date" && DateTimeOffset.TryParse(props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date)) text.Text = date.ToLocalTime().ToString("d");
                     text.FontSize = props.OptString("font") switch { "title" => 24, "headline" => 18, "caption" => 12, _ => 14 };
                     text.FontWeight = props.OptString("fontWeight") == "bold" ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.Normal;
                     break;

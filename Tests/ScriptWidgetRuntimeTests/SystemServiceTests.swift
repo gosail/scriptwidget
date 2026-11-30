@@ -20,6 +20,19 @@ final class SystemServiceTests: XCTestCase {
             XCTAssertThrowsError(try ScriptWidgetCalendarMutation(input.merging(patch, uniquingKeysWith: { _,b in b }), updating: false))
         }
     }
+    func testDeletionInputsAreStrictAndOperationFingerprintsDiffer() throws {
+        let requestID = "11111111-1111-4111-8111-111111111111"
+        let calendar: [String: Any] = ["requestID": requestID, "calendarID": "calendar", "id": "event"]
+        XCTAssertEqual(try ScriptWidgetCalendarMutation(calendar, updating: false, deleting: true).eventID, "event")
+        XCTAssertThrowsError(try ScriptWidgetCalendarMutation(calendar.merging(["title":"unexpected"], uniquingKeysWith: { _, new in new }), updating: false, deleting: true))
+        XCTAssertThrowsError(try ScriptWidgetCalendarMutation(["requestID":requestID,"calendarID":"calendar"], updating: false, deleting: true))
+        let reminder: [String: Any] = ["requestID": requestID, "listID": "list", "id": "item"]
+        let deletion = try ScriptWidgetReminderMutation(kind: .delete, options: reminder)
+        let completion = try ScriptWidgetReminderMutation(kind: .setCompleted, options: reminder.merging(["completed":true], uniquingKeysWith: { _, new in new }))
+        XCTAssertNotEqual(deletion.fingerprint, completion.fingerprint)
+        XCTAssertThrowsError(try ScriptWidgetReminderMutation(kind: .delete, options: reminder.merging(["completed":true], uniquingKeysWith: { _, new in new })))
+    }
+
     func testHealthHistoryBoundsAndTypes() throws {
         for metric in ScriptWidgetHealthHistoryOptions.metrics { XCTAssertEqual(try ScriptWidgetHealthHistoryOptions(["metric":metric]).days,7) }
         for input: [String: Any] in [["metric":"all"],["metric":"steps","days":true],["metric":"steps","days":32],["metric":"steps","days":1.5],["metric":"steps","rawSamples":true]] { XCTAssertThrowsError(try ScriptWidgetHealthHistoryOptions(input)) }

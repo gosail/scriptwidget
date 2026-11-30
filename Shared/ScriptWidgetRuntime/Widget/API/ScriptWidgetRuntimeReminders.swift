@@ -334,11 +334,15 @@ enum ScriptWidgetRemindersCache {
             let request: ScriptWidgetReminderMutation
             do { request = try ScriptWidgetReminderMutation(kind: kind, options: options) }
             catch { reject.call(withArguments: [error.localizedDescription]); return }
+            let access = ScriptWidgetSystemAccessStore(container: snapshot.context.container, owner: snapshot.binding.ownerID, validate: { try snapshot.validateIdentity() })
+            let deletionGrant: ScriptWidgetSystemAccessGrant?
+            do {
+                deletionGrant = kind == .delete ? try access.load() : nil
+                if let deletionGrant, !deletionGrant.permissions.contains("remindersWrite") { throw ScriptWidgetRemindersError.denied }
+            } catch { reject.call(withArguments: [ScriptWidgetRemindersError.denied.localizedDescription]); return }
             guard state.executionSession.registerDataQuery() else { reject.call(withArguments: ["[query_limit] Too many system data operations"]); return }
             queue.async {
                 do {
-                    let access = ScriptWidgetSystemAccessStore(container: snapshot.context.container, owner: snapshot.binding.ownerID, validate: { try snapshot.validateIdentity() })
-                    let deletionGrant = kind == .delete ? try access.load() : nil
                     func validate() throws {
                         if let deletionGrant {
                             guard deletionGrant.permissions.contains("remindersWrite"), try access.load() == deletionGrant else { throw ScriptWidgetRemindersError.denied }

@@ -280,6 +280,14 @@ class SystemAccessGrants(private val file: PrivateFile) {
     /** @throws SystemReject `unavailable` when the grant file is present but invalid. */
     fun granted(installation: String, capability: String): Boolean = synchronized(file.lock) { capability in load()[installation].orEmpty() }
 
+    /** Legacy grants have a deterministic generation until the next settings write. */
+    fun generation(): String = synchronized(file.lock) {
+        load()
+        val raw = file.read() ?: return@synchronized "missing"
+        val root = JSONObject(raw)
+        root.optString("generation").ifEmpty { Canonical.sha256(raw) }
+    }
+
     fun capabilities(installation: String): Set<String> = synchronized(file.lock) { runCatching { load()[installation].orEmpty() }.getOrDefault(emptySet()) }
 
     /** Grants or revokes one capability. A corrupt file is replaced: this is an explicit user action in the app. */
@@ -294,14 +302,16 @@ class SystemAccessGrants(private val file: PrivateFile) {
         if (next.isEmpty()) all.remove(installation) else all[installation] = next
         val grants = JSONObject()
         for ((owner, capabilities) in all.toSortedMap()) grants.put(owner, JSONArray(capabilities.sorted()))
-        return file.write(JSONObject().put("formatVersion", 1).put("grants", grants).toString())
+        return file.write(JSONObject().put("formatVersion", 1).put("grants", grants).put("generation", java.util.UUID.randomUUID().toString()).toString())
     }
 
     private fun load(): Map<String, Set<String>> {
         val text = try { file.read() } catch (error: PrivateFile.Unreadable) { throw SystemServiceError.UNAVAILABLE.reject() } ?: return emptyMap()
         return try {
             val root = JSONObject(text)
-            if (root.keys().asSequence().toSet() != setOf("formatVersion", "grants") || root.get("formatVersion") != 1) throw SystemServiceError.UNAVAILABLE.reject()
+            val fields = root.keys().asSequence().toSet()
+            if (fields !in setOf(setOf("formatVersion", "grants"), setOf("formatVersion", "grants", "generation")) || root.get("formatVersion") != 1 ||
+                (root.has("generation") && !SystemOptions.validRequestID(root.opt("generation") as? String ?: ""))) throw SystemServiceError.UNAVAILABLE.reject()
             val grants = root.getJSONObject("grants")
             if (grants.length() > 512) throw SystemServiceError.UNAVAILABLE.reject()
             grants.keys().asSequence().associateWith { owner ->

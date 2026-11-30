@@ -301,6 +301,19 @@ impl NativeInterfaceView {
                     div().id(id).max_h(px(500.)).overflow_y_scrollbar().child(body).into_any_element()
                 } else { body.into_any_element() }
             }
+            "section" => v_flex().gap(px(spacing)).p(px(padding)).child(div().font_semibold().child(SharedString::from(node.props.opt_string("title")))).children(self.render_nodes(&node.children, enabled, cx)).into_any_element(),
+            "grid" => {
+                let raw = node.props.opt_f64("columns");
+                let columns = if raw.is_finite() && raw >= 1. { raw.clamp(1.,8.) as usize } else { 2 };
+                let mut rows = v_flex().gap(px(spacing)).p(px(padding));
+                for chunk in node.children.chunks(columns) {
+                    let mut row = h_flex().gap(px(spacing));
+                    for child in chunk { row = row.child(div().flex_1().min_w_0().child(self.render_node(child, enabled, cx))); }
+                    for _ in chunk.len()..columns { row = row.child(div().flex_1()); }
+                    rows = rows.child(row);
+                }
+                rows.into_any_element()
+            }
             "hstack" => h_flex().gap(px(spacing)).p(px(padding)).children(self.render_nodes(&node.children, enabled, cx)).into_any_element(),
             "text" | "#text" | "label" | "date" => div().p(px(padding)).child(SharedString::from(node.text())).into_any_element(),
             "button" => {

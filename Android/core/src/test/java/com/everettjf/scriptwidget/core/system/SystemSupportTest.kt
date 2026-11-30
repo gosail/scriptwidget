@@ -201,6 +201,33 @@ class SystemSupportTest {
         assertEquals(SystemServiceError.LIMIT_EXCEEDED, MutationLedger.error(MutationLedger.Failure.FULL))
     }
 
+    @Test fun authorizationGenerationChangesEvenAfterRegrant() {
+        val grants = grantsIn(temporaryDirectory(), "calendarWrite")
+        val initial = grants.generation()
+        assertTrue(grants.set(OWNER, "calendarWrite", false))
+        assertTrue(grants.set(OWNER, "calendarWrite", true))
+        assertTrue(grants.granted(OWNER, "calendarWrite"))
+        assertNotEquals(initial, grants.generation())
+    }
+
+    @Test fun ledgerRechecksAfterPreparedReceiptBeforeProviderMutation() {
+        val ledger = ledger(temporaryDirectory())
+        var checks = 0
+        var writes = 0
+        val error = runCatching {
+            ledger.perform(REQUEST_A, fingerprintA, "cal", {
+                if (++checks == 3) throw SystemServiceError.PERMISSION_DENIED.reject()
+            }) { commit -> commit(); writes++; "event" }
+        }.exceptionOrNull() as MutationLedger.LedgerException
+        assertEquals(MutationLedger.Failure.UNCERTAIN, error.failure)
+        assertEquals(0, writes)
+        val retry = runCatching {
+            ledger.perform(REQUEST_A, fingerprintA, "cal", {}) { commit -> commit(); writes++; "event" }
+        }.exceptionOrNull() as MutationLedger.LedgerException
+        assertEquals(MutationLedger.Failure.UNCERTAIN, retry.failure)
+        assertEquals(0, writes)
+    }
+
     @Test fun ledgerRejectsACorruptFile() {
         val directory = temporaryDirectory()
         File(directory, "receipts.json").writeText("{\"formatVersion\":1,\"entries\":[{\"requestID\":\"x\"}]}")
