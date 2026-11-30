@@ -50,6 +50,9 @@ struct NativeInterfaceView {
     sequence: u64,
     completed: u64,
     busy: bool,
+    window_active: bool,
+    paused: bool,
+    _activation: Subscription,
     updating: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -57,10 +60,14 @@ struct NativeInterfaceView {
 
 impl NativeInterfaceView {
     fn new(studio: Arc<Studio>, installation: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.activation_changed(window.is_window_active(), window, cx);
+        });
         let mut view = Self { studio, installation, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
             fields: HashMap::new(), waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
-            busy: false, updating: false, error: None, notice: None };
-        view.restart(window, cx);
+            busy: false, window_active: window.is_window_active(), paused: false,
+            _activation: activation, updating: false, error: None, notice: None };
+        if view.window_active { view.restart(window, cx); }
         view
     }
     fn stop(&mut self) {
@@ -68,13 +75,60 @@ impl NativeInterfaceView {
         if let Some(session) = self.session.take() { session.executor.close(); }
         self.generation = self.generation.wrapping_add(1);
         self.fields.clear(); self.waiting.clear(); self.frame = None; self.busy = false;
-        self.sequence = 0; self.completed = 0;
+        self.sequence = 0; self.completed = 0; self.paused = false;
     }
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         self.stop(); self.error = Some(message); cx.notify();
     }
+    fn activation_changed(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_active == active { return; }
+        self.window_active = active;
+        if !active {
+            self.waiting.clear();
+            self.completed = self.sequence;
+            for field in self.fields.values_mut() { field.pending = 0; }
+            // An executing realm cannot be safely suspended. Its generation
+            // and installation lease are revoked before a new one can start.
+            if self.busy { self.stop(); }
+        }
+        self.reconcile_activity(window, cx);
+        cx.notify();
+    }
+    fn reconcile_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.error.is_some() { return; }
+        if self.window_active {
+            if self.session.is_none() { self.restart(window, cx); }
+            else if self.paused { self.transition(true, window, cx); }
+            else { self.pump(window, cx); }
+        } else if self.session.is_some() && !self.paused {
+            self.transition(false, window, cx);
+        }
+    }
+    fn transition(&mut self, resume: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(executor) = self.session.as_ref().map(|session| session.executor.clone()) else { return; };
+        let generation = self.generation;
+        self.busy = true;
+        let reply = if resume { executor.resume() } else { executor.pause() };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                reply.recv_timeout(Duration::from_secs(8)).map_err(|error| error.to_string())
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation { return; }
+                this.busy = false;
+                match result {
+                    Ok(turn) if turn.accepted => { this.paused = !resume; this.accept(turn, window, cx); }
+                    Ok(turn) => this.fail(turn.error.unwrap_or("Interface lifecycle transition failed.".into()), cx),
+                    Err(error) => this.fail(error, cx),
+                }
+                if this.generation == generation { this.reconcile_activity(window, cx); }
+            });
+        }).detach();
+    }
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop(); self.error = None; self.notice = None; self.busy = true;
+        self.stop(); self.error = None; self.notice = None;
+        if !self.window_active { cx.notify(); return; }
+        self.busy = true;
         self.alive = Arc::new(AtomicBool::new(true));
         let alive = self.alive.clone();
         let studio = self.studio.clone();
@@ -170,7 +224,7 @@ impl NativeInterfaceView {
         find(&self.frame.as_ref()?.nodes, identity, true)
     }
     fn send(&mut self, identity: &str, kind: &str, value: Value, input: bool, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        if self.session.is_none() || self.error.is_some() { return 0; }
+        if !self.window_active || self.paused || !self.alive.load(Ordering::Acquire) || self.session.is_none() || self.error.is_some() { return 0; }
         let Some(id) = self.node(identity).and_then(|node| node.handler(kind)).map(str::to_owned) else { return 0; };
         let revision = self.frame.as_ref().map(|frame| frame.revision).unwrap_or_default();
         let sequence = if input { self.sequence += 1; self.sequence } else { 0 };
@@ -186,7 +240,7 @@ impl NativeInterfaceView {
         sequence
     }
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy { return; }
+        if self.busy || !self.window_active || self.paused || !self.alive.load(Ordering::Acquire) { return; }
         let Some(executor) = self.session.as_ref().map(|session| session.executor.clone()) else { return; };
         let Some(event) = self.waiting.pop_front() else { return; };
         let generation = self.generation;
@@ -272,10 +326,10 @@ impl Render for NativeInterfaceView {
                 .child(Button::new("interface-close").label("Back to Widgets").outline().on_click(cx.listener(|this, _, window, _| { this.stop(); window.remove_window(); })))
                 .into_any_element()
         } else if let Some(frame) = &self.frame {
-            v_flex().gap_2().children(self.render_nodes(&frame.nodes, true, cx))
+            v_flex().gap_2().children(self.render_nodes(&frame.nodes, self.window_active && !self.paused && self.alive.load(Ordering::Acquire), cx))
                 .children(self.notice.as_ref().map(|notice| div().text_color(cx.theme().muted_foreground).child(SharedString::from(notice.clone()))))
                 .into_any_element()
-        } else { div().child("Opening interface…").into_any_element() };
+        } else { div().child(if self.window_active { "Opening interface…" } else { "Interface suspended" }).into_any_element() };
         div().id("native-interface").size_full().bg(cx.theme().background).overflow_y_scrollbar().child(v_flex().p_3().child(content))
     }
 }

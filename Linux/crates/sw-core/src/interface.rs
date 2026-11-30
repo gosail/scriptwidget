@@ -89,6 +89,8 @@ impl NativeInterfaceExecutor {
     }
     pub fn pause(&self) -> mpsc::Receiver<InterfaceTurn> {
         self.foreground.store(false, Ordering::Release);
+        // Busy continuations cannot cross the foreground boundary.
+        if self.busy.load(Ordering::Acquire) { self.close(); }
         self.submit("pause", None, None)
     }
     pub fn resume(&self) -> mpsc::Receiver<InterfaceTurn> { self.submit("resume", None, None) }
