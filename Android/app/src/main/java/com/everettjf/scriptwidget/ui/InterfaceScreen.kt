@@ -1,6 +1,8 @@
 package com.everettjf.scriptwidget.ui
 
 import android.content.Context
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -9,6 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -509,6 +514,82 @@ private fun NativeNodes(nodes: List<NativeNode>, frame: NativeFrame, completed: 
     for (node in nodes) key(node.id) { NativeControl(node, frame, completed, active, send) }
 }
 
+// Native Compose drawing; the shared frame validates chart data and the
+// native boundary independently rejects malformed or unbounded values.
+@Composable
+private fun NativeChart(node: NativeNode, modifier: Modifier) {
+    val type = node.string("type")
+    val data = node.props.optJSONArray("data")
+    val points = remember(type, data?.toString()) {
+        if (type !in setOf("line", "bar", "pie") || data == null || data.length() !in 1..128) null
+        else {
+            val result = (0 until data.length()).mapNotNull { index ->
+                val item = data.optJSONObject(index) ?: return@mapNotNull null
+                val label = item.optString("label")
+                val value = item.optDouble("value", Double.NaN)
+                if (label.isEmpty() || label.length > 128 || !value.isFinite() ||
+                    kotlin.math.abs(value) > 1e12 || (type == "pie" && value < 0)) null
+                else label to value
+            }
+            result.takeIf { it.size == data.length() && it.map { point -> point.first }.distinct().size == it.size &&
+                (type != "pie" || it.sumOf { point -> point.second } > 0) }
+        }
+    }
+    if (points == null) {
+        Text("Invalid chart data", modifier, color = MaterialTheme.colorScheme.error)
+        return
+    }
+    val palette = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary,
+        Color(0xFF498E76), Color(0xFFD58B3D), Color(0xFF9871BE), Color(0xFFC76565))
+    val axisColor = MaterialTheme.colorScheme.outline
+    Column(modifier.widthIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Canvas(Modifier.fillMaxWidth().height(200.dp)) {
+            val margin = 12.dp.toPx()
+            val w = (size.width - 2 * margin).coerceAtLeast(1f)
+            val h = (size.height - 2 * margin).coerceAtLeast(1f)
+            if (type == "pie") {
+                val total = points.sumOf { it.second }
+                val diameter = minOf(w, h)
+                val topLeft = Offset((size.width - diameter) / 2, (size.height - diameter) / 2)
+                var start = -90f
+                points.forEachIndexed { index, point ->
+                    val sweep = (360.0 * point.second / total).toFloat()
+                    if (sweep > 0) drawArc(palette[index % palette.size], start, sweep, true, topLeft, Size(diameter, diameter))
+                    start += sweep
+                }
+            } else {
+                val min = minOf(0.0, points.minOf { it.second })
+                val max = maxOf(0.0, points.maxOf { it.second }).let { if (it == min) min + 1 else it }
+                fun y(value: Double) = margin + h * (1 - (value - min) / (max - min)).toFloat()
+                val step = w / points.size
+                val zero = y(0.0)
+                drawLine(axisColor, Offset(margin, zero), Offset(margin + w, zero), 1.dp.toPx())
+                var previous: Offset? = null
+                points.forEachIndexed { index, point ->
+                    val x = margin + step * (index + 0.5f)
+                    val valueY = y(point.second)
+                    if (type == "bar") {
+                        drawRect(palette[index % palette.size], Offset(x - step * .375f, minOf(valueY, zero)),
+                            Size((step * .75f).coerceAtLeast(1f), kotlin.math.abs(valueY - zero)))
+                    } else {
+                        val current = Offset(x, valueY)
+                        previous?.let { drawLine(palette.first(), it, current, 2.dp.toPx()) }
+                        drawCircle(palette.first(), 2.dp.toPx(), current)
+                        previous = current
+                    }
+                }
+            }
+        }
+        // Text legend keeps values available to accessibility services.
+        points.forEachIndexed { index, point ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(10.dp).background(palette[if (type == "line") 0 else index % palette.size]))
+                Text("${point.first}: ${point.second}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 @Composable
 private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, active: Boolean,
                           send: (NativeNode, String, Any?, Boolean) -> Int) {
@@ -517,7 +598,8 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
     val spacing = node.number("spacing", 0f, 0f, 128f).dp
     val modifier = Modifier.padding(padding).then(if (node.string("frame") == "max") Modifier.fillMaxWidth() else Modifier)
     when (node.tag) {
-        "vstack", "form", "chartplot" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "vstack", "form" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
+        "chartplot" -> NativeChart(node, modifier)
         "hstack" -> Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
         "zstack" -> Box(modifier) { NativeNodes(node.children, frame, completed, enabled, send) }
         "scrollview", "list" -> Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
