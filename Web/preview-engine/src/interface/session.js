@@ -1,7 +1,7 @@
 // Persistent interface realm adapter. This is not a security sandbox: only
 // run within an isolated realm, with a separately authorized host adapter.
 import { normalizeRoute } from "./contract.js";
-import { copyJSON } from "./payload.js";
+import { copyJSON, boundedUTF8Length } from "./payload.js";
 export { copyJSON } from "./payload.js";
 
 export function createInterfaceSession({ route, publish, invoke, methods = [], onError = () => {} }) {
@@ -31,7 +31,8 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     requireOpen();
     if (!active) fail("paused");
     const nextHandlers = new Map(), nextIdentities = new Map();
-    let count = 0;
+    let count = 0, contentBytes = 0;
+    const charge = value => {contentBytes += boundedUTF8Length(JSON.stringify(value),512*1024-contentBytes,"tree_limit")};
     const nextRevision = revision + 1;
     // The DOM renderer flattens nested arrays and ignores empty children.
     // Share a sibling identity space across those same array boundaries;
@@ -41,7 +42,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
       if (value === null || value === undefined || typeof value === "boolean") return null;
       if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings));
       const index=siblings.index++;
-      if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) return String(value);
+      if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
       const key=value.props.key;
       if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");
@@ -49,6 +50,8 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
       if(siblings.keys.has(part))fail("duplicate_key");siblings.keys.add(part);
       const path=parentPath+"/"+part;
       const props = Object.create(null), events = Object.create(null);
+      if(Object.keys(value.props).length>128)fail("tree_limit");
+      charge(value.tag);
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
         if (item === undefined) continue;
@@ -64,14 +67,17 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
         } else {
           if (/^on/i.test(key) || typeof item === "function") fail("invalid_prop");
           props[key] = copyJSON(item);
+          charge(key);charge(props[key]);
         }
       }
       return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()})};
     }
     const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
-    if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
+    // Validate the complete frame, not just its UTF-16 tree length. The
+    // incremental charge above prevents accumulating many large prop values.
     // Publish a data-only snapshot; callbacks stay in this realm.
     const snapshot = {revision:nextRevision, tree, ...(inputAck?{inputAck}:{})};
+    boundedUTF8Length(JSON.stringify(snapshot),512*1024,"tree_limit");
     const previous = handlers, previousIdentities = identities, previousRevision = revision;
     handlers = nextHandlers; identities=nextIdentities; revision = nextRevision;
     try { publish(snapshot); }
@@ -143,8 +149,11 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     for(const request of pendingRequests)request.cancel();
     pendingRequests.clear();
   }
-  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); emit("pause"); } }
-  function resume() { if (!closed && !active) { active=true; emit("resume"); } }
+  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); return emit("pause"); } return Promise.resolve(); }
+  function resume() { if (!closed && !active) { active=true; return emit("resume"); } return Promise.resolve(); }
+  // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
+  // user continuations in flight. Detached RPC also prevents idle suspension.
+  const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0;
   let closing=null;
   function close() {
     if (closed) return closing;
@@ -175,6 +184,6 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent});
 }
 
