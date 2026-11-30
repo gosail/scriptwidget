@@ -88,3 +88,27 @@ test("whole-frame UTF-8 budget includes multibyte text and aggregate properties"
   $render("next");if(frames[1].revision!==2)throw Error("failed frame advanced revision");
   s.close();
 });
+
+test("disabled ancestors revoke queued and previously mounted event tokens",async()=>{
+  const frames=[],calls=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+  const {$element,$render}=s.globals;
+  const draw=(disabled=false,childDisabled=false)=>$render($element.createElement("vstack",{disabled},[
+    [$element.createElement("button",{key:"x",disabled:childDisabled,onClick:()=>calls.push("click")},[])]]));
+  draw();const event={revision:1,id:frames[0].tree.children[0][0].events.onClick,kind:"onClick"};
+  const queued=s.dispatch(event);draw(true);
+  if(await queued||await s.dispatch(event)||calls.length)throw Error("disabled action executed");
+  if(frames[1].tree.children[0][0].events.onClick!==undefined)throw Error("disabled token published");
+  draw();const id=frames[2].tree.children[0][0].events.onClick;
+  if(id===event.id||await s.dispatch(event))throw Error("revoked token reused");
+  if(!await s.dispatch({...event,revision:3,id})||calls.length!==1)throw Error("new token did not work");
+  draw(false,true);if(await s.dispatch({...event,revision:3,id}))throw Error("disabled control accepted");
+  await s.close();
+});
+test("shared event value budget rejects oversized UTF-8 payloads",async()=>{
+  let frame,calls=0;const s=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});
+  s.globals.$render(s.globals.$element.createElement("textfield",{onInput:()=>calls++},[]));
+  const event={revision:frame.revision,id:frame.tree.events.onInput,kind:"onInput"};
+  if(await s.dispatch({...event,value:"雪".repeat(23000)})||calls)throw Error("oversized event accepted");
+  if(!await s.dispatch({...event,value:"日本語"})||calls!==1)throw Error("valid event denied");
+  await s.close();
+});

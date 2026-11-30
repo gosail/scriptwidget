@@ -37,13 +37,14 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
     // The DOM renderer flattens nested arrays and ignores empty children.
     // Share a sibling identity space across those same array boundaries;
     // a Fragment or conditional null must not remount a surviving keyed node.
-    function visit(value, depth, parentPath, siblings) {
+    function visit(value, depth, parentPath, siblings, enabled = true) {
       if (++count > 4096 || depth > 48) fail("tree_limit");
       if (value === null || value === undefined || typeof value === "boolean") return null;
-      if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings));
+      if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings,enabled));
       const index=siblings.index++;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
+      enabled = enabled && value.props.disabled !== true;
       const key=value.props.key;
       if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");
       const part=JSON.stringify(key===undefined?["index",index]:["key",String(key)]);
@@ -57,6 +58,9 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
         if (item === undefined) continue;
         if (["onClick","onChange","onInput","onSubmit"].includes(key)) {
           if (typeof item !== "function") fail("invalid_handler");
+          // Disabled subtrees revoke event authority, including queued events.
+          // Re-enabling a control allocates a fresh token rather than replaying it.
+          if (!enabled) continue;
           const identity=JSON.stringify([path,value.tag,value.props.key??null,key]);
           const existing=identities.get(identity);
           const id=existing?.id ?? "e"+(++serial);
@@ -70,7 +74,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
           charge(key);charge(props[key]);
         }
       }
-      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()})};
+      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()},enabled)};
     }
     const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
     // Validate the complete frame, not just its UTF-16 tree length. The
@@ -92,10 +96,10 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   function dispatch(event) {
     // Accept queued events only for the same continuously mounted identity.
     // A removed/replaced target receives a new token and cannot be replayed.
-    if (closed || !active || pending >= 64 || !Number.isSafeInteger(event?.revision) || event.revision > revision || typeof event.id !== "string") return Promise.resolve(false);
+    if (closed || !active || pending >= 64 || !Number.isSafeInteger(event?.revision) || event.revision < 1 || event.revision > revision || typeof event.id !== "string") return Promise.resolve(false);
     const generation=epoch, handler=handlers.get(event.id);
     if(!handler || event.revision<handler.first || handler.kind!==event.kind)return Promise.resolve(false);
-    let value;try{value=copyJSON(event.value ?? null)}catch{return Promise.resolve(false)}
+    let value;try{value=copyJSON(event.value ?? null);boundedUTF8Length(JSON.stringify(value),64*1024)}catch{return Promise.resolve(false)}
     pending++;
     return enqueue(async () => {
       if(closed || !active || generation!==epoch)return false;
