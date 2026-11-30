@@ -419,10 +419,13 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 context["__nativePhotos"] = ScriptWidgetRuntimePhotos.self
                 context["__nativeMusic"] = ScriptWidgetRuntimeMusic.self
                 context["__nativeLocation"] = ScriptWidgetRuntimeLocation.self
+                context["__nativeHealth"] = ScriptWidgetRuntimeHealth.self
+                context["__nativeContacts"] = ScriptWidgetRuntimeContacts.self
+                context["__nativeNotifications"] = ScriptWidgetRuntimeNotifications.self
                 // Capture the trusted evaluator before installing the existing
                 // guarded dynamic-code wrappers. Only host-compiled source enters it.
                 let evaluator = context.evaluateScript(#"""
-                    (function(AsyncFunction, nativeEval, http, calendar, reminders, photos, music, location) {
+                    (function(AsyncFunction, nativeEval, http, calendar, reminders, photos, music, location, health, contacts, notifications) {
                         const parse = JSON.parse, stringify = JSON.stringify;
                         const methods = Object.freeze({
                             "calendar.authorizationStatus": () => calendar.authorizationStatus(),
@@ -455,6 +458,19 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                             "location.authorizationStatus": () => location.authorizationStatus(),
                             "location.current": args => location.current(args),
                             "location.isAuthorizedForWidgetUpdates": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return location.isAuthorizedForWidgetUpdates(); },
+                            "health.authorizationStatus": () => health.authorizationStatus(),
+                            "health.stepCountToday": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return health.stepCountToday(); },
+                            "health.activeEnergyToday": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return health.activeEnergyToday(); },
+                            "health.heartRateLatest": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return health.heartRateLatest(); },
+                            "health.sleepSummary": args => health.sleepSummary(args),
+                            "health.activitySummary": args => health.activitySummary(args),
+                            "health.workouts": args => health.workouts(args),
+                            "health.dailyStatistics": args => health.dailyStatistics(args),
+                            "contacts.selected": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return contacts.selected(); },
+                            "notifications.status": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return notifications.status(); },
+                            "notifications.pending": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return notifications.pending(); },
+                            "notifications.schedule": args => notifications.schedule(args),
+                            "notifications.cancel": args => { if (typeof args !== "string") throw Error("[interface:invalid_arguments]"); return notifications.cancel(args); },
                             "http.request": job => {
                                 if (!job || typeof job.url !== "string") throw Error("[interface:invalid_arguments]");
                                 const params = {};
@@ -490,9 +506,9 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 if (!token) throw Error("[interface:bridge_denied]");
                                 const args = parse(json);
                                 if (method.endsWith(".authorizationStatus") && args !== null) throw Error("[interface:invalid_arguments]");
-                                if ((["calendar.events","reminders.items","photos.items","location.current"].includes(method)) &&
+                                if ((["calendar.events","reminders.items","photos.items","location.current","health.sleepSummary","health.activitySummary","health.workouts","health.dailyStatistics"].includes(method)) &&
                                     args !== null && (typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
-                                if (["calendar.create","calendar.update","calendar.delete","reminders.create","reminders.update","reminders.setCompleted","reminders.delete"].includes(method) &&
+                                if (["calendar.create","calendar.update","calendar.delete","reminders.create","reminders.update","reminders.setCompleted","reminders.delete","notifications.schedule"].includes(method) &&
                                     (!args || typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
                                 const value = await methods[method](args);
                                 if (authorize(method) !== token) throw Error("[interface:cancelled]");
@@ -508,10 +524,10 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 publish, invoke: request, methods: grants, onError: fail
                             });
                         };
-                    })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders, __nativePhotos, __nativeMusic, __nativeLocation)
+                    })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders, __nativePhotos, __nativeMusic, __nativeLocation, __nativeHealth, __nativeContacts, __nativeNotifications)
                     """#)
-                context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders; delete globalThis.__nativePhotos; delete globalThis.__nativeMusic; delete globalThis.__nativeLocation;")
-                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders", "__nativePhotos", "__nativeMusic", "__nativeLocation"].allSatisfy({
+                context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders; delete globalThis.__nativePhotos; delete globalThis.__nativeMusic; delete globalThis.__nativeLocation; delete globalThis.__nativeHealth; delete globalThis.__nativeContacts; delete globalThis.__nativeNotifications;")
+                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders", "__nativePhotos", ""__nativeMusic", "__nativeLocation", "__nativeHealth", "__nativeContacts", "__nativeNotifications"].allSatisfy({
                     context.objectForKeyedSubscript($0)?.isUndefined == true
                 }) else { throw bridgeError("[interface:bridge_exposed]") }
                 ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession,
@@ -601,10 +617,13 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         var methods = ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
         if let manifest = package.readManifest() {
             if manifest.permissions.contains(.network) { methods.append("http.request") }
+            if manifest.permissions.contains(.contacts) { methods.append("contacts.selected") }
+            if manifest.permissions.contains(.notifications) { methods += ["notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel"] }
             if manifest.permissions.contains(.photos) { methods += ["photos.authorizationStatus", "photos.items"] }
 #if os(iOS)
             if manifest.permissions.contains(.music) { methods += ["music.authorizationStatus", "music.current"] }
             if manifest.permissions.contains(.location) { methods += ["location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates"] }
+            if manifest.permissions.contains(.health), ScriptWidgetRuntimeHealth.isAvailable() { methods += ["health.authorizationStatus", "health.stepCountToday", "health.activeEnergyToday", "health.heartRateLatest", "health.sleepSummary", "health.activitySummary", "health.workouts", "health.dailyStatistics"] }
 #endif
             if manifest.permissions.contains(.calendar) {
                 methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events", "calendar.requestAuthorization"]
@@ -621,7 +640,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     // Revalidate the live owner, manifest and foreground turn before invoking
     // an asynchronous service and again before its response enters the realm.
     // Writes require a native action lease; system prompts use native UI.
-    private static let actionMethods: Set<String> = ["calendar.create", "calendar.update", "calendar.delete", "calendar.requestAuthorization", "reminders.create", "reminders.update", "reminders.setCompleted", "reminders.delete", "reminders.requestAuthorization"]
+    private static let actionMethods: Set<String> = ["calendar.create", "calendar.update", "calendar.delete", "calendar.requestAuthorization", "reminders.create", "reminders.update", "reminders.setCompleted", "reminders.delete", "reminders.requestAuthorization", "notifications.schedule", "notifications.cancel"]
     private func authorizationToken(for method: String) -> String {
         guard methods.contains(method), (try? validateOwner()) != nil else { return "" }
         lock.lock(); defer { lock.unlock() }

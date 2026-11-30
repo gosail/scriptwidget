@@ -169,7 +169,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   // Sensitive system operations require a real, currently dispatched native
   // activation, even if a method happens to be in the package capability set.
   // The native host independently enforces the same boundary.
-  const actionMethods=new Set(["calendar.create","calendar.update","calendar.delete","calendar.requestAuthorization","reminders.create","reminders.update","reminders.setCompleted","reminders.delete","reminders.requestAuthorization"]);
+  const actionMethods=new Set(["calendar.create","calendar.update","calendar.delete","calendar.requestAuthorization","reminders.create","reminders.update","reminders.setCompleted","reminders.delete","reminders.requestAuthorization","notifications.schedule","notifications.cancel"]);
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];
@@ -485,6 +485,18 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   const $photos=dataService("photos",["items"],[]);
   const $music=dataService("music",["current"],[]);
   const $location=dataService("location",["current","isAuthorizedForWidgetUpdates"],[]);
+  const $health=dataService("health",["stepCountToday","activeEnergyToday","heartRateLatest","sleepSummary","activitySummary","workouts","dailyStatistics"],[]);
+  const $contacts=Object.freeze({
+    isAvailable:()=>session.globals.$ui.isAvailable("contacts.selected"),
+    selected:()=>session.globals.$ui.request("contacts.selected")
+  });
+  const $notifications=Object.freeze({
+    isAvailable:()=>session.globals.$ui.isAvailable("notifications.status"),
+    status:()=>session.globals.$ui.request("notifications.status"),
+    pending:()=>session.globals.$ui.request("notifications.pending"),
+    schedule:options=>session.globals.$ui.request("notifications.schedule",options),
+    cancel:key=>session.globals.$ui.request("notifications.cancel",key)
+  });
   const infoService=group=>Object.freeze({
     isAvailable:()=>session.isActive()&&Object.keys(info[group]).length>0,
     ...Object.fromEntries(infoFields[group].map(field=>[field,()=>{
@@ -495,7 +507,7 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
     }]))
   });
   const $system=infoService("system"),$device=infoService("device");
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$photos,$music,$location,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$photos,$music,$location,$health,$contacts,$notifications,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");

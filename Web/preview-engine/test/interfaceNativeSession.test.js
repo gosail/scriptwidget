@@ -251,3 +251,15 @@ test("native data facades use explicit read grants and preserve unavailable plat
   await session.pause();if(g.$photos.isAvailable()||await g.$music.authorizationStatus()!=="unavailable")throw Error("paused authority");
   await session.close();
 });
+
+test("native health, selected contacts and notification facades require explicit grants and user activation",async()=>{
+ let g,frame;const calls=[];
+ const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},evaluate:(_code,globals)=>{g=globals;g.$render(g.$element.createElement("button",{onClick:async()=>{await g.$notifications.schedule({key:"test"});await g.$notifications.cancel("test")}},[]))},publish:f=>frame=f,methods:["health.authorizationStatus","health.dailyStatistics","contacts.selected","notifications.status","notifications.schedule","notifications.cancel"],invoke:async(m,args)=>{calls.push([m,args]);return true}});
+ await ready;
+ await g.$health.dailyStatistics({metric:"steps",days:7});await g.$contacts.selected();
+ for(const op of [()=>g.$notifications.schedule({key:"test"}),()=>g.$notifications.cancel("test"),()=>g.$health.requestAuthorization(),()=>g.$health.workouts()]){let rejected=false;try{await op()}catch{rejected=true}if(!rejected)throw Error("ungranted call")}
+ if(calls.length!==2)throw Error("ungranted call forwarded");
+ if(!await session.dispatch({revision:frame.revision,id:frame.tree.events.onClick,kind:"onClick"}))throw Error("click rejected");
+ if(calls.length!==4||calls[3][0]!=="notifications.cancel"||calls[3][1]!=="test")throw Error("native mutation mapping");
+ await session.close();
+});
