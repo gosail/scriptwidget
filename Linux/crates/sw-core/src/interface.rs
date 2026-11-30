@@ -59,7 +59,7 @@ impl NativeInterfaceExecutor {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid interface capabilities"));
         }
         let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let (jobs, queue) = mpsc::sync_channel::<Job>(1);
         let closed = Arc::new(AtomicBool::new(false));
