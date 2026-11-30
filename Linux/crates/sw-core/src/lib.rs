@@ -12,6 +12,8 @@ pub mod api;
 pub mod compiler;
 pub mod executor;
 pub mod interface;
+pub mod interface_frame;
+pub mod interface_storage;
 pub mod gallery;
 pub mod intl;
 pub mod json;
@@ -29,6 +31,7 @@ pub mod timeline;
 pub mod xml;
 
 pub use compiler::{PackageCompiler, PreparedPackage, RuntimeError};
+pub use interface_frame::{InterfaceFrame, InterfaceNode};
 pub use interface::{NativeInterfaceExecutor, InterfaceRpc, InterfaceTurn, RpcCompletion};
 pub use executor::{Completion, ExecutionError, ExecutionRequest, ExecutionResult, ExecutionSession, LogEntry, NativeModule, ScriptExecutor};
 pub use package_files::{MemoryPackageFiles, PackageFiles, normalize_package_path};
