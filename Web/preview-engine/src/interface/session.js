@@ -202,6 +202,23 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
       return {tag:value.tag, props, events, children:value.tag==="select"?selectChildren:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()},enabled)};
     }
     const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
+    if(modals){
+      // A modal owns event authority for its lifetime. Strip background
+      // tokens from the frame and identity map as well as the dispatch map,
+      // so events queued before opening cannot revive after dismissal.
+      const allowed=new Set();
+      const restrict=(value,inside=false)=>{
+        if(Array.isArray(value)){for(const child of value)restrict(child,inside);return;}
+        if(!value||typeof value!=="object")return;
+        inside=inside||value.tag==="dialog"||value.tag==="sheet";
+        if(inside){for(const id of Object.values(value.events))allowed.add(id);}
+        else value.events=Object.create(null);
+        restrict(value.children,inside);
+      };
+      restrict(tree);
+      for(const id of nextHandlers.keys())if(!allowed.has(id))nextHandlers.delete(id);
+      for(const [identity,entry] of nextIdentities)if(!allowed.has(entry.id))nextIdentities.delete(identity);
+    }
     // Validate the complete frame, not just its UTF-16 tree length. The
     // incremental charge above prevents accumulating many large prop values.
     // Publish a data-only snapshot; callbacks stay in this realm.

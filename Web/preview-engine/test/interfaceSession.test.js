@@ -255,3 +255,19 @@ test("navigation listeners cannot borrow click authority and stale navigation ca
   if(await pending||!s.isQuiescent())throw Error("stale navigation reported success");
   await s.close();
 });
+
+
+test("modal revokes background event authority including queued events",async()=>{
+ let frame,open=false,calls=0;
+ const s=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});
+ const {$element,$render}=s.globals,e=$element.createElement;
+ const draw=()=> $render([e("button",{key:"background",onClick:()=>calls++},["Background"]),e("sheet",{open,onChange:()=>{open=false;draw()}},[e("button",{onClick:()=>calls+=10},["Modal"])])]);
+ draw();const old={revision:frame.revision,id:frame.tree[0].events.onClick,kind:"onClick"};
+ const queued=s.dispatch(old);open=true;draw();
+ if(frame.tree[0].events.onClick||await queued||await s.dispatch(old))throw Error("background authority retained");
+ const modal=frame.tree[1];
+ if(!await s.dispatch({revision:frame.revision,id:modal.children[0].events.onClick,kind:"onClick"})||calls!==10)throw Error("modal callback denied");
+ if(!await s.dispatch({revision:frame.revision,id:modal.events.onChange,kind:"onChange",value:false}))throw Error("dismiss denied");
+ if(await s.dispatch(old)||!await s.dispatch({revision:frame.revision,id:frame.tree[0].events.onClick,kind:"onClick"})||calls!==11)throw Error("background token replay");
+ await s.close();
+});
