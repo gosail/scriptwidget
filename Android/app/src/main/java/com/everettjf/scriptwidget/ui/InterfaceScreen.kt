@@ -733,7 +733,7 @@ internal fun NativeInterfacePreview(installation: String, draftPath: String, dra
                     Text("Isolated interface preview", style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = onClose) { Text("Close") }
                 }
-                Text("Draft snapshot · System APIs and persistent storage disabled", style = MaterialTheme.typography.bodySmall)
+                Text("Draft snapshot · simulated reads and temporary storage; no real writes", style = MaterialTheme.typography.bodySmall)
                 HorizontalDivider()
                 val problem = failure
                 val current = frame

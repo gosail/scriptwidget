@@ -2,7 +2,59 @@
 // execution deadlines and termination; never evaluate untrusted code in the UI.
 import { createInterfaceSession } from "./session.js";
 import { normalizePackagePath } from "../packageFiles.js";
-import { copyJSON } from "./payload.js";
+import { copyJSON, boundedUTF8Length } from "./payload.js";
+
+// This capability is issued only by trusted editor hosts. The mock adapter
+// never forwards a request, even if a caller accidentally supplies real grants.
+function previewAdapter() {
+  const store=new Map();
+  const arity={getString:1,getJSON:1,setString:2,setJSON:2,compareAndSetString:3,compareAndSetJSON:3,remove:1,keys:0,clear:0};
+  const fixtures={
+    "calendar.authorizationStatus":"authorized",
+    "calendar.calendars":[{id:"preview-calendar",title:"Sample calendar"}],
+    "calendar.events":{status:"empty",items:[],source:"preview",stale:false,truncated:false},
+    "reminders.authorizationStatus":"authorized",
+    "reminders.lists":[{id:"preview-list",title:"Sample reminders"}],
+    "reminders.items":{status:"empty",items:[],source:"preview",stale:false,truncated:false},
+    "contacts.selected":[{id:"preview-contact",name:"Sample contact",organization:"",phones:[],emails:[]}],
+    "notifications.status":{authorization:"authorized"},
+    "notifications.pending":[],
+    "health.authorizationStatus":"notDisclosed"
+  };
+  const allowed=[...Object.keys(arity).map(name=>"storage."+name),...Object.keys(fixtures)];
+  const invalid=()=>{throw Error("[interface:invalid_arguments]")};
+  const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==="object"?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
+  function invoke(method,args) {
+    if(Object.hasOwn(fixtures,method)){
+      if(args!==null&&(!["calendar.events","reminders.items"].includes(method)||typeof args!=="object"||Array.isArray(args)))invalid();
+      return copyJSON(fixtures[method]);
+    }
+    const name=method.slice(8);
+    if(!method.startsWith("storage.")||!Object.hasOwn(arity,name)||!Array.isArray(args)||args.length!==arity[name])invalid();
+    if(name==="keys")return [...store.keys()].sort();
+    if(name==="clear"){store.clear();return true}
+    const key=args[0];
+    if(typeof key!=="string"||!key||boundedUTF8Length(key,256,"invalid_key")>256)invalid();
+    if(name==="remove"){store.delete(key);return true}
+    const kind=name.endsWith("JSON")?"j":"s", previous=store.get(key);
+    const value=previous?.kind===kind?previous.value:kind==="j"?"{}":"";
+    if(name.startsWith("get"))return kind==="j"?JSON.parse(value):value;
+    const encode=v=>{
+      if(kind==="s"?typeof v!=="string":!v||typeof v!=="object"||Array.isArray(v))invalid();
+      const encoded=kind==="s"?v:JSON.stringify(canonical(v));
+      boundedUTF8Length(encoded,64*1024,"storage_limit");return encoded;
+    };
+    const cas=name.startsWith("compare");
+    if(cas&&encode(args[1])!==value)return false;
+    const next=encode(args[cas?2:1]);
+    let bytes=0;
+    for(const [k,v] of store)if(k!==key)bytes+=boundedUTF8Length(k,256)+boundedUTF8Length(v.value,64*1024);
+    bytes+=boundedUTF8Length(key,256)+boundedUTF8Length(next,64*1024);
+    if(bytes>256*1024||(!store.has(key)&&store.size>=128))throw Error("[interface:storage_limit]");
+    store.set(key,{kind,value:next});return true;
+  }
+  return {methods:allowed,invoke,clear:()=>store.clear()};
+}
 
 // Engine-neutral entry point: native hosts own their JS realm, deadlines,
 // permission checks and renderer. No DOM, Worker or browser globals needed.
@@ -10,6 +62,8 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   if(!prepared?.ok || typeof prepared.code!=="string" || prepared.interface?.entry!=="app.jsx")throw Error("[interface:invalid_prepared]");
   if(typeof evaluate!=="function" || typeof publish!=="function")throw new TypeError("An isolated evaluator and renderer are required");
   let count=0, launchError=null;
+  const preview=methods.includes("preview.local")?previewAdapter():null;
+  if(preview){methods=preview.methods;invoke=preview.invoke;}
   // Trusted native launchers may supply initial system/device snapshots.
   // Never invent values or derive native authority from a package manifest.
   const infoFields={
@@ -19,7 +73,7 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   const info=Object.create(null), infoCapabilities=[];
   for(const [group,fields] of Object.entries(infoFields)){
     info[group]=Object.create(null);
-    const supplied=prepared.hostInfo?.[group];
+    const supplied=preview?null:prepared.hostInfo?.[group];
     if(!supplied||typeof supplied!=="object"||Array.isArray(supplied))continue;
     for(const field of fields){
       if(!Object.hasOwn(supplied,field))continue;
@@ -28,6 +82,7 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
     }
   }
   const session=createInterfaceSession({route,invoke,methods,onError,localCapabilities:["file.exists","file.read","file.readJSON","file.list","file.isDirectory",...infoCapabilities],publish:frame=>{publish(frame);count++}});
+  if(preview)session.whenClosed.then(preview.clear);
   const loaded=new Set(), loading=new Set();
   // Apply the same path policy to imports and snapshot resources, even when
   // the native compiler supplied the prepared data instead of prepareInterface.

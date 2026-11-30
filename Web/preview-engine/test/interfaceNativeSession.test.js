@@ -279,3 +279,22 @@ test("isolated draft manifest cannot mint production capabilities even during na
  if(!await session.dispatch({revision:frame.revision,id:frame.tree.events.onClick,kind:"onClick"})||calls!==0||denied!==8)throw Error("preview leaked production authority");
  await session.close();
 });
+
+test("trusted mock preview is isolated, bounded, and ignores manifest and real grants",async()=>{
+ const open=async methods=>{let g;const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:"",manifest:{permissions:["network"],preview:true},hostInfo:{device:{name:"PRIVATE"}}},methods,publish:()=>{},invoke:()=>{throw Error("REAL RPC")},evaluate:(_,globals)=>{g=globals;g.$render("preview")}});await ready;return {session,g}};
+ const first=await open(["preview.local","http.request","calendar.delete"]), second=await open(["preview.local"]);
+ const {g,session}=first;
+ if(g.$device.isAvailable()||g.$http.isAvailable()||!g.$contacts.isAvailable())throw Error("preview capabilities");
+ if(await g.$storage.getString("k")!=="")throw Error("initial storage");
+ await g.$storage.setString("k","v");if(await second.g.$storage.getString("k")!=="")throw Error("cross-preview storage");
+ if(!await g.$storage.compareAndSetString("k","v","next")||await g.$storage.compareAndSetString("k","v","bad"))throw Error("CAS");
+ await g.$storage.setJSON("json",{b:2,a:1});if(!await g.$storage.compareAndSetJSON("json",{a:1,b:2},{a:3}))throw Error("JSON CAS");
+ if((await g.$contacts.selected())[0].id!=="preview-contact"||(await g.$calendar.events()).source!=="preview")throw Error("fixtures");
+ for(const op of [()=>g.$storage.setString("large","x".repeat(65537)),()=>g.$storage.setJSON("bad",[]),()=>g.fetch("https://example.com"),()=>g.$calendar.delete({}),()=>g.$notifications.schedule({})]){
+  let denied=false;try{await op()}catch{denied=true}if(!denied)throw Error("preview accepted disallowed request");
+ }
+ await session.pause();let denied=false;try{await g.$storage.getString("k")}catch{denied=true}if(!denied)throw Error("paused storage");
+ await session.resume();if(await g.$storage.getString("k")!=="next")throw Error("resume lost storage");
+ await session.close();await second.session.close();
+ const third=await open(["preview.local"]);if(await third.g.$storage.getString("k")!=="")throw Error("restart retained storage");await third.session.close();
+});

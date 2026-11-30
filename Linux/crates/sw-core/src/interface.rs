@@ -25,7 +25,7 @@ pub trait InterfaceRpc: Send + Sync + 'static {
 /// No production capability is granted to editor preview realms.
 pub struct IsolatedInterfaceRpc;
 impl InterfaceRpc for IsolatedInterfaceRpc {
-    fn methods(&self) -> Vec<String> { Vec::new() }
+    fn methods(&self) -> Vec<String> { vec!["preview.local".into()] }
     fn invoke(&self, _: &str, _: Value, _: Arc<AtomicBool>, done: RpcCompletion) {
         done(Err("[interface:preview_denied]".into()));
     }

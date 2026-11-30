@@ -680,7 +680,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
 
     private var methods: [String] {
-        if draft != nil { return [] }
+        if draft != nil { return ["preview.local"] }
         var methods = ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
         if let manifest = package.readManifest() {
             if manifest.permissions.contains(.network) { methods.append("http.request") }
@@ -1086,7 +1086,7 @@ struct ScriptWidgetInterfaceView: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
-                if draft != nil { HStack { Text("Isolated draft preview — system APIs disabled").font(.caption); Spacer(); Button("Close", action: close) }.padding(8) }
+                if draft != nil { HStack { Text("Isolated draft preview — simulated data and temporary storage").font(.caption); Spacer(); Button("Close", action: close) }.padding(8) }
                 if hasAccessControls {
                     HStack {
                         Spacer()

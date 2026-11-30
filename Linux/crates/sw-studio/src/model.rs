@@ -319,7 +319,7 @@ impl Studio {
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(error.to_string()))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The draft did not render.".into()))); }
-        Ok((InterfaceSession { executor, title: "Isolated draft preview — no system APIs or persistent storage".into(), close_requested: Arc::new(AtomicBool::new(false)) }, started))
+        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)) }, started))
     }
 
     pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {

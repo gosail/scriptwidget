@@ -60,5 +60,5 @@ fn isolated_preview_has_no_native_authority() {
     let started = await_turn(executor.start(prepared, json!({})));
     assert!(started.accepted, "{:?}", started.error);
     let frame: Value = serde_json::from_str(&started.frame.unwrap()).unwrap();
-    assert_eq!(frame["tree"], "4");
+    assert_eq!(frame["tree"], "2");
 }

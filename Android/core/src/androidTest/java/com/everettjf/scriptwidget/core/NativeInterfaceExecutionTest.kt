@@ -139,7 +139,7 @@ class NativeInterfaceExecutionTest {
         NativeInterfaceExecutor(scripts, { true }, com.everettjf.scriptwidget.core.runtime.IsolatedInterfaceRPC).use { executor ->
             val started = executor.start(prepared).get(8, TimeUnit.SECONDS)
             assertTrue(started.error, started.accepted)
-            assertEquals("3", JSONObject(started.frame!!).getString("tree"))
+            assertEquals("2", JSONObject(started.frame!!).getString("tree"))
         }
     }
 

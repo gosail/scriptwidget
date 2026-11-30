@@ -232,7 +232,7 @@ public sealed class InterfaceWindow : Window
             {
                 var preview = await CaptureDraftAsync(input, token);
                 if (closed || epoch != generation || !active) return;
-                Title = "Isolated draft preview — no system APIs or persistent storage";
+                Title = "Isolated draft preview — simulated reads and temporary storage";
                 var isolated = executor = new NativeInterfaceExecutor(preview.Scripts, () => !token.IsCancellationRequested, new IsolatedInterfaceRpc());
                 var started = await isolated.Start(preview.Prepared);
                 if (closed || epoch != generation || executor != isolated) return;

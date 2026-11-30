@@ -19,7 +19,7 @@ public interface IInterfaceRpc
 /// <summary>Draft preview has no installed-package or system authority.</summary>
 public sealed class IsolatedInterfaceRpc : IInterfaceRpc
 {
-    public IReadOnlySet<string> Methods { get; } = new HashSet<string>();
+    public IReadOnlySet<string> Methods { get; } = new HashSet<string> { "preview.local" };
     public Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation) =>
         Task.FromResult("{\"ok\":false,\"error\":\"[interface:preview_denied]\"}");
 }

@@ -51,7 +51,7 @@ public sealed class NativeInterfaceExecutionTests(ScriptRuntimeFixture runtime) 
         using var executor = new NativeInterfaceExecutor(runtime.Scripts, () => true, new IsolatedInterfaceRpc());
         var start = await executor.Start(prepared);
         Assert.True(start.Accepted, start.Error);
-        Assert.Equal("4", Json.ParseObject(start.Frame!)["tree"]!.GetValue<string>());
+        Assert.Equal("2", Json.ParseObject(start.Frame!)["tree"]!.GetValue<string>());
     }
 
     [Fact]

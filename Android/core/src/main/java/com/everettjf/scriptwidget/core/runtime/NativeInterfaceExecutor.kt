@@ -24,7 +24,7 @@ interface InterfaceRPC {
  * manifest declares every permission. Never forward a preview call to a
  * production storage, network or system service. */
 object IsolatedInterfaceRPC : InterfaceRPC {
-    override val methods: Set<String> = emptySet()
+    override val methods: Set<String> = setOf("preview.local")
     override fun invoke(method: String, arguments: Any?): CompletableFuture<String> =
         CompletableFuture.completedFuture("""{"ok":false,"error":"[interface:preview_denied]"}""")
 }
