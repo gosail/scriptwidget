@@ -348,11 +348,64 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 context["$console"] = ScriptWidgetRuntimeConsole.self
                 context["__nativeStorage"] = ScriptWidgetRuntimeStorage.self
                 storageObject = context.objectForKeyedSubscript("__nativeStorage")
+                // Capture existing JSExport services in a trusted closure. The
+                // exported objects themselves must never become script globals.
+                context["__nativeHTTP"] = ScriptWidgetRuntimeHttp.self
+                context["__nativeCalendar"] = ScriptWidgetRuntimeCalendar.self
+                context["__nativeReminders"] = ScriptWidgetRuntimeReminders.self
                 // Capture the trusted evaluator before installing the existing
                 // guarded dynamic-code wrappers. Only host-compiled source enters it.
                 let evaluator = context.evaluateScript(#"""
-                    (function(AsyncFunction, nativeEval) {
-                        return function(core, publish, invoke, methods, fail) {
+                    (function(AsyncFunction, nativeEval, http, calendar, reminders) {
+                        const parse = JSON.parse, stringify = JSON.stringify;
+                        const methods = Object.freeze({
+                            "calendar.authorizationStatus": () => calendar.authorizationStatus(),
+                            "calendar.calendars": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return calendar.calendars(); },
+                            "calendar.events": args => calendar.events(args),
+                            "reminders.authorizationStatus": () => reminders.authorizationStatus(),
+                            "reminders.lists": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return reminders.lists(); },
+                            "reminders.items": args => reminders.items(args),
+                            "http.request": job => {
+                                if (!job || typeof job.url !== "string") throw Error("[interface:invalid_arguments]");
+                                const params = {};
+                                if (job.headers !== undefined) params.headers = job.headers;
+                                if (job.timeout !== undefined) params.timeoutInterval = job.timeout;
+                                if (job.base64 === true) params.responseType = "base64";
+                                if (job.body !== undefined) {
+                                    if (typeof job.body !== "string") throw Error("[interface:invalid_arguments]");
+                                    if (job.jsonBody === true) {
+                                        const body = parse(job.body);
+                                        if (body && typeof body === "object" && !Array.isArray(body)) params.body = body;
+                                        else {
+                                            params.body = job.body;
+                                            params.headers = {...params.headers};
+                                            if (!Object.keys(params.headers).some(name => name.toLowerCase() === "content-type")) params.headers["Content-Type"] = "application/json";
+                                        }
+                                    } else params.body = job.body;
+                                }
+                                switch (job.method) {
+                                case "GET": return job.metadata === true ? http.getResponse(job.url, params) : http.get(job.url, params);
+                                case "POST": return http.post(job.url, params);
+                                case "PUT": return http.put(job.url, params);
+                                case "PATCH": return http.patch(job.url, params);
+                                case "DELETE": return http.delete(job.url, params);
+                                default: throw Error("[interface:invalid_arguments]");
+                                }
+                            }
+                        });
+                        return function(core, publish, invoke, grants, fail, authorize) {
+                            const request = async (method, json) => {
+                                if (!Object.hasOwn(methods, method)) return invoke(method, json);
+                                const token = authorize(method);
+                                if (!token) throw Error("[interface:bridge_denied]");
+                                const args = parse(json);
+                                if (method.endsWith(".authorizationStatus") && args !== null) throw Error("[interface:invalid_arguments]");
+                                if ((method === "calendar.events" || method === "reminders.items") &&
+                                    args !== null && (typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
+                                const value = await methods[method](args);
+                                if (authorize(method) !== token) throw Error("[interface:cancelled]");
+                                return stringify({ok:true,value:value ?? null});
+                            };
                             return core.createNativeInterfaceDriver({
                                 evaluate: function(code, globals) {
                                     for (const [key,value] of Object.entries(globals))
@@ -360,12 +413,15 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                     return new AsyncFunction(...Object.keys(globals),code)(...Object.values(globals));
                                 },
                                 evaluateImport: code => nativeEval(code),
-                                publish, invoke, methods, onError: fail
+                                publish, invoke: request, methods: grants, onError: fail
                             });
                         };
-                    })(Object.getPrototypeOf(async function(){}).constructor, eval)
+                    })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders)
                     """#)
-                context.evaluateScript("delete globalThis.__nativeStorage;")
+                context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders;")
+                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders"].allSatisfy({
+                    context.objectForKeyedSubscript($0)?.isUndefined == true
+                }) else { throw bridgeError("[interface:bridge_exposed]") }
                 ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession,
                                                    operationAllowed: { [weak self] in self?.operationAllowed == true })
                 context.evaluateScript(core)
@@ -380,12 +436,16 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                     self?.invoke(method, argsJSON: args) ?? #"{"ok":false,"error":"[interface:closed]"}"#
                 }
                 let problem: @convention(block) (String) -> Void = { [weak self] message in self?.fail(message) }
-                guard let publishValue = JSValue(object: sendFrame, in: context),
+                let authorize: @convention(block) (String) -> String = { [weak self] method in
+                    self?.authorizationToken(for: method) ?? ""
+                }
+                guard let authorizationValue = JSValue(object: authorize, in: context),
+                      let publishValue = JSValue(object: sendFrame, in: context),
                       let invokeValue = JSValue(object: invoke, in: context),
                       let errorValue = JSValue(object: problem, in: context),
                       let factory = evaluator,
                       let coreValue = context.objectForKeyedSubscript("ScriptWidgetInterfaceCore"),
-                      let driver = factory.call(withArguments: [coreValue, publishValue, invokeValue, self.methods, errorValue]),
+                      let driver = factory.call(withArguments: [coreValue, publishValue, invokeValue, self.methods, errorValue, authorizationValue]),
                       !driver.isUndefined, !driver.isNull else { throw bridgeError("Native interface driver unavailable.") }
                 self.driver = driver
                 context.exceptionHandler = { [weak self] _, error in
@@ -443,7 +503,27 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
 
     private var methods: [String] {
-        ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
+        var methods = ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
+        if let manifest = package.readManifest() {
+            if manifest.permissions.contains(.network) { methods.append("http.request") }
+            if manifest.permissions.contains(.calendar) {
+                methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events"]
+            }
+            if manifest.permissions.contains(.reminders) {
+                methods += ["reminders.authorizationStatus", "reminders.lists", "reminders.items"]
+            }
+        }
+        return methods
+    }
+
+    // Revalidate the live owner, manifest and foreground turn before invoking
+    // an asynchronous service and again before its response enters the realm.
+    // Writes and permission prompts stay outside this read-only bridge.
+    private func authorizationToken(for method: String) -> String {
+        guard methods.contains(method), (try? validateOwner()) != nil else { return "" }
+        lock.lock(); defer { lock.unlock() }
+        guard foreground, state.executionSession.isActive else { return "" }
+        return operation?.uuidString ?? ""
     }
     private func invoke(_ method: String, argsJSON: String) -> String {
         do {

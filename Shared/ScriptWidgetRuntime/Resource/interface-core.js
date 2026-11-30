@@ -424,9 +424,10 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
         Object.entries(options.headers).some(([name,value])=>!name||name.length>128||typeof value!=="string"||value.length>8192))throw Error("[interface:invalid_arguments]");
       job.headers=options.headers;
     }
-    if(options.timeout!==undefined){
-      if(typeof options.timeout!=="number"||!Number.isFinite(options.timeout)||options.timeout<=0)throw Error("[interface:invalid_arguments]");
-      job.timeout=options.timeout;
+    const timeout=options.timeoutInterval??options.timeout;
+    if(timeout!==undefined){
+      if(typeof timeout!=="number"||!Number.isFinite(timeout)||timeout<=0)throw Error("[interface:invalid_arguments]");
+      job.timeout=timeout;
     }
     if(options.body!==undefined){
       if(typeof options.body==="string")job.body=options.body;
@@ -444,7 +445,20 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
     delete:(url,params)=>httpRequest("DELETE",url,params)
   });
   const fetch=$http.get;
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const dataService=(group,readNames,writeNames)=>{
+    const request=(name,args=null)=>session.globals.$ui.request(group+"."+name,args);
+    const available=()=>session.globals.$ui.isAvailable(group+".authorizationStatus");
+    return Object.freeze({
+      isAvailable:available,
+      authorizationStatus:async()=>available()?request("authorizationStatus"):"unavailable",
+      requestAuthorization:()=>request("requestAuthorization"),
+      ...Object.fromEntries(readNames.map(name=>[name,(options=null)=>request(name,options)])),
+      ...Object.fromEntries(writeNames.map(name=>[name,options=>request(name,options)]))
+    });
+  };
+  const $calendar=dataService("calendar",["calendars","events"],["create","update"]);
+  const $reminders=dataService("reminders",["lists","items"],["create","update","setCompleted"]);
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");

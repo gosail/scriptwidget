@@ -178,3 +178,20 @@ test("no network capability means no HTTP host call",async()=>{
   if(g.$http.isAvailable()||!denied||called)throw Error("ungranted HTTP");
   await session.close();
 });
+
+test("calendar and reminder facades distinguish read authority from unavailable writes",async()=>{
+  let g;const calls=[];
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},
+    methods:["calendar.authorizationStatus","calendar.events","reminders.authorizationStatus","reminders.items"],
+    invoke:async(m,args)=>{calls.push([m,args]);return m.endsWith("authorizationStatus")?"authorized":{items:[]}}});
+  await ready;
+  if(!g.$calendar.isAvailable()||!g.$reminders.isAvailable()||await g.$calendar.authorizationStatus()!=="authorized")throw Error("capability status");
+  await g.$calendar.events({start:"2026-12-01",end:"2026-12-02"});await g.$reminders.items({completed:false});
+  if(calls[1][0]!=="calendar.events"||calls[1][1].start!=="2026-12-01"||calls[2][0]!=="reminders.items")throw Error("read mapping");
+  for(const operation of [()=>g.$calendar.create({title:"x"}),()=>g.$reminders.setCompleted({id:"x"}),()=>g.$calendar.requestAuthorization()]){
+    let denied=false;try{await operation()}catch{denied=true}if(!denied)throw Error("ungranted write or prompt");
+  }
+  if(calls.length!==3)throw Error("unauthorized operation forwarded");
+  await session.pause();if(await g.$reminders.authorizationStatus()!=="unavailable")throw Error("paused availability");
+  await session.close();
+});
