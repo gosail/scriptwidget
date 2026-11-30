@@ -20,7 +20,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public List<Record> Records = [];
         public int Pending;
         public bool Mounted = true, Updating;
-        public string Handler => Node.Handler("onInput") is { Length: > 0 } input ? input : Node.Handler("onChange");
+        public string Handler => Node.Handler("onInput").Length > 0 ? "onInput" : "onChange";
     }
     private List<Record> records = [];
     private InterfaceFrame? frame;
@@ -74,7 +74,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     }
     private void Send(Record record, string kind, JsonNode? value, bool input)
     {
-        if (!active || !record.Mounted || record.Updating || record.Node.Props.OptBoolean("disabled")) return;
+        if (!active || !record.Mounted || record.Updating || record.Node.Props.OptBoolean("disabled") || record.View is Control { IsEnabled: false }) return;
         if (record.Node.Handler(kind).Length == 0) return;
         var sequence = dispatch(record.Node, kind, value, input);
         if (sequence > 0) record.Pending = sequence;
