@@ -50,3 +50,37 @@ test("native driver closes during pending startup and rejects late results",asyn
   release('{"ok":true,"value":"late"}');await Promise.resolve();
   if(frames)throw Error("late frame accepted");
 });
+
+test("idle native driver retains script state and emits lifecycle callbacks",async()=>{
+  const frames=[],calls=[];
+  const evaluate=(code,globals)=>new (Object.getPrototypeOf(async function(){}).constructor)(...Object.keys(globals),code)(...Object.values(globals));
+  const driver=createNativeInterfaceDriver({evaluate,publish:json=>frames.push(JSON.parse(json)),methods:["storage.setString"],
+    invoke:(method,args)=>{calls.push(JSON.parse(args));return '{"ok":true,"value":true}'}});
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:'async function $main(){let n=0;const draw=()=>$render($element.createElement("button",{onClick:()=>{n++;draw()}},[n]));$ui.on("pause",()=>{n+=10});$ui.on("resume",async()=>{await $storage.setString("n",String(n));draw()});draw()}'};
+  const call=(method,...args)=>new Promise(resolve=>driver[method](...args,resolve));
+  if(!await call("start",JSON.stringify(prepared),"{}"))throw Error("startup failed");
+  const first=frames[0],event=JSON.stringify({revision:1,id:first.tree.events.onClick,kind:"onClick"});
+  if(!await call("dispatch",event)||!await call("pause"))throw Error("pause failed");
+  if(await call("dispatch",event))throw Error("paused dispatch accepted");
+  if(!await call("resume"))throw Error("resume failed");
+  if(frames.at(-1).tree.children[0]!=="11"||calls[0][1]!=="11")throw Error("state lost across pause");
+  if(!await call("dispatch",event)||frames.at(-1).tree.children[0]!=="12")throw Error("resumed event lost");
+  driver.close();
+});
+
+test("busy native driver refuses suspension and rejects oversized JSON before execution",async()=>{
+  let release,frames=[];
+  const evaluate=(code,globals)=>new (Object.getPrototypeOf(async function(){}).constructor)(...Object.keys(globals),code)(...Object.values(globals));
+  const driver=createNativeInterfaceDriver({evaluate,publish:j=>frames.push(JSON.parse(j)),methods:["storage.getString"],invoke:()=>new Promise(r=>release=r)});
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:'async function $main(){$render($element.createElement("button",{onClick:async()=>{await $storage.getString("x");$render("late")}},[]))}'};
+  const call=(method,...args)=>new Promise(resolve=>driver[method](...args,resolve));
+  if(!await call("start",JSON.stringify(prepared),"{}"))throw Error("startup");
+  const event={revision:1,id:frames[0].tree.events.onClick,kind:"onClick"};
+  if(await call("dispatch",JSON.stringify({...event,value:"雪".repeat(30000)})))throw Error("oversize event accepted");
+  const action=call("dispatch",JSON.stringify(event));await Promise.resolve();await Promise.resolve();
+  if(await call("pause"))throw Error("busy suspension accepted");
+  driver.close();
+  if(await action)throw Error("closed action accepted");
+  release?.('{"ok":true,"value":"late"}');await Promise.resolve();
+  if(frames.length!==1)throw Error("late frame");
+});
