@@ -195,3 +195,20 @@ test("calendar and reminder facades distinguish read authority from unavailable 
   await session.pause();if(await g.$reminders.authorizationStatus()!=="unavailable")throw Error("paused availability");
   await session.close();
 });
+
+test("system and device snapshots preserve synchronous Widget getters without invented capabilities",async()=>{
+  let g;
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:"",hostInfo:{system:{platform:"linux",timeZone:{identifier:"Asia/Tokyo"},arbitrary:"hidden"},device:{language:"ja"}}};
+  const {session,ready}=beginInterface({prepared,evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},invoke:async()=>{throw Error("snapshot unexpectedly used RPC")}});
+  await ready;
+  prepared.hostInfo.system.platform="mutated";
+  g.$system.timeZone().identifier="modified";
+  if(g.$system.platform()!=="linux"||g.$system.timeZone().identifier!=="Asia/Tokyo"||g.$device.language()!=="ja")throw Error("snapshot not isolated");
+  if(!g.$system.isAvailable()||!g.$ui.isAvailable("system.platform")||g.$ui.isAvailable("device.screen")||g.$ui.isAvailable("system.arbitrary"))throw Error("bad capability");
+  let denied=false;try{g.$device.screen()}catch(e){denied=e.message.includes("unsupported_platform")}
+  if(!denied)throw Error("fake screen data");
+  await session.pause();if(g.$device.isAvailable())throw Error("paused snapshot");
+  await session.resume();if(g.$device.language()!=="ja")throw Error("snapshot lost on resume");
+  await session.close();denied=false;try{g.$system.platform()}catch(e){denied=e.message.includes("closed")}
+  if(!denied)throw Error("closed snapshot available");
+});

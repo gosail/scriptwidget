@@ -290,7 +290,7 @@ impl Studio {
     pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
         let item = self.library.find_by_installation(installation).filter(InstalledPackage::has_interface)
             .ok_or_else(|| StudioError("The widget interface is disabled or no longer installed.".into()))?;
-        let prepared = self.runtime.compiler().prepare_interface(&item.files()).map_err(|error| StudioError(error.message))?;
+        let mut prepared = self.runtime.compiler().prepare_interface(&item.files()).map_err(|error| StudioError(error.message))?;
         let snapshot = prepared.opt_object("fileSnapshot").cloned().ok_or_else(|| StudioError("Missing interface snapshot".into()))?;
         let expected = Arc::new(snapshot);
         let studio = self.clone();
@@ -317,6 +317,12 @@ impl Studio {
         let close_requested = Arc::new(AtomicBool::new(false));
         let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0) });
         let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, rpc)?);
+        let mut system = sw_core::api::system::system_info();
+        let mut device = sw_core::api::system::device_info(sw_core::api::system::Screen::default());
+        // CLI/Widget fallback values do not describe this GPUI window.
+        for name in ["brightness", "thermalState", "reduceMotionEnabled"] { system.remove(name); }
+        device.remove("screen");
+        prepared.insert("hostInfo".into(), serde_json::json!({"system":system,"device":device}));
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(format!("Interface startup failed: {error}")))?;
         if !started.accepted { return Err(StudioError(started.error.unwrap_or("The interface did not render.".into()))); }

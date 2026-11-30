@@ -330,7 +330,34 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 imports[path] = ["ok": false, "message": error.localizedDescription]
             }
         }
-        return ["ok": true, "interface": ["entry": "app.jsx"], "code": code, "imports": imports, "fileSnapshot": sourceFiles]
+        // Foundation-backed values can be captured on the execution lane.
+        // Screen, appearance and other UI-dependent data require a separate
+        // window snapshot; don't substitute fake defaults.
+        let hostInfo: [String: Any] = [
+            "system": [
+                "appInfo": ScriptWidgetRuntimeSystem.appInfo() as Any,
+                "locale": ScriptWidgetRuntimeSystem.locale(),
+                "preferredLanguages": ScriptWidgetRuntimeSystem.preferredLanguages(),
+                "timeZone": ScriptWidgetRuntimeSystem.timeZone() as Any,
+                "is24HourClock": ScriptWidgetRuntimeSystem.is24HourClock(),
+                "calendarInfo": ScriptWidgetRuntimeSystem.calendarInfo() as Any,
+                "systemUptime": ScriptWidgetRuntimeSystem.systemUptime(),
+                "memory": ScriptWidgetRuntimeSystem.memory() as Any,
+                "thermalState": ScriptWidgetRuntimeSystem.thermalState(),
+                "lowPowerMode": ScriptWidgetRuntimeSystem.lowPowerMode(),
+                "platform": ScriptWidgetRuntimeSystem.platform(),
+                "processName": ScriptWidgetRuntimeSystem.processName(),
+                "osVersionString": ScriptWidgetRuntimeSystem.osVersionString(),
+                "processorCount": ScriptWidgetRuntimeSystem.processorCount(),
+                "activeProcessorCount": ScriptWidgetRuntimeSystem.activeProcessorCount()
+            ] as [String: Any],
+            "device": [
+                "language": ScriptWidgetRuntimeDevice.language(),
+                "totalDiskSpace": ScriptWidgetRuntimeDevice.totalDiskSpace(),
+                "freeDiskSpace": ScriptWidgetRuntimeDevice.freeDiskSpace()
+            ] as [String: Any]
+        ]
+        return ["ok": true, "interface": ["entry": "app.jsx"], "code": code, "imports": imports, "fileSnapshot": sourceFiles, "hostInfo": hostInfo]
     }
 
     func start(routeJSON: String, complete: @escaping (Bool) -> Void) {

@@ -10,7 +10,24 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   if(!prepared?.ok || typeof prepared.code!=="string" || prepared.interface?.entry!=="app.jsx")throw Error("[interface:invalid_prepared]");
   if(typeof evaluate!=="function" || typeof publish!=="function")throw new TypeError("An isolated evaluator and renderer are required");
   let count=0, launchError=null;
-  const session=createInterfaceSession({route,invoke,methods,onError,localCapabilities:["file.exists","file.read","file.readJSON","file.list","file.isDirectory"],publish:frame=>{publish(frame);count++}});
+  // Trusted native launchers may supply initial system/device snapshots.
+  // Never invent values or derive native authority from a package manifest.
+  const infoFields={
+    system:["appInfo","locale","preferredLanguages","timeZone","is24HourClock","calendarInfo","systemUptime","memory","thermalState","lowPowerMode","brightness","reduceMotionEnabled","platform","hostName","processName","osVersionString","processorCount","activeProcessorCount"],
+    device:["screen","language","model","name","battery","systemVersion","isdarkmode","totalDiskSpace","freeDiskSpace"]
+  };
+  const info=Object.create(null), infoCapabilities=[];
+  for(const [group,fields] of Object.entries(infoFields)){
+    info[group]=Object.create(null);
+    const supplied=prepared.hostInfo?.[group];
+    if(!supplied||typeof supplied!=="object"||Array.isArray(supplied))continue;
+    for(const field of fields){
+      if(!Object.hasOwn(supplied,field))continue;
+      info[group][field]=copyJSON(supplied[field]);
+      infoCapabilities.push(group+"."+field);
+    }
+  }
+  const session=createInterfaceSession({route,invoke,methods,onError,localCapabilities:["file.exists","file.read","file.readJSON","file.list","file.isDirectory",...infoCapabilities],publish:frame=>{publish(frame);count++}});
   const loaded=new Set(), loading=new Set();
   // Apply the same path policy to imports and snapshot resources, even when
   // the native compiler supplied the prepared data instead of prepareInterface.
@@ -102,7 +119,17 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   };
   const $calendar=dataService("calendar",["calendars","events"],["create","update"]);
   const $reminders=dataService("reminders",["lists","items"],["create","update","setCompleted"]);
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const infoService=group=>Object.freeze({
+    isAvailable:()=>session.isActive()&&Object.keys(info[group]).length>0,
+    ...Object.fromEntries(infoFields[group].map(field=>[field,()=>{
+      if(!session.isOpen())throw Error("[interface:closed]");
+      if(!session.isActive())throw Error("[interface:paused]");
+      if(!Object.hasOwn(info[group],field))throw Error("[interface:unsupported_platform]");
+      return copyJSON(info[group][field]);
+    }]))
+  });
+  const $system=infoService("system"),$device=infoService("device");
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");
