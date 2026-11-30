@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -47,7 +49,8 @@ pub type ImportValidator<'a> = &'a dyn Fn(&dyn PackageFiles) -> Result<(), Packa
 /// library entry has the same identity after case folding and NFC
 /// normalization.
 ///
-/// Mutations are serialized per store instance; use one instance per library.
+/// Mutations are serialized across cooperating processes using a lock on the
+/// library directory inode. No lock file is inserted into the package inventory.
 #[derive(Debug)]
 pub struct PackageStore {
     library: PathBuf,
@@ -94,7 +97,7 @@ impl PackageStore {
     ///
     /// Fails with `invalid_name` when `recommended` is invalid or no name is free.
     pub fn unique_name(&self, recommended: &str) -> Result<String, PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         self.unique_name_locked(recommended)
     }
 
@@ -147,7 +150,7 @@ impl PackageStore {
             file_writer::write(prepared, &entry, main_source.as_bytes())?;
             file_writer::write(prepared, manifests::FILE_NAME, &manifest_bytes)?;
             tree::validate_tree(prepared, &self.limits)?;
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             if !self.free(name)? {
                 return Err(PackageError::new(codes::PACKAGE_EXISTS, "A package with this name already exists."));
             }
@@ -197,7 +200,7 @@ impl PackageStore {
         if let Some(validate) = validate {
             validate(&files)?;
         }
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let installed = self.unique_name_locked(&name)?;
         let destination = safe_files::child(&self.library, &installed);
         extracted.move_to(&destination)?;
@@ -228,7 +231,7 @@ impl PackageStore {
                 let bytes = files.read_bytes_up_to(&path, self.limits.maximum_file_bytes).ok_or_else(|| PackageError::new(codes::UNSAFE_FILE, "Package file could not be verified."))?;
                 file_writer::write(prepared, &path, &bytes)?;
             }
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             let copy = self.unique_name_locked(&names::with_suffix(name, " Remix"))?;
             if let Some(manifest) = &mut manifest {
                 manifest.insert("id".into(), Value::String(manifests::fresh_id()));
@@ -246,7 +249,7 @@ impl PackageStore {
     /// unchanged, as in Swift. `new_name` must be valid and free; a change of
     /// case only is refused as ambiguous.
     pub fn rename(&self, name: &str, new_name: &str) -> Result<PackageInfo, PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let source = self.existing(name)?;
         require_valid(new_name)?;
         let destination = safe_files::child(&self.library, new_name);
@@ -263,7 +266,7 @@ impl PackageStore {
     /// atomic rename into staging, so it disappears at once; its contents are
     /// then removed without following links.
     pub fn delete(&self, name: &str) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         let moved = safe_files::new_work_directory(&self.staging, "delete").is_ok_and(|work| {
             let moved = std::fs::rename(&directory, safe_files::child(&work, "package")).is_ok();
@@ -283,7 +286,7 @@ impl PackageStore {
     /// file writer for the path, link and size rules. A new file is refused
     /// once the package holds 500 files.
     pub fn write_file(&self, name: &str, relative_path: &str, bytes: &[u8]) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         let files = DiskPackageFiles::new(&directory);
         if !files.exists(relative_path) && files.list()?.len() >= self.limits.maximum_file_count {
@@ -296,7 +299,7 @@ impl PackageStore {
     /// cooperating editors in this store, and detects external changes
     /// immediately before publication without replacing another installation.
     pub fn write_file_if_current(&self, name: &str, relative_path: &str, expected: &[u8], bytes: &[u8], verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         let files = DiskPackageFiles::new(&directory);
         let current = || verify_owner(&directory) &&
@@ -311,7 +314,7 @@ impl PackageStore {
     /// Serializes with this store's ordinary writes; external editors are
     /// detected by checking the manifest again immediately before commit.
     pub fn configure_interface(&self, name: &str, expected: &str, enabled: bool, verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         let files = DiskPackageFiles::new(&directory);
         let conflict = || PackageError::new(codes::STORAGE_UNAVAILABLE, "Installation or manifest changed; reopen the editor.");
@@ -347,7 +350,7 @@ impl PackageStore {
     /// Removes one file of an installed package, under the path and link
     /// rules of the package file writer. A file that is already gone is not an error.
     pub fn delete_file(&self, name: &str, relative_path: &str) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         file_remover::remove(&directory, relative_path)
     }
@@ -363,8 +366,30 @@ impl PackageStore {
         DiskPackageFiles::new(directory).read_bytes_up_to(relative_path, MAX_FILE_BYTES).ok_or_else(|| PackageError::new(codes::FILE_NOT_FOUND, format!("File not found: {relative_path}")))
     }
 
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> Result<(MutexGuard<'_, ()>, OwnedFd), PackageError> {
+        let local = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.library)
+            .map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library is unavailable.", error))?;
+        let directory = safe_files::open_directory(&self.library)
+            .map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library is unavailable.", error))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // An open directory descriptor refers to the shared library inode,
+            // not a package file that can be replaced by atomic publication.
+            // SAFETY: directory owns a valid descriptor for this call.
+            if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok((local, directory));
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+                return Err(PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library could not be locked.", error));
+            }
+            if Instant::now() >= deadline {
+                return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "The widget library is busy; retry the operation."));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Runs `build` on a fresh staging directory that is removed afterwards unless it was published.

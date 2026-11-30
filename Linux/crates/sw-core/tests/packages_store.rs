@@ -646,3 +646,30 @@ fn editor_save_rejects_stale_source_and_owner_before_publication() {
     assert_eq!(fixture.read_text("Test", "main.jsx"), "first editor");
     assert_eq!(tree(&fixture.in_library("Test")), ["main.jsx", "widget.json"]);
 }
+
+
+#[test]
+fn independent_process_cannot_publish_while_library_transaction_is_held() {
+    use std::os::fd::AsRawFd;
+    const CHILD: &str = "SW_TEST_PACKAGE_LOCK_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let store = PackageStore::new(root.join("library"), root.join("staging"));
+        assert!(store.write_file("Test", "main.jsx", b"blocked").is_err());
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let directory = std::fs::File::open(&fixture.library).unwrap();
+    // SAFETY: directory is open for the entire child execution.
+    assert_eq!(unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "independent_process_cannot_publish_while_library_transaction_is_held", "--nocapture"])
+        .env(CHILD, fixture.library.parent().unwrap()).output().unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    assert_eq!(fixture.read_text("Test", "main.jsx"), SOURCE);
+    drop(directory);
+    fixture.store.write_file("Test", "main.jsx", b"after release").unwrap();
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "after release");
+}
