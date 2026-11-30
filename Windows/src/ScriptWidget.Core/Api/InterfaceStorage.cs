@@ -14,7 +14,7 @@ public sealed class InterfaceStorage(StorageModule storage, ExecutionRequest req
         ["compareAndSetString"]=3, ["compareAndSetJSON"]=3, ["remove"]=1, ["keys"]=0, ["clear"]=0,
     };
     public static IReadOnlySet<string> Methods { get; } = Arity.Keys.Select(name => "storage." + name).ToHashSet(StringComparer.Ordinal);
-    public JsonNode? Invoke(string method, JsonNode? arguments)
+    public JsonNode? Invoke(string method, JsonNode? arguments, Func<bool>? ownerIsCurrent = null)
     {
         if (!Methods.Contains(method) || arguments is not JsonArray args ||
             !Arity.TryGetValue(method["storage.".Length..], out var length) || args.Count != length)
@@ -38,7 +38,7 @@ public sealed class InterfaceStorage(StorageModule storage, ExecutionRequest req
             case "compareAndSetString": case "compareAndSetJSON": operation = "cas"; payload["t"]=type; payload["expected"]=Value(1); payload["v"]=Value(2); break;
             default: operation = name; break;
         }
-        var result = Json.Parse(storage.Call(request, "storage." + operation, Json.Stringify(payload)) ?? "null");
+        var result = Json.Parse(storage.CallGuarded(request, "storage." + operation, Json.Stringify(payload), ownerIsCurrent) ?? "null");
         if (operation != "get") return result;
         var entry = result as JsonObject;
         var stored = entry.OptString("t") == type ? entry.OptStringOrNull("v") : null;
