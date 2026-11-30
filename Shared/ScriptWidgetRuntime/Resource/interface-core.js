@@ -98,17 +98,26 @@ function validOwner(owner) {
   return owner;
 }
 
+// Shared exact UTF-8 budget, including JSON escaping and astral characters.
+// No TextEncoder dependency: this module runs in JavaScriptCore and QuickJS.
+function boundedUTF8Length(text,limit,code="payload_limit"){
+  if(typeof text!=="string")throw Error("[interface:invalid_payload]");
+  let bytes=0;
+  for(const character of text){
+    const cp=character.codePointAt(0);
+    bytes+=cp<=0x7f?1:cp<=0x7ff?2:cp<=0xffff?3:4;
+    if(bytes>limit)throw Error("[interface:"+code+"]");
+  }
+  return bytes;
+}
+
 function copyJSON(value) {
   let count=0, bytes=0;
   const seen=new Set();
   function charge(text){
     // Count UTF-8 bytes of the JSON representation without allocating a
     // second potentially huge byte array. Reject during traversal.
-    for(const character of text){
-      const code=character.codePointAt(0);
-      bytes+=code<=0x7f?1:code<=0x7ff?2:code<=0xffff?3:4;
-      if(bytes>512*1024)throw new Error("[interface:payload_limit]");
-    }
+    bytes+=boundedUTF8Length(text,512*1024-bytes);
   }
   function copy(v,depth) {
     if (++count>4096 || depth>24) throw new Error("[interface:payload_limit]");
@@ -143,7 +152,7 @@ function copyJSON(value) {
     seen.delete(v);return out;
   }
   const result=copy(value,0);
-  if(JSON.stringify(result).length>512*1024)throw new Error("[interface:payload_limit]");
+  boundedUTF8Length(JSON.stringify(result),512*1024);
   return result;
 }
 
@@ -177,7 +186,8 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
     requireOpen();
     if (!active) fail("paused");
     const nextHandlers = new Map(), nextIdentities = new Map();
-    let count = 0;
+    let count = 0, contentBytes = 0;
+    const charge = value => {contentBytes += boundedUTF8Length(JSON.stringify(value),512*1024-contentBytes,"tree_limit")};
     const nextRevision = revision + 1;
     // The DOM renderer flattens nested arrays and ignores empty children.
     // Share a sibling identity space across those same array boundaries;
@@ -187,7 +197,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
       if (value === null || value === undefined || typeof value === "boolean") return null;
       if (Array.isArray(value)) return value.map(x => visit(x,depth+1,parentPath,siblings));
       const index=siblings.index++;
-      if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) return String(value);
+      if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
       const key=value.props.key;
       if(key!==undefined&&(typeof key!=="string"&&!Number.isSafeInteger(key)||String(key).length>128))fail("invalid_key");
@@ -195,6 +205,8 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
       if(siblings.keys.has(part))fail("duplicate_key");siblings.keys.add(part);
       const path=parentPath+"/"+part;
       const props = Object.create(null), events = Object.create(null);
+      if(Object.keys(value.props).length>128)fail("tree_limit");
+      charge(value.tag);
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
         if (item === undefined) continue;
@@ -210,14 +222,17 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
         } else {
           if (/^on/i.test(key) || typeof item === "function") fail("invalid_prop");
           props[key] = copyJSON(item);
+          charge(key);charge(props[key]);
         }
       }
       return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()})};
     }
     const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
-    if (JSON.stringify(tree).length > 512 * 1024) fail("tree_limit");
+    // Validate the complete frame, not just its UTF-16 tree length. The
+    // incremental charge above prevents accumulating many large prop values.
     // Publish a data-only snapshot; callbacks stay in this realm.
     const snapshot = {revision:nextRevision, tree, ...(inputAck?{inputAck}:{})};
+    boundedUTF8Length(JSON.stringify(snapshot),512*1024,"tree_limit");
     const previous = handlers, previousIdentities = identities, previousRevision = revision;
     handlers = nextHandlers; identities=nextIdentities; revision = nextRevision;
     try { publish(snapshot); }
@@ -289,8 +304,11 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
     for(const request of pendingRequests)request.cancel();
     pendingRequests.clear();
   }
-  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); emit("pause"); } }
-  function resume() { if (!closed && !active) { active=true; emit("resume"); } }
+  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); return emit("pause"); } return Promise.resolve(); }
+  function resume() { if (!closed && !active) { active=true; return emit("resume"); } return Promise.resolve(); }
+  // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
+  // user continuations in flight. Detached RPC also prevents idle suspension.
+  const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0;
   let closing=null;
   function close() {
     if (closed) return closing;
@@ -321,7 +339,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent});
 }
 
 
@@ -397,12 +415,16 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
     if(phase!=="idle"){finish(complete,false,"[interface:already_started]");return}
     phase="starting";const epoch=++generation;
     try{
+      boundedUTF8Length(preparedJSON,32*1024*1024);
+      boundedUTF8Length(routeJSON,8192);
       const prepared=JSON.parse(preparedJSON),route=JSON.parse(routeJSON);
       const handle=beginInterface({prepared,route,evaluate,evaluateImport,methods:granted,
-        publish:frame=>{if(generation===epoch&&(phase==="starting"||phase==="ready"))publish(JSON.stringify(frame))},
+        publish:frame=>{if(generation===epoch&&["starting","ready","resuming"].includes(phase))publish(JSON.stringify(frame))},
         invoke:async(method,args)=>{
-          if(generation!==epoch||!["starting","ready"].includes(phase))throw Error("[interface:cancelled]");
-          const result=JSON.parse(await invoke(method,JSON.stringify(copyJSON(args))));
+          if(generation!==epoch||!["starting","ready","resuming"].includes(phase))throw Error("[interface:cancelled]");
+          const response=await invoke(method,JSON.stringify(copyJSON(args)));
+          boundedUTF8Length(response,512*1024);
+          const result=JSON.parse(response);
           if(result?.ok!==true)throw Error(message(result?.error??"[interface:bridge_denied]"));
           return copyJSON(result.value??null);
         },onError:error});
@@ -419,15 +441,26 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
     if(phase!=="ready"||busy||!session){finish(complete,false);return}
     const epoch=generation;busy=true;
     try{
+      boundedUTF8Length(eventJSON,64*1024);
       const event=copyJSON(JSON.parse(eventJSON));
       session.dispatch(event).then(accepted=>{
         busy=false;finish(complete,generation===epoch&&phase==="ready"&&accepted===true);
       },e=>{busy=false;finish(complete,false,message(e));error(e)});
     }catch(e){busy=false;finish(complete,false,message(e))}
   }
-  // Native hosts may close and rebuild instead of pausing while an operation
-  // is in flight. No stale native events are allowed to cross that boundary.
-  return Object.freeze({start,dispatch,close});
+  // Only an idle session can be retained safely. Hosts must terminate an
+  // in-flight realm instead of granting a new turn to stale continuations.
+  function transition(from,during,to,action,complete){
+    if(phase!==from||busy||!session||!session.isQuiescent()){finish(complete,false,"[interface:busy]");return}
+    const epoch=generation;phase=during;busy=true;
+    Promise.resolve().then(()=>{if(generation!==epoch)throw Error("[interface:cancelled]");return session[action]()}).then(()=>{
+      if(generation!==epoch){finish(complete,false,"[interface:cancelled]");return}
+      busy=false;phase=to;finish(complete,true);
+    },e=>{if(generation===epoch){close();onError(message(e))}finish(complete,false,message(e))});
+  }
+  function pause(complete){transition("ready","pausing","paused","pause",complete)}
+  function resume(complete){transition("paused","resuming","ready","resume",complete)}
+  return Object.freeze({start,dispatch,pause,resume,close});
 }
 
 Object.defineProperty(globalThis,"ScriptWidgetInterfaceCore",{value:Object.freeze({beginInterface,createNativeInterfaceDriver}),writable:false,configurable:false});
