@@ -101,6 +101,7 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
     private var lastReload = 0L
     private val arity = mapOf("getString" to 1, "getJSON" to 1, "setString" to 2, "setJSON" to 2,
         "compareAndSetString" to 3, "compareAndSetJSON" to 3, "remove" to 1, "keys" to 0, "clear" to 0)
+    private val healthMethods = setOf("health.authorizationStatus", "health.stepCountToday", "health.activeEnergyToday", "health.heartRateLatest", "health.sleepSummary", "health.activitySummary", "health.workouts", "health.dailyStatistics")
     private val api: InterfaceRPC = object : InterfaceRPC {
         override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
             (if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()) +
@@ -109,12 +110,14 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
             (if (RuntimePolicy.hasPermission(request, "photos")) setOf("photos.authorizationStatus", "photos.items") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "music")) setOf("music.authorizationStatus", "music.current") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "location")) setOf("location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates") else emptySet()) +
-            (if (RuntimePolicy.hasPermission(request, "notifications")) setOf("notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel") else emptySet())
+            (if (RuntimePolicy.hasPermission(request, "notifications")) setOf("notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel") else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "health") && runCatching { stores.healthPlatform.isAvailable() }.getOrDefault(false)) healthMethods else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "contacts")) setOf("contacts.selected") else emptySet())
         override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
             if (method == "http.request") return fetch(arguments)
             if (method.startsWith("calendar.")) return calendarCall(method, arguments)
             if (method.startsWith("notifications.")) return notificationCall(method, arguments)
-            if (method in setOf("photos.authorizationStatus", "photos.items", "music.authorizationStatus", "music.current", "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates")) return dataRead(method, arguments)
+            if (method in healthMethods || method == "contacts.selected" || method in setOf("photos.authorizationStatus", "photos.items", "music.authorizationStatus", "music.current", "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates")) return dataRead(method, arguments)
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
                 val value = when (method) {
@@ -149,12 +152,14 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         try {
             check(!request.session.finished && source.isCurrent() && method in api.methods) { "[interface:bridge_denied]" }
             val module = when (method) {
+                in healthMethods -> stores.health
+                "contacts.selected" -> stores.contacts
                 "photos.authorizationStatus", "photos.items" -> stores.photos
                 "music.authorizationStatus", "music.current" -> stores.music
                 "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates" -> stores.location
                 else -> error("[interface:bridge_denied]")
             }
-            val options = method in setOf("photos.items", "location.current")
+            val options = method in setOf("photos.items", "location.current", "health.sleepSummary", "health.activitySummary", "health.workouts", "health.dailyStatistics")
             check(arguments == null || arguments == JSONObject.NULL || (options && arguments is JSONObject)) { "[interface:invalid_arguments]" }
             fun deliver(ok: Boolean, json: String?) {
                 try {
@@ -479,7 +484,7 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                     TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
                 }
                 current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
-                    if (AppServices.library.findByInstallation(installation)?.permissions?.any { it in setOf("calendar", "photos", "music", "location", "notifications") } == true) {
+                    if (AppServices.library.findByInstallation(installation)?.permissions?.any { it in setOf("calendar", "photos", "music", "location", "notifications", "health", "contacts") } == true) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { stop(); navigation.navigate("system-access") }) { Text("Data Access") }
                         }
@@ -734,7 +739,7 @@ internal fun NativeInterfacePreview(installation: String, draftPath: String, dra
                 val current = frame
                 if (problem != null) Text(problem, color = MaterialTheme.colorScheme.error)
                 else if (current == null) CircularProgressIndicator()
-                else Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                else Column(Modifier.weight(1f)) {
                     NativeNodes(current.nodes, current, completed, alive.get() && !busy, ::send)
                 }
             }
