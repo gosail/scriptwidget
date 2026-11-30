@@ -41,8 +41,10 @@ function findEsbuild() {
 export async function buildSharedJS({ output, banner, compilerFingerprint, hostFiles, bundleDirectory, corpusOutput }) {
   const { scriptWidgetKernel } = await load("src/kernel.js");
   const { runtimeContract, errorCategories } = await load("src/contract.js");
+  const { buildNativeSessionSource } = await load("scripts/build-native-session.mjs");
 
   fs.mkdirSync(output, { recursive: true });
+  fs.writeFileSync(path.join(output, "interface-core.js"), buildNativeSessionSource());
   fs.writeFileSync(path.join(output, "kernel.js"), `${banner}globalThis.__swKernel = ${scriptWidgetKernel.toString()};\n`);
 
   const prepareModules = ["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js"];
