@@ -1,16 +1,28 @@
-import { inferredLibraries, makeError, runtimeContract, validateByteCount, wrappedSource } from "./contract.js";
+import { inferredLibraries, makeError, runtimeContract, utf8ByteLength, validateByteCount, wrappedSource } from "./contract.js";
 
 /// Wraps a host-specific Babel entry point. `transform(source)` must run the
 /// bundled support.bundle/core.js with presets: ['scriptwidget'].
 export function createCompiler(transform) {
   const cache = new Map();
+  const capacity=16*1024*1024;
+  let bytes=0;
   return {
     fingerprint: runtimeContract.compilerFingerprint,
     transform(source) {
-      if (cache.has(source)) return cache.get(source);
+      if (cache.has(source)) {
+        const cached=cache.get(source);cache.delete(source);cache.set(source,cached);
+        return cached.result;
+      }
       const result = transform(source);
-      if (cache.size > 64) cache.delete(cache.keys().next().value);
-      cache.set(source, result);
+      if(typeof result!=="string")return result;
+      const cost=utf8ByteLength(source)+utf8ByteLength(result);
+      if(cost<=capacity){
+        while(cache.size>=64||bytes+cost>capacity){
+          const oldest=cache.keys().next().value;
+          bytes-=cache.get(oldest).cost;cache.delete(oldest);
+        }
+        cache.set(source,{result,cost});bytes+=cost;
+      }
       return result;
     },
   };
