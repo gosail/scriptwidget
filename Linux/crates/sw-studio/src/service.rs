@@ -74,6 +74,17 @@ pub fn add_to_desktop(program: &Path, package: &str, family: Option<&str>, limit
     }
 }
 
+/// Scoped refresh from an interface. Never fall back to a package name or
+/// an unscoped refresh when the installation is absent.
+pub fn refresh_installation(program: &Path, installation: &str, limit: Duration) -> bool {
+    if !(8..=64).contains(&installation.len()) ||
+        !installation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return false;
+    }
+    sw_core::process::run_bounded(program, &["refresh", "--installation", installation], None, limit, 4096, &[])
+        .is_ok_and(|result| result.success)
+}
+
 /// Runs `<program> reload`, which tells a running service that the settings
 /// changed, and waits for it, at most `limit`. True when the service took
 /// the change; false when no service runs (it reads the file when it
@@ -99,6 +110,17 @@ mod tests {
     use super::*;
     use crate::testing::Scratch;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn refresh_is_scoped_to_the_exact_installation() {
+        let scratch = Scratch::new("service-refresh-installation");
+        let program = fake(&scratch, 0, "");
+        assert!(refresh_installation(&program, "installation-123", LIMIT));
+        assert_eq!(recorded(&scratch), ["refresh", "--installation", "installation-123"]);
+        assert!(!refresh_installation(&program, "../other", LIMIT));
+        assert_eq!(recorded(&scratch), ["refresh", "--installation", "installation-123"]);
+        assert!(!refresh_installation(&fake(&Scratch::new("service-refresh-failed"), 69, ""), "installation-123", LIMIT));
+    }
 
     #[test]
     fn a_changed_setting_is_told_to_the_service_through_the_command_line() {

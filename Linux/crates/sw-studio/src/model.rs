@@ -171,6 +171,8 @@ pub struct Studio {
     skills: sw_core::skills::SkillStore,
     /// One run at a time: previews are asked for from several threads.
     engine: Mutex<()>,
+    /// Shared by all interface windows; reopening a window does not reset throttling.
+    interface_refreshes: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 
@@ -191,13 +193,23 @@ struct InstalledInterfaceRpc {
 impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
     fn methods(&self) -> Vec<String> {
         sw_core::interface_storage::INTERFACE_STORAGE_METHODS.iter().copied()
-            .chain(["ui.close"]).map(str::to_owned).collect()
+            .chain(["ui.close", "ui.reloadWidget"]).map(str::to_owned).collect()
     }
     fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
         let result = if method == "ui.close" && args.is_null() {
             self.close_requested.store(true, Ordering::Release);
             Ok(serde_json::Value::Bool(true))
+        } else if method == "ui.reloadWidget" && args.is_null() {
+            let allowed = self.studio.reserve_interface_refresh(&self.package.installation);
+            if !allowed {
+                Ok(serde_json::Value::Bool(false))
+            } else if cancelled.load(Ordering::Acquire) || !(self.owner)() {
+                Err("[interface:identity_changed]".into())
+            } else {
+                let cli = crate::service::command_line(|name| std::env::var_os(name), std::env::current_exe().ok().as_deref());
+                Ok(serde_json::Value::Bool(crate::service::refresh_installation(&cli, &self.package.installation, std::time::Duration::from_secs(2))))
+            }
         } else if sw_core::interface_storage::INTERFACE_STORAGE_METHODS.contains(&method) {
             let files = self.package.files();
             let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
@@ -210,6 +222,15 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
 }
 
 impl Studio {
+    fn reserve_interface_refresh(&self, installation: &str) -> bool {
+        let Ok(mut recent) = self.interface_refreshes.lock() else { return false; };
+        let now = std::time::Instant::now();
+        recent.retain(|_, stamp| now.duration_since(*stamp) < std::time::Duration::from_secs(15));
+        if recent.contains_key(installation) || recent.len() >= 1024 { return false; }
+        recent.insert(installation.to_owned(), now);
+        true
+    }
+
     /// Compile and launch only the currently installed and enabled app.jsx.
     /// Call off the GPUI thread, because compilation and disk reads can block.
     pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
@@ -264,6 +285,7 @@ impl Studio {
             renderer: WidgetRenderer::new(scripts)?,
             skills: sw_core::skills::SkillStore::new(paths.skills()),
             engine: Mutex::new(()),
+            interface_refreshes: Mutex::new(HashMap::new()),
         })
     }
 

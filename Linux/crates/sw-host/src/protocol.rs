@@ -115,6 +115,8 @@ pub enum Request {
     Widgets,
     /// One widget, the widgets of one package, or all of them.
     Refresh { id: Option<String>, package: Option<String> },
+    /// Refresh only the still-enabled app.jsx installation, never a same-name replacement.
+    RefreshInstallation { installation: String },
     Peek(Switch),
     Arrange(Switch),
     /// `version` is the picture the region number belongs to; without it, the current one.
@@ -188,6 +190,7 @@ impl Request {
             "add" => &["package", "family"],
             "remove" => &["id"],
             "refresh" => &["id", "package"],
+            "refresh-installation" => &["installation"],
             "peek" | "arrange" => &["state"],
             "tap" => &["id", "n", "version"],
             "move" => &["id", "screen", "x", "y"],
@@ -216,6 +219,14 @@ impl Request {
                     return Err(Refusal::invalid("Name a widget or a package, not both."));
                 }
                 Self::Refresh { id, package }
+            }
+            "refresh-installation" => {
+                let installation = text(&object, "installation")?;
+                if !(8..=64).contains(&installation.len()) ||
+                    !installation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+                    return Err(Refusal::invalid("Invalid installation identity."));
+                }
+                Self::RefreshInstallation { installation: installation.to_owned() }
             }
             "peek" | "arrange" => {
                 let switch = Switch::parse(word(&object, "state", &["on", "off", "toggle"])?).unwrap_or(Switch::Toggle);
@@ -278,6 +289,7 @@ impl Request {
                 }
                 value
             }
+            Self::RefreshInstallation { installation } => json!({ "op": "refresh-installation", "installation": installation }),
             Self::Peek(switch) => json!({ "op": "peek", "state": switch.word() }),
             Self::Arrange(switch) => json!({ "op": "arrange", "state": switch.word() }),
             Self::Tap { id, n, version } => {
@@ -362,6 +374,7 @@ mod tests {
             Request::Refresh { id: None, package: None },
             Request::Refresh { id: Some(ID.into()), package: None },
             Request::Refresh { id: None, package: Some("Clock".into()) },
+            Request::RefreshInstallation { installation: "installation-123".into() },
             Request::Peek(Switch::Toggle),
             Request::Arrange(Switch::On),
             Request::Tap { id: ID.into(), n: 3, version: None },
@@ -377,6 +390,17 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(Request::parse(&line), Ok(request.clone()), "{line}");
             assert_eq!(request.clone().checked(), Ok(request));
+        }
+    }
+
+    #[test]
+    fn installation_refresh_never_accepts_a_name_or_all_widgets() {
+        for line in [
+            r#"{"op":"refresh-installation"}"#,
+            r#"{"op":"refresh-installation","installation":"../private"}"#,
+            r#"{"op":"refresh-installation","installation":"installation-123","package":"Clock"}"#,
+        ] {
+            assert!(Request::parse(line).is_err(), "{line}");
         }
     }
 

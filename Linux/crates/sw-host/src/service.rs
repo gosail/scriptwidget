@@ -735,6 +735,16 @@ impl Host {
                 }
                 Ok(json!({ "ok": true, "refreshed": ids.len() }))
             }
+            Request::RefreshInstallation { installation } => {
+                let installed = self.library.find_by_installation(&installation)
+                    .filter(|item| item.has_interface())
+                    .ok_or_else(|| Refusal::new("package.unknown", "The interface installation is no longer available."))?;
+                let ids: Vec<String> = self.placements.all().iter()
+                    .filter(|placement| placement.package == installed.installation)
+                    .map(|placement| placement.id.clone()).collect();
+                for id in &ids { self.queue(id, true, None); }
+                Ok(json!({ "ok": true, "refreshed": ids.len() }))
+            }
             Request::Peek(switch) => {
                 let peek = switch.apply(self.peek);
                 // Said during arranging, it is the user's choice and stays when arranging ends.
