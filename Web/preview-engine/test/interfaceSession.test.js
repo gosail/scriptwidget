@@ -219,4 +219,5 @@ test("explicit native chart types validate signed values, unique labels and pie 
   let denied=false;try{s.globals.$render(e("chart",props,[]))}catch(e){denied=true}if(!denied)throw Error("invalid plot accepted");
  }
  let denied=false;try{s.globals.$render(e("chartplot",{type:"pie",data:[{label:"A",value:-1}]},[]))}catch(e){denied=true}if(!denied)throw Error("internal chart bypass");
+ denied=false;try{e("chartplot",{type:"line",data:[{label:"A",value:1}]},[e("button",{onClick:()=>{}},[])])}catch{denied=true}if(!denied)throw Error("raw internal plot accepted");
 });

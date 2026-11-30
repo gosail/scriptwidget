@@ -9,6 +9,10 @@ import { copyJSON, boundedUTF8Length } from "./payload.js";
 function previewAdapter() {
   const store=new Map();
   const arity={getString:1,getJSON:1,setString:2,setJSON:2,compareAndSetString:3,compareAndSetJSON:3,remove:1,keys:0,clear:0};
+  // Deliberately fixed synthetic time: no real health readings or personal
+  // calendar data are copied into an editor realm.
+  const start="2000-01-01T00:00:00.000Z",end="2000-01-01T12:00:00.000Z";
+  const reading=(value,unit,instant=false)=>({value,unit,hasSamples:true,start:instant?end:start,end,source:"preview"});
   const fixtures={
     "calendar.authorizationStatus":"authorized",
     "calendar.calendars":[{id:"preview-calendar",title:"Sample calendar"}],
@@ -19,12 +23,22 @@ function previewAdapter() {
     "contacts.selected":[{id:"preview-contact",name:"Sample contact",organization:"",phones:[],emails:[]}],
     "notifications.status":{authorization:"authorized"},
     "notifications.pending":[],
-    "health.authorizationStatus":"notDisclosed"
+    "health.authorizationStatus":"notDisclosed",
+    "health.stepCountToday":reading(4200,"count"),
+    "health.activeEnergyToday":reading(240,"kcal"),
+    "health.heartRateLatest":reading(68,"bpm",true)
   };
-  const allowed=[...Object.keys(arity).map(name=>"storage."+name),...Object.keys(fixtures)];
+  const allowed=[...Object.keys(arity).map(name=>"storage."+name),...Object.keys(fixtures),"health.dailyStatistics"];
   const invalid=()=>{throw Error("[interface:invalid_arguments]")};
   const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==="object"?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
   function invoke(method,args) {
+    if(method==="health.dailyStatistics"){
+      const metrics={steps:[4200,"count","sum"],activeEnergy:[240,"kcal","sum"],walkingDistance:[3000,"m","sum"],water:[1200,"mL","sum"],bodyMass:[65,"kg","average"],heartRate:[68,"count/min","average"]};
+      if(!args||typeof args!=="object"||Array.isArray(args)||Object.keys(args).some(k=>!["metric","days"].includes(k))||!Object.hasOwn(metrics,args.metric))invalid();
+      const days=args.days??7;if(!Number.isInteger(days)||days<1||days>31)invalid();
+      const [value,unit,aggregation]=metrics[args.metric];
+      return {metric:args.metric,unit,aggregation,timeZone:"UTC",source:"preview",items:Array.from({length:days},(_,i)=>({date:new Date(Date.UTC(2000,0,1+i-days+1)).toISOString().slice(0,10),value:aggregation==="average"?value:value+i*10,hasSamples:true}))};
+    }
     if(Object.hasOwn(fixtures,method)){
       if(args!==null&&(!["calendar.events","reminders.items"].includes(method)||typeof args!=="object"||Array.isArray(args)))invalid();
       return copyJSON(fixtures[method]);

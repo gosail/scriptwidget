@@ -33,12 +33,15 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
     if(type==="pie"&&sum<=0)fail("invalid_component");
     return points;
   }
+  function registerNode(tag, props, children) {
+    const node=Object.freeze({tag,props:{...props},children:children??[]});nodes.add(node);return node;
+  }
   function createElement(tag, props, children) {
     requireOpen();
     if (tag === "Fragment") return children ?? [];
     if (typeof tag === "function") return tag({...props, children});
     if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
-    if (["webview","iframe","html","script","object","embed"].includes(tag)) fail("unsupported_tag");
+    if (["webview","iframe","html","script","object","embed","chartplot"].includes(tag)) fail("unsupported_tag");
     if (["table","chart","tabs","sidebar"].includes(tag)) {
       const p=props??{}, base={...p};
       const limit=(array,n)=>{if(!Array.isArray(array)||array.length>n)fail("component_limit");return array};
@@ -71,7 +74,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
             createElement("hstack",{},[label(item.label,"label"),createElement("spacer",{},[]),label(item.value,"value")]),
             ...(p.type==="line"?[]:[createElement("progress",{value:Math.abs(item.value)/maximum,accessibilityLabel:item.label+" "+item.value},[])])
           ]));
-          return createElement("chartplot",{...base,data},fallback);
+          return registerNode("chartplot",{...base,data},fallback);
         }
         const data=limit(p.data,128), maximum=p.max??Math.max(1,...data.map(item=>item?.value??0));
         if(typeof maximum!=="number"||!Number.isFinite(maximum)||maximum<=0)fail("invalid_component");
@@ -119,9 +122,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
       if(!props.open)return null;
       if(props.onChange!==undefined&&typeof props.onChange!=="function")fail("invalid_handler");
     }
-    const node = Object.freeze({tag, props: {...props}, children: children ?? []});
-    nodes.add(node);
-    return node;
+    return registerNode(tag,props,children);
   }
   function render(root) {
     requireOpen();

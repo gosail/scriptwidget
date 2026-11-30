@@ -290,6 +290,8 @@ test("trusted mock preview is isolated, bounded, and ignores manifest and real g
  if(!await g.$storage.compareAndSetString("k","v","next")||await g.$storage.compareAndSetString("k","v","bad"))throw Error("CAS");
  await g.$storage.setJSON("json",{b:2,a:1});if(!await g.$storage.compareAndSetJSON("json",{a:1,b:2},{a:3}))throw Error("JSON CAS");
  if((await g.$contacts.selected())[0].id!=="preview-contact"||(await g.$calendar.events()).source!=="preview")throw Error("fixtures");
+ if((await g.$health.stepCountToday()).value!==4200||(await g.$health.dailyStatistics({metric:"steps",days:3})).items.length!==3)throw Error("synthetic health readings");
+ let badHistory=false;try{await g.$health.dailyStatistics({metric:"steps",days:32})}catch{badHistory=true}if(!badHistory)throw Error("unbounded history");
  for(const op of [()=>g.$storage.setString("large","x".repeat(65537)),()=>g.$storage.setJSON("bad",[]),()=>g.fetch("https://example.com"),()=>g.$calendar.delete({}),()=>g.$notifications.schedule({})]){
   let denied=false;try{await op()}catch{denied=true}if(!denied)throw Error("preview accepted disallowed request");
  }
