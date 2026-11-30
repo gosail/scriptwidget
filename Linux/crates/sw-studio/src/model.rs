@@ -226,8 +226,16 @@ impl Studio {
             let Some(current) = studio.library.find_by_installation(&owner_id) else { return false; };
             if current.directory != directory || !current.has_interface() { return false; }
             let files = current.files();
-            expected.iter().filter(|(path, _)| *path == "widget.json" || Path::new(path).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["js", "jsx", "mjs"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))))
-                .all(|(path, value)| files.read_text(path).as_deref() == value.as_str())
+            let paths = files.paths();
+            if paths.len() > 4096 { return false; }
+            let visible: std::collections::HashSet<_> = paths.into_iter().filter(|path|
+                is_text_file(path) && !path.split('/').any(|part|
+                    part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")
+                )).collect();
+            if visible.len() != expected.len() || !expected.keys().all(|path| visible.contains(path)) {
+                return false;
+            }
+            expected.iter().all(|(path, value)| files.read_text(path).as_deref() == value.as_str())
         });
         if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
         let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };

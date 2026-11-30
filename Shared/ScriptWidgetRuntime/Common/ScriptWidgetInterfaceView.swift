@@ -193,15 +193,23 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
               let binding = scope.binding, scope.role == .source,
               ScriptWidgetInterfaceRoute.owner(of: package) == binding.ownerID,
               let manifest = package.readManifest(), manifest.interface?.entry == "app.jsx",
-              let capturedManifest = sourceFiles["widget.json"], let capturedApp = sourceFiles["app.jsx"],
-              package.readFile(relativePath: "widget.json").0 == capturedManifest,
-              package.readFile(relativePath: "app.jsx").0 == capturedApp else {
+              sourceFiles["widget.json"] != nil, sourceFiles["app.jsx"] != nil else {
             throw bridgeError("[interface:identity_changed] Reopen this widget.")
         }
         try scope.validate(name: package.name)
-        // A shared module edit must invalidate the live realm just like app.jsx.
-        for (path, captured) in sourceFiles where ["js", "jsx", "mjs"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()) {
-            guard package.readFile(relativePath: path).0 == captured else {
+        // Compare the complete public text snapshot against primary files,
+        // never a stale build-cache fallback. Additions also invalidate it.
+        let listed = package.listFiles()
+        guard listed.count <= 4096 else { throw bridgeError("[interface:identity_changed] Reopen this widget.") }
+        let visible = Set(listed.filter { item in
+            !item.relativePath.split(separator: "/").contains(where: {
+                $0.hasPrefix(".") || ["__build", "__compiled"].contains($0.lowercased())
+            }) && ["js", "jsx", "mjs", "json", "txt", "md", "csv"].contains(item.path.pathExtension.lowercased())
+        }.map { $0.relativePath })
+        guard visible == Set(sourceFiles.keys) else { throw bridgeError("[interface:identity_changed] Reopen this widget.") }
+        for (path, captured) in sourceFiles {
+            guard let bytes = ScriptWidgetPackageFiles.read(root: package.path, relative: path, maximumBytes: 2 * 1024 * 1024),
+                  String(data: bytes, encoding: .utf8) == captured else {
                 throw bridgeError("[interface:identity_changed] Reopen this widget.")
             }
         }

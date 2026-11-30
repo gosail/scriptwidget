@@ -66,9 +66,15 @@ public sealed class InterfaceWindow : Window
             if (current?.HasInterface != true || current.Directory != Item.Directory || files is null) return false;
             var disk = current.Files;
             if (!files.ContainsKey("widget.json") || !files.ContainsKey("app.jsx")) return false;
-            return files.Where(pair => pair.Key == "widget.json" ||
-                new[] { ".js", ".jsx", ".mjs" }.Contains(Path.GetExtension(pair.Key), StringComparer.OrdinalIgnoreCase))
-                .All(pair => pair.Value is JsonValue value && value.TryGetValue<string>(out var captured) && disk.ReadText(pair.Key) == captured);
+            var paths = disk.Paths().Take(4097).ToArray();
+            if (paths.Length > 4096) return false;
+            var visible = paths.Where(path => PackageCompiler.IsTextFile(path) &&
+                !path.Split('/').Any(part => part.StartsWith('.') ||
+                    part.Equals("__build", StringComparison.OrdinalIgnoreCase) ||
+                    part.Equals("__compiled", StringComparison.OrdinalIgnoreCase))).ToHashSet(StringComparer.Ordinal);
+            if (!visible.SetEquals(files.Select(pair => pair.Key))) return false;
+            return files.All(pair => pair.Value is JsonValue value &&
+                value.TryGetValue<string>(out var captured) && disk.ReadText(pair.Key) == captured);
         }
     }
 

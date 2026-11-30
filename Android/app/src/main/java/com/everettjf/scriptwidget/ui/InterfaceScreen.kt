@@ -21,6 +21,7 @@ import com.everettjf.scriptwidget.core.runtime.ExecutionRequest
 import com.everettjf.scriptwidget.core.runtime.InterfaceRPC
 import com.everettjf.scriptwidget.core.runtime.InterfaceTurn
 import com.everettjf.scriptwidget.core.runtime.NativeInterfaceExecutor
+import com.everettjf.scriptwidget.core.runtime.PackageCompiler
 import com.everettjf.scriptwidget.core.runtime.PreparedPackage
 import com.everettjf.scriptwidget.widget.WidgetScheduler
 import kotlinx.coroutines.CancellationException
@@ -49,9 +50,16 @@ private data class InterfacePackage(val item: InstalledPackage, val prepared: JS
         if (!current.hasInterface() || current.directory != item.directory ||
             !snapshot.has("widget.json") || !snapshot.has("app.jsx")) return false
         val files = current.files
-        return snapshot.keys().asSequence().filter { path ->
-            path == "widget.json" || path.substringAfterLast('.', "").lowercase() in setOf("js", "jsx", "mjs")
-        }.all { path -> files.readText(path) == snapshot.getString(path) }
+        // Public text resources are part of the live realm, not only JSX.
+        val paths = files.paths()
+        if (paths.size > 4096) return false
+        val visible = paths.filter { path ->
+            PackageCompiler.isTextFile(path) && path.split('/').none {
+                it.startsWith(".") || it.equals("__build", true) || it.equals("__compiled", true)
+            }
+        }.toSet()
+        if (visible != snapshot.keys().asSequence().toSet()) return false
+        return visible.all { path -> files.readText(path) == snapshot.getString(path) }
     }
 }
 
