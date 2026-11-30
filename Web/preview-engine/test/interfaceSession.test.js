@@ -200,3 +200,13 @@ test("tabs reject oversized empty fragment trees before normalization",()=>{
  try{e("tabs",{},Array(5000).fill(null))}catch(error){rejected=error.message.includes("component_limit")}
  if(!rejected)throw Error("oversized fragment accepted");
 });
+
+test("closed native modal removes child events and rejects multiple simultaneous modals",async()=>{
+ let frame,open=true,count=0;const s=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});
+ const e=s.globals.$element.createElement, render=s.globals.$render;
+ const draw=()=>render([e("dialog",{open,onChange:()=>{open=false;draw()}},[e("button",{onClick:()=>count++},["Confirm"])])]);
+ draw();const modal=frame.tree[0],click={revision:frame.revision,id:modal.children[0].events.onClick,kind:"onClick"};
+ if(!await s.dispatch({revision:frame.revision,id:modal.events.onChange,kind:"onChange",value:false})||frame.tree[0]!==null||await s.dispatch(click)||count)throw Error("closed modal retained event");
+ let denied=false;try{render([e("dialog",{open:true},[]),e("sheet",{open:true},[])])}catch(e){denied=e.message.includes("modal_limit")}
+ if(!denied)throw Error("multiple modals accepted");await s.close();
+});

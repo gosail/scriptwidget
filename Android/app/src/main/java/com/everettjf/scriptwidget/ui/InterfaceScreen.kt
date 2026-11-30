@@ -616,10 +616,41 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
             Slider(node.number("value", low, low, high), { send(node, handler, it.toDouble(), true) }, modifier = modifier,
                 enabled = enabled, valueRange = low..high)
         }
+        "dialog", "sheet" -> {
+            val dismiss = { if (enabled && node.events.has("onChange")) send(node, "onChange", false, false); Unit }
+            Dialog(onDismissRequest = dismiss, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
+                Surface(shape = MaterialTheme.shapes.large) {
+                    Column(Modifier.padding(16.dp).heightIn(max = 560.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(node.string("title"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            if (node.events.has("onChange")) TextButton(onClick = dismiss, enabled = enabled) { Text("Close") }
+                        }
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                            NativeNodes(node.children, frame, completed, enabled, send)
+                        }
+                    }
+                }
+            }
+        }
         "select" -> {
             var expanded by remember { mutableStateOf(false) }
             val options = node.children.filter { it.tag == "option" }
-            Box(modifier) {
+            val selected = options.indexOfFirst { it.string("value") == node.string("value") }
+            if (node.string("presentation") == "tabs" && selected >= 0) {
+                ScrollableTabRow(selectedTabIndex = selected, modifier = modifier) {
+                    options.forEachIndexed { index, option ->
+                        Tab(selected = index == selected, enabled = enabled && node.events.has("onChange"),
+                            onClick = { send(node, "onChange", option.string("value"), false) }, text = { Text(option.text) })
+                    }
+                }
+            } else if (node.string("presentation") == "sidebar") {
+                Column(modifier.widthIn(min = 100.dp, max = 180.dp)) {
+                    options.forEachIndexed { index, option ->
+                        NavigationDrawerItem(label = { Text(option.text) }, selected = index == selected,
+                            onClick = { if (enabled && node.events.has("onChange")) send(node, "onChange", option.string("value"), false) })
+                    }
+                }
+            } else Box(modifier) {
                 TextButton(onClick = { expanded = true }, enabled = enabled) {
                     Text(options.firstOrNull { it.string("value") == node.string("value") }?.text ?: node.string("value"))
                 }

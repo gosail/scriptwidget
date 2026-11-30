@@ -239,11 +239,16 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       if(change!==undefined&&typeof change!=="function")fail("invalid_handler");
       delete base.value;delete base.onChange;
       const choices=flattened.map(page=>createElement("option",{key:page.props.value,value:page.props.value},[text(page.props.title??page.props.value)]));
-      const selector=createElement("select",{key:"selector",value:selected,accessibilityLabel:p.accessibilityLabel??(tag==="tabs"?"Tabs":"Sidebar"),...(change?{onChange:change}:{})},choices);
+      const selector=createElement("select",{key:"selector",presentation:tag,value:selected,accessibilityLabel:p.accessibilityLabel??(tag==="tabs"?"Tabs":"Sidebar"),...(change?{onChange:change}:{})},choices);
       const page=flattened.find(item=>item.props.value===selected);
       // Keep page identities distinct. Hidden pages never publish handlers.
       const body=page?createElement("vstack",{key:"page-"+selected,disabled:page.props.disabled===true},page.children):null;
       return createElement(tag==="tabs"?"vstack":"hstack",base,[selector,body]);
+    }
+    if(tag==="dialog"||tag==="sheet"){
+      if(typeof props?.open!=="boolean")fail("invalid_component");
+      if(!props.open)return null;
+      if(props.onChange!==undefined&&typeof props.onChange!=="function")fail("invalid_handler");
     }
     const node = Object.freeze({tag, props: {...props}, children: children ?? []});
     nodes.add(node);
@@ -253,7 +258,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     requireOpen();
     if (!active) fail("paused");
     const nextHandlers = new Map(), nextIdentities = new Map();
-    let count = 0, contentBytes = 0, images = 0;
+    let count = 0, contentBytes = 0, images = 0, modals = 0;
     const charge = value => {contentBytes += boundedUTF8Length(JSON.stringify(value),512*1024-contentBytes,"tree_limit")};
     const nextRevision = revision + 1;
     // The DOM renderer flattens nested arrays and ignores empty children.
@@ -266,6 +271,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       const index=siblings.index++;
       if (typeof value === "string" || typeof value === "number" && Number.isFinite(value)) {const text=String(value);charge(text);return text;}
       if (!nodes.has(value)) fail("invalid_node");
+      if(["dialog","sheet"].includes(value.tag)&&++modals>1)fail("modal_limit");
       if(value.tag==="image"){
         const source=value.props.src;
         if(++images>8)fail("image_limit");

@@ -1014,10 +1014,40 @@ private struct NativeInterfaceControl: View {
             Slider(value: Binding(get: { node.number("value", low, min: low, max: high) },
                 set: { model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", $0) }), in: low...high)
         case "select":
-            Picker(node.string("accessibilityLabel"), selection: Binding(get: { node.string("value") },
-                set: { model.send(node, "onChange", $0) })) {
-                ForEach(node.children.filter { $0.tag == "option" }) { option in Text(option.text).tag(option.string("value")) }
+            let choices = node.children.filter { $0.tag == "option" }
+            let selection = Binding(get: { node.string("value") }, set: { model.send(node, "onChange", $0) })
+            if node.string("presentation") == "tabs" {
+                Picker(node.string("accessibilityLabel"), selection: selection) {
+                    ForEach(choices) { option in Text(option.text).tag(option.string("value")) }
+                }.pickerStyle(.segmented)
+            } else if node.string("presentation") == "sidebar" {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(choices) { option in
+                        Button { model.send(node, "onChange", option.string("value")) } label: {
+                            Label(option.text, systemImage: option.string("value") == selection.wrappedValue ? "checkmark.circle.fill" : "circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain)
+                    }
+                }.frame(minWidth: 100, idealWidth: 160, maxWidth: 220)
+            } else {
+                Picker(node.string("accessibilityLabel"), selection: selection) {
+                    ForEach(choices) { option in Text(option.text).tag(option.string("value")) }
+                }
             }
+        case "dialog", "sheet":
+            Color.clear.frame(width: 0, height: 0)
+                .sheet(isPresented: Binding(get: { true }, set: { presented in
+                    if !presented { model.send(node, "onChange", false) }
+                })) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text(node.string("title")).font(.headline)
+                            Spacer()
+                            if node.events["onChange"] != nil { Button("Close") { model.send(node, "onChange", false) } }
+                        }
+                        ScrollView { VStack(alignment: .leading, spacing: 8) { children() } }
+                    }.padding().interactiveDismissDisabled(true)
+                }
         case "divider": Divider()
         case "spacer": Spacer(minLength: 0)
         case "image": NativeInterfacePackageImage(root: package.path, source: node.string("src"), label: node.string("accessibilityLabel"))
