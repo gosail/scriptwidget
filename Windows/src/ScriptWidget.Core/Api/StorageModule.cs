@@ -58,7 +58,9 @@ public sealed class StorageModule(string directory) : INativeModule
 
     public bool Handles(string operation) => operation.StartsWith("storage.", StringComparison.Ordinal);
 
-    public string? Call(ExecutionRequest request, string operation, string? payload)
+    public string? Call(ExecutionRequest request, string operation, string? payload) => CallGuarded(request, operation, payload, null);
+
+    public string? CallGuarded(ExecutionRequest request, string operation, string? payload, Func<bool>? ownerIsCurrent)
     {
         var arguments = payload is null ? new JsonObject() : Json.ParseObject(payload);
         var key = arguments.OptString("key");
@@ -67,7 +69,7 @@ public sealed class StorageModule(string directory) : INativeModule
         var file = FileFor(request.PackageID);
         using var lease = TryLock(file);
         if (lease is null) throw new IOException("[storage:busy]");
-        if (request.Session.Finished) throw new InvalidOperationException("[storage:cancelled]");
+        if (request.Session.Finished || ownerIsCurrent?.Invoke() == false) throw new InvalidOperationException("[storage:cancelled]");
         {
             switch (operation)
             {
