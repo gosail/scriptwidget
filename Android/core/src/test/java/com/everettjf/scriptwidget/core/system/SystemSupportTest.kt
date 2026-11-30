@@ -90,6 +90,26 @@ class SystemSupportTest {
         SystemGate.check(context(setOf("notifications")), "notifications", false, granted)
     }
 
+    @Test fun interfaceActionLeaseAndOwnerAreRecheckedBeforeWriting() {
+        val grants = grantsIn(temporaryDirectory(), "calendarWrite")
+        var lease: String? = "first"
+        var owner = true
+        val captured = lease
+        val call = CallContext(OWNER, true, setOf("calendarWrite"), emptyList(), "1.6", true, false, false,
+            active = { owner }, actionStillCurrent = { lease == captured })
+        SystemGate.validate(call, "calendarWrite", true, grants)
+        lease = null
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        lease = "second"
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        lease = captured
+        grants.set(OWNER, "calendarWrite", false)
+        assertRejects("permission_denied") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        grants.set(OWNER, "calendarWrite", true)
+        owner = false
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+    }
+
     @Test fun eightDataQueriesPerExecution() {
         val shared = context(setOf("notifications"))
         val grants = grantsIn(temporaryDirectory(), "notifications")

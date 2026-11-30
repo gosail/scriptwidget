@@ -91,7 +91,7 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
     private var lastReload = 0L
     private val arity = mapOf("getString" to 1, "getJSON" to 1, "setString" to 2, "setJSON" to 2,
         "compareAndSetString" to 3, "compareAndSetJSON" to 3, "remove" to 1, "keys" to 0, "clear" to 0)
-    private val api = object : InterfaceRPC {
+    private val api: InterfaceRPC = object : InterfaceRPC {
         override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
             (if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "calendar")) setOf("calendar.authorizationStatus", "calendar.requestAuthorization", "calendar.calendars", "calendar.events") +
@@ -438,7 +438,23 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         "hstack" -> Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
         "zstack" -> Box(modifier) { NativeNodes(node.children, frame, completed, enabled, send) }
         "scrollview", "list" -> Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(spacing)) { NativeNodes(node.children, frame, completed, enabled, send) }
-        "text", "#text" -> Text(node.text, modifier, style = when(node.string("font")) {
+        "section" -> Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) {
+            node.string("title").takeIf { it.isNotEmpty() }?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            NativeNodes(node.children, frame, completed, enabled, send)
+        }
+        "grid" -> {
+            val columns = node.number("columns", 2f, 1f, 8f).toInt()
+            Column(modifier, verticalArrangement = Arrangement.spacedBy(spacing)) {
+                node.children.chunked(columns).forEach { cells ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                        cells.forEach { cell -> Box(Modifier.weight(1f)) { key(cell.id) { NativeControl(cell, frame, completed, enabled, send) } } }
+                        repeat(columns - cells.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+        "date" -> Text(runCatching { java.time.OffsetDateTime.parse(node.string("value")).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDate().toString() }.getOrDefault(node.text), modifier)
+        "text", "#text", "label" -> Text(node.text, modifier, style = when(node.string("font")) {
             "title" -> MaterialTheme.typography.headlineSmall
             "headline" -> MaterialTheme.typography.titleMedium
             "caption" -> MaterialTheme.typography.bodySmall

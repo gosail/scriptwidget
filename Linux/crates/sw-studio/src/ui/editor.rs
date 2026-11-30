@@ -222,6 +222,21 @@ impl StudioWindow {
         });
     }
 
+    fn open_saved_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return };
+        let name = session.name.clone();
+        if session.dirty {
+            self.save(window, cx);
+            if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
+        }
+        let Some(card) = self.studio.widget(&name).filter(|card| card.has_interface) else {
+            return self.notify_error("Enable app.jsx in widget.json first.".into(), window, cx);
+        };
+        if let Err(error) = super::interface::open(self.studio.clone(), card.installation, cx) {
+            self.notify_error(error, window, cx);
+        }
+    }
+
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(session) = &self.editor else { return div().into_any_element() };
         let theme = cx.theme();
@@ -254,6 +269,7 @@ impl StudioWindow {
                 move |this, _, window, cx| this.export(name.clone(), window, cx)
             })))
             .child(Button::new("editor-add").label(t("action.addToDesktop")).outline().on_click(cx.listener(move |this, _, window, cx| this.add_to_desktop(name.clone(), Some(family.clone()), window, cx))))
+            .child(Button::new("editor-interface").label("Open Interface").outline().tooltip("Save and open native interface").on_click(cx.listener(|this, _, window, cx| this.open_saved_interface(window, cx))))
             .child(Button::new("editor-save").label(t("action.save")).primary().tooltip(t("editor.saveHint")).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))));
 
         let files = v_flex().w(px(190.)).h_full().flex_shrink_0().border_r_1().border_color(border).child(

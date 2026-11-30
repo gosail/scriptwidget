@@ -104,6 +104,12 @@ public sealed partial class EditorPage : Page
     {
         if (switching || package is null || Files.SelectedItem is not string selected || selected == path) return;
         await SaveAsync();
+        if (current != saved) {
+            switching = true;
+            Files.SelectedItem = path;
+            switching = false;
+            return;
+        }
         path = selected;
         var text = PackageCompiler.IsTextFile(selected) ? package.Files.ReadText(selected) : null;
         if (text is null)
@@ -206,6 +212,31 @@ public sealed partial class EditorPage : Page
     {
         await SaveAsync();
         if (current == saved) MainWindow.Current.Notify(Loc.T("editor.saved"));
+    }
+
+    private async void OnOpenInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || path is not { } selected || switching) return;
+        // A failed editor read must never launch the last saved version as if
+        // it contained the current edits. Binary resources have no editor text.
+        if (PackageCompiler.IsTextFile(selected))
+        {
+            if (editor is null || await editor.ContentAsync() is not { } text)
+            {
+                MainWindow.Current.Notify("Editor content is unavailable. Try again.");
+                return;
+            }
+            current = text;
+            await SaveTextAsync(text);
+            if (path != selected || current != saved || installed.Files.ReadText(selected) != text) return;
+        }
+        var latest = AppServices.Library.Find(installed.Name);
+        if (latest?.Installation != installed.Installation || latest.HasInterface != true)
+        {
+            MainWindow.Current.Notify("Enable app.jsx in widget.json first.");
+            return;
+        }
+        InterfaceWindow.Open(latest.Installation);
     }
 
     private void OnFormat(object sender, RoutedEventArgs arguments) => editor?.Format();

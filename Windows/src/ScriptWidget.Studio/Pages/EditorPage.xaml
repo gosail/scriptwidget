@@ -30,6 +30,7 @@
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
                 <ToggleButton x:Name="AiToggle" Click="OnAi" Content="{s:T Key=nav.ai}" />
                 <Button Click="OnFormat" Content="{s:T Key=action.format}" />
+                <Button Click="OnOpenInterface" Content="Open Interface" ToolTipService.ToolTip="Save and open the installed native interface" />
             </StackPanel>
             <Button Grid.Column="3" Click="OnExport" Content="{s:T Key=action.export}" />
             <Button Grid.Column="4" Click="OnOpenFolder" Content="{s:T Key=action.openFolder}" />

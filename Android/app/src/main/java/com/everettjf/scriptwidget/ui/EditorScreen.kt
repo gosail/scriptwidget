@@ -30,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -101,7 +102,10 @@ fun EditorScreen(navigation: NavController, name: String) {
     /** Saves whatever the active editor holds, then runs [then]. */
     fun saveThen(then: () -> Unit) {
         if (plain) { if (write(text.text)) then() }
-        else studio.content { content -> if (content == null || write(content)) then() }
+        else studio.content { content ->
+            if (content == null) Toast.makeText(context, "Editor content is unavailable; try again.", Toast.LENGTH_SHORT).show()
+            else if (write(content)) then()
+        }
     }
 
     // Coming back from the AI conversation, which may have applied a version: show what the file holds now.
@@ -137,6 +141,16 @@ fun EditorScreen(navigation: NavController, name: String) {
         )
     }) { padding ->
         Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Widget preview", style = MaterialTheme.typography.titleSmall)
+                if (installed.hasInterface() || path == "widget.json") TextButton(onClick = {
+                    saveThen {
+                        val latest = AppServices.library.find(installed.name)
+                        if (latest?.installation == installed.installation && latest.hasInterface()) navigation.navigate(latest.interfaceDestination())
+                        else Toast.makeText(context, "Enable app.jsx in widget.json first.", Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Save & open interface") }
+            }
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
                 WidgetPreview(installed.files, installed.installation, family, dark, Modifier.height(140.dp), buildDirectory = installed.buildDirectory, revision = revision) { result = it }
             }
