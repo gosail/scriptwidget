@@ -159,7 +159,7 @@ function copyJSON(value) {
 // Persistent interface realm adapter. This is not a security sandbox: only
 // run within an isolated realm, with a separately authorized host adapter.
 
-function createInterfaceSession({ route, publish, invoke, methods = [], onError = () => {} }) {
+function createInterfaceSession({ route, publish, invoke, methods = [], localCapabilities = [], onError = () => {} }) {
   if (typeof publish !== "function" || typeof invoke !== "function") throw new TypeError("Missing host adapter");
   const allowed = new Set(methods);
   const lifecycle = new Map();
@@ -169,7 +169,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];
-  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext"];
+  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext",...localCapabilities];
   const fail = code => { throw new Error(`[interface:${code}]`); };
   const requireOpen = () => { if (closed) fail("closed"); };
   function createElement(tag, props, children) {
@@ -344,7 +344,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed,isActive:()=>!closed&&active});
 }
 
 
@@ -357,7 +357,7 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   if(!prepared?.ok || typeof prepared.code!=="string" || prepared.interface?.entry!=="app.jsx")throw Error("[interface:invalid_prepared]");
   if(typeof evaluate!=="function" || typeof publish!=="function")throw new TypeError("An isolated evaluator and renderer are required");
   let count=0, launchError=null;
-  const session=createInterfaceSession({route,invoke,methods,onError,publish:frame=>{publish(frame);count++}});
+  const session=createInterfaceSession({route,invoke,methods,onError,localCapabilities:["file.exists","file.read","file.readJSON","file.list","file.isDirectory"],publish:frame=>{publish(frame);count++}});
   const loaded=new Set(), loading=new Set();
   // Apply the same path policy to imports and snapshot resources, even when
   // the native compiler supplied the prepared data instead of prepareInterface.
@@ -379,11 +379,27 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   for(const [path,value] of Object.entries(prepared.fileSnapshot??{})){
     if(typeof value==="string"&&normalizePackagePath(path)===path&&publicPath(path))localFiles[path]=value;
   }
-  const readFile=path=>{const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)?localFiles[name]:""};
+  // All synchronous file operations are over the captured package only.
+  // No platform filesystem traversal, mutation or generic native access.
+  const requireFiles=()=>{if(!session.isOpen())throw Error("[interface:closed]");if(!session.isActive())throw Error("[interface:paused]")};
+  const fileNames=Object.keys(localFiles).sort();
+  const directories=new Map([["",new Set()]]);
+  for(const file of fileNames){
+    const parts=file.split("/");
+    for(let i=0;i<parts.length;i++){
+      const parent=parts.slice(0,i).join("/");
+      if(!directories.has(parent))directories.set(parent,new Set());
+      directories.get(parent).add(parts[i]);
+    }
+  }
+  const directoryName=path=>path===""||path==="."?"":normalizePackagePath(path);
+  const readFile=path=>{requireFiles();const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)?localFiles[name]:""};
   const $file=Object.freeze({
-    exists(path){const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)},
+    exists(path){requireFiles();const name=normalizePackagePath(path);return name!==null&&Object.hasOwn(localFiles,name)},
     read:readFile,
-    readJSON(path){try{const value=JSON.parse(readFile(path));return value&&typeof value==="object"&&!Array.isArray(value)?value:{}}catch{return {}}}
+    readJSON(path){const text=readFile(path);try{const value=JSON.parse(text);return value&&typeof value==="object"&&!Array.isArray(value)?value:{}}catch{return {}}},
+    list(path=""){requireFiles();const name=directoryName(path);return name===null?[]:[...(directories.get(name)??[])].sort()},
+    isDirectory(path=""){requireFiles();const name=directoryName(path);return name!==null&&directories.has(name)}
   });
   const storageNames=["getString","setString","getJSON","setJSON","compareAndSetString","compareAndSetJSON","remove","keys","clear"];
   const $storage=Object.freeze(Object.fromEntries(storageNames.map(name=>[name,(...args)=>session.globals.$ui.request("storage."+name,args)])));

@@ -4,7 +4,7 @@ import { normalizeRoute } from "./contract.js";
 import { copyJSON, boundedUTF8Length } from "./payload.js";
 export { copyJSON } from "./payload.js";
 
-export function createInterfaceSession({ route, publish, invoke, methods = [], onError = () => {} }) {
+export function createInterfaceSession({ route, publish, invoke, methods = [], localCapabilities = [], onError = () => {} }) {
   if (typeof publish !== "function" || typeof invoke !== "function") throw new TypeError("Missing host adapter");
   const allowed = new Set(methods);
   const lifecycle = new Map();
@@ -14,7 +14,7 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];
-  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext"];
+  const localMethods=["ui.navigate","ui.open","ui.back","ui.getContext",...localCapabilities];
   const fail = code => { throw new Error(`[interface:${code}]`); };
   const requireOpen = () => { if (closed) fail("closed"); };
   function createElement(tag, props, children) {
@@ -189,6 +189,6 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed,isActive:()=>!closed&&active});
 }
 

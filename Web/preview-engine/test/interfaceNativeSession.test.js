@@ -133,3 +133,24 @@ test("closed startup rejects even when an evaluator remains pending after its fi
   release();await Promise.resolve();
   if(frames.length!==1)throw Error("unexpected frame");
 });
+
+test("file directory API exposes only captured public resources and follows lifecycle",async()=>{
+  let g;
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:"",fileSnapshot:{
+    "data.json":'{"n":1}',"lib/a.js":"a","lib/nested/b.txt":"b",".hidden/key.txt":"secret","__compiled/x.js":"internal"
+  }},evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},invoke:async()=>{throw Error("local read used RPC")}});
+  await ready;
+  if(g.$file.list().join(",")!=="data.json,lib"||g.$file.list("lib").join(",")!=="a.js,nested")throw Error("wrong directory entries");
+  if(!g.$file.isDirectory("lib/nested")||g.$file.isDirectory("data.json")||g.$file.list("../").length||g.$file.list(".hidden").length)throw Error("invalid directory");
+  if(!g.$ui.isAvailable("file.list")||!g.$ui.isAvailable("file.read")||g.$ui.isAvailable("file.write"))throw Error("wrong capability");
+  if(g.$file.readJSON("data.json").n!==1||g.$file.read("lib/nested/b.txt")!=="b")throw Error("existing read failed");
+  await session.pause();
+  let blocked=false;try{g.$file.readJSON("data.json")}catch(e){blocked=e.message.includes("paused")}
+  if(!blocked||g.$ui.isAvailable("file.list"))throw Error("paused access");
+  await session.resume();
+  if(g.$file.list(".").length!==2)throw Error("resume lost file snapshot");
+  await session.close();
+  for(const operation of [()=>g.$file.list(),()=>g.$file.isDirectory(),()=>g.$file.read("data.json"),()=>g.$file.exists("data.json"),()=>g.$file.readJSON("data.json")]){
+    let denied=false;try{operation()}catch(e){denied=e.message.includes("closed")}if(!denied)throw Error("post-close file access");
+  }
+});
