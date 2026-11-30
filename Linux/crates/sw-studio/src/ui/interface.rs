@@ -115,6 +115,9 @@ struct Event {
     kind: String,
     sequence: u64,
     json: Value,
+    // Selection tokens can survive option-list changes, so preserve the
+    // admitted selection identity/value for a second check before dispatch.
+    selection: Option<(String, String)>,
 }
 struct NativeInterfaceView {
     studio: Arc<Studio>,
@@ -455,7 +458,13 @@ impl NativeInterfaceView {
     }
     fn send(&mut self, identity: &str, kind: &str, value: Value, input: bool, window: &mut Window, cx: &mut Context<Self>) -> u64 {
         if !self.can_run() || self.paused || !self.alive.load(Ordering::Acquire) || self.session.is_none() || self.error.is_some() { return 0; }
-        let Some(id) = self.node(identity).and_then(|node| node.handler(kind)).map(str::to_owned) else { return 0; };
+        let Some(node) = self.node(identity) else { return 0; };
+        let Some(id) = node.handler(kind).map(str::to_owned) else { return 0; };
+        let selection = if node.tag == "select" && kind == "onChange" {
+            let Some(selected) = value.as_str() else { return 0; };
+            if !select_event_is_current(node, &id, selected) { return 0; }
+            Some((identity.to_owned(), selected.to_owned()))
+        } else { None };
         let revision = self.frame.as_ref().map(|frame| frame.revision).unwrap_or_default();
         let sequence = if input { self.sequence += 1; self.sequence } else { 0 };
         let mut payload = json!({"revision":revision,"id":id,"kind":kind,"value":value});
@@ -465,7 +474,7 @@ impl NativeInterfaceView {
         if self.waiting.len() >= 64 {
             self.notice = Some("Interface input queue is full.".into()); cx.notify(); return 0;
         }
-        self.waiting.push_back(Event { id, kind: kind.into(), sequence, json: payload });
+        self.waiting.push_back(Event { id, kind: kind.into(), sequence, json: payload, selection });
         self.pump(window, cx);
         sequence
     }
@@ -477,7 +486,15 @@ impl NativeInterfaceView {
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.can_run() || self.paused || !self.alive.load(Ordering::Acquire) { return; }
         let Some(executor) = self.session.as_ref().map(|session| session.executor.clone()) else { return; };
-        let Some(event) = self.waiting.pop_front() else { return; };
+        let event = loop {
+            let Some(event) = self.waiting.pop_front() else { return; };
+            if let Some((identity, value)) = &event.selection {
+                if !self.node(identity).is_some_and(|node| select_event_is_current(node, &event.id, value)) {
+                    continue;
+                }
+            }
+            break event;
+        };
         let generation = self.generation;
         self.busy = true;
         cx.spawn_in(window, async move |this, cx| {
