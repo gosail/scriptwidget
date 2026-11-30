@@ -643,6 +643,10 @@ impl Studio {
         Ok(self.library.write_file(name, path, text.as_bytes())?)
     }
 
+    pub fn save_text_if_current(&self, name: &str, installation: &str, path: &str, expected: &str, text: &str) -> Result<(), StudioError> {
+        Ok(self.library.write_file_if_current(name, installation, path, expected.as_bytes(), text.as_bytes())?)
+    }
+
     fn installed(&self, name: &str) -> Result<InstalledPackage, StudioError> {
         self.library.find(name).ok_or_else(|| StudioError(format!("There is no widget named {name}.")))
     }

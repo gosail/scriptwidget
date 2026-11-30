@@ -190,6 +190,12 @@ impl Library {
         Ok(())
     }
 
+    pub fn write_file_if_current(&self, name: &str, owner: &str, path: &str, expected: &[u8], bytes: &[u8]) -> Result<(), PackageError> {
+        self.store.write_file_if_current(name, path, expected, bytes, |directory| installation(directory) == owner)?;
+        self.clear_build(name);
+        Ok(())
+    }
+
     pub fn configure_interface(&self, name: &str, owner: &str, expected: &str, enabled: bool) -> Result<(), PackageError> {
         self.store.configure_interface(name, expected, enabled, |directory| installation(directory) == owner)?;
         self.clear_build(name);

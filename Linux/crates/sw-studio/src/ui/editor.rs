@@ -20,6 +20,8 @@ use crate::strings::{t, tf};
 pub(super) struct EditorSession {
     /// The folder name of the widget.
     pub name: String,
+    installation: String,
+    saved_text: Option<String>,
     files: Vec<String>,
     /// The file that is open.
     pub path: String,
@@ -115,6 +117,7 @@ impl StudioWindow {
             }
         };
         let text = self.studio.read_text(&card.name, &path).ok().flatten();
+        let saved_text = text.clone();
         let editor = text.map(|text| {
             let api = self.api.clone();
             let script = is_script(&path);
@@ -138,7 +141,7 @@ impl StudioWindow {
             let focus = editor.focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
-        self.editor = Some(EditorSession { name: card.name, files, path, editor, dirty: false, status: None, pane, ai, access: None, _changes: changes });
+        self.editor = Some(EditorSession { name: card.name, installation: card.installation, saved_text, files, path, editor, dirty: false, status: None, pane, ai, access: None, _changes: changes });
         self.page = Page::Editor;
         self.request_preview(true, cx);
     }
@@ -156,8 +159,10 @@ impl StudioWindow {
         let Some(session) = self.editor.as_mut().filter(|_| self.page == Page::Editor) else { return };
         let Some(editor) = &session.editor else { return };
         let text = editor.read(cx).value().to_string();
-        match self.studio.save_text(&session.name, &session.path, &text) {
+        let Some(expected) = session.saved_text.as_deref() else { return };
+        match self.studio.save_text_if_current(&session.name, &session.installation, &session.path, expected, &text) {
             Ok(()) => {
+                session.saved_text = Some(text);
                 session.dirty = false;
                 session.status = Some((true, t("editor.saved")));
                 let name = session.name.clone();
@@ -225,7 +230,9 @@ impl StudioWindow {
     fn toggle_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.editor else { return; };
         let name = session.name.clone();
-        let Some(card) = self.studio.widget(&name) else { return; };
+        let Some(card) = self.studio.widget(&name).filter(|card| card.installation == session.installation) else {
+            return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
+        };
         if session.dirty {
             self.save(window, cx);
             if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
@@ -242,7 +249,9 @@ impl StudioWindow {
     fn preview_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.editor else { return; };
         let Some(editor) = &session.editor else { return; };
-        let Some(card) = self.studio.widget(&session.name) else { return; };
+        let Some(card) = self.studio.widget(&session.name).filter(|card| card.installation == session.installation) else {
+            return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
+        };
         let draft = (session.path.clone(), editor.read(cx).value().to_string());
         if let Err(error) = super::interface::open_preview(self.studio.clone(), card.installation, draft, cx) {
             self.notify_error(error, window, cx);
@@ -252,11 +261,12 @@ impl StudioWindow {
     fn open_saved_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.editor else { return };
         let name = session.name.clone();
+        let installation = session.installation.clone();
         if session.dirty {
             self.save(window, cx);
             if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
         }
-        let Some(card) = self.studio.widget(&name).filter(|card| card.has_interface) else {
+        let Some(card) = self.studio.widget(&name).filter(|card| card.has_interface && card.installation == installation) else {
             return self.notify_error("Enable app.jsx in widget.json first.".into(), window, cx);
         };
         if let Err(error) = super::interface::open(self.studio.clone(), card.installation, cx) {

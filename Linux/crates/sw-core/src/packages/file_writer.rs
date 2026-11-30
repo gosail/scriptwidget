@@ -25,15 +25,21 @@ use super::{manifests, path_rules, safe_files};
 /// the target with one atomic rename: readers see the old or the new content,
 /// never a partial file, and a failed write leaves the old content in place.
 pub(crate) fn write(root: &Path, relative_path: &str, bytes: &[u8]) -> Result<(), PackageError> {
-    write_mode(root, relative_path, bytes, true)
+    write_mode(root, relative_path, bytes, true, || true)
+}
+
+/// Check the editor's captured source and installation immediately before
+/// the atomic rename. The caller must hold the package transaction lock.
+pub(crate) fn write_guarded(root: &Path, relative_path: &str, bytes: &[u8], current: impl FnOnce() -> bool) -> Result<(), PackageError> {
+    write_mode(root, relative_path, bytes, true, current)
 }
 
 /// New files must never replace source created by another editor.
 pub(crate) fn create_new(root: &Path, relative_path: &str, bytes: &[u8]) -> Result<(), PackageError> {
-    write_mode(root, relative_path, bytes, false)
+    write_mode(root, relative_path, bytes, false, || true)
 }
 
-fn write_mode(root: &Path, relative_path: &str, bytes: &[u8], replace: bool) -> Result<(), PackageError> {
+fn write_mode(root: &Path, relative_path: &str, bytes: &[u8], replace: bool, current: impl FnOnce() -> bool) -> Result<(), PackageError> {
     let parts = path_rules::visible_components(relative_path).ok_or_else(|| fail(codes::INVALID_PATH, "Invalid package path."))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(fail(codes::FILE_TOO_LARGE, "Package file exceeds 25 MiB."));
@@ -69,7 +75,12 @@ fn write_mode(root: &Path, relative_path: &str, bytes: &[u8], replace: bool) -> 
         Err(error) => return Err(PackageError::caused(codes::UNSAFE_FILE, "Package file could not be verified.", error)),
     }
     let temporary = format!(".write-{}", safe_files::unique_token());
+    let mut conflict = false;
     let saved = safe_files::write_new_at(&directory, &temporary, bytes).and_then(|()| {
+        if !current() {
+            conflict = true;
+            return Err(Errno::AGAIN);
+        }
         if replace { rustix::fs::renameat(&directory, temporary.as_str(), &directory, *file_name)?; }
         else {
             #[cfg(target_os = "linux")]
@@ -85,6 +96,7 @@ fn write_mode(root: &Path, relative_path: &str, bytes: &[u8], replace: bool) -> 
     if let Err(error) = saved {
         // Hidden temporaries are never listed, read or exported, but none should stay behind.
         let _ = rustix::fs::unlinkat(&directory, temporary.as_str(), AtFlags::empty());
+        if conflict { return Err(fail(codes::STORAGE_UNAVAILABLE, "Installation or file changed; reopen the editor.")); }
         return Err(PackageError::caused(codes::STORAGE_UNAVAILABLE, "Package file could not be saved.", error));
     }
     // Makes the rename itself durable; the content already is.

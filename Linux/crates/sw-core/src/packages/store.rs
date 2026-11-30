@@ -292,6 +292,19 @@ impl PackageStore {
         file_writer::write(&directory, relative_path, bytes)
     }
 
+    /// Save only the exact revision opened by an editor. This protects
+    /// cooperating editors in this store, and detects external changes
+    /// immediately before publication without replacing another installation.
+    pub fn write_file_if_current(&self, name: &str, relative_path: &str, expected: &[u8], bytes: &[u8], verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
+        let _guard = self.lock();
+        let directory = self.existing(name)?;
+        let files = DiskPackageFiles::new(&directory);
+        let current = || verify_owner(&directory) &&
+            files.read_bytes_up_to(relative_path, MAX_FILE_BYTES).as_deref() == Some(expected);
+        if !current() { return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "Installation or file changed; reopen the editor.")); }
+        file_writer::write_guarded(&directory, relative_path, bytes, current)
+    }
+
     /// Manifest is the activation commit point. A newly created starter is
     /// durable before publishing the manifest. If publication fails, the
     /// inactive starter is intentionally retained for retry, never deleted.
@@ -325,7 +338,10 @@ impl PackageStore {
         } else { manifest.remove("interface"); }
         let encoded = manifests::encode(&manifest);
         if !verify_owner(&directory) || files.read_text("widget.json").as_deref() != Some(expected) { return Err(conflict()); }
-        file_writer::write(&directory, "widget.json", &encoded)
+        file_writer::write_guarded(&directory, "widget.json", &encoded, || {
+            verify_owner(&directory) && files.read_text("widget.json").as_deref() == Some(expected) &&
+                (!enabled || files.read_text("app.jsx").is_some())
+        })
     }
 
     /// Removes one file of an installed package, under the path and link

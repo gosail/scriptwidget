@@ -630,3 +630,19 @@ fn interface_refuses_case_alias_or_link_without_enabling() {
     assert_eq!(fixture.read_text("Test","widget.json"), raw);
     assert_eq!(fixture.read_text("Test","APP.JSX"), "custom");
 }
+
+
+#[test]
+fn editor_save_rejects_stale_source_and_owner_before_publication() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    fixture.store.write_file_if_current("Test", "main.jsx", SOURCE.as_bytes(), b"first editor", |_| true).unwrap();
+    assert!(fixture.store.write_file_if_current("Test", "main.jsx", SOURCE.as_bytes(), b"stale editor", |_| true).is_err());
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "first editor");
+    let checks = std::cell::Cell::new(0);
+    assert!(fixture.store.write_file_if_current("Test", "main.jsx", b"first editor", b"revoked", |_| {
+        checks.set(checks.get() + 1); checks.get() == 1
+    }).is_err());
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "first editor");
+    assert_eq!(tree(&fixture.in_library("Test")), ["main.jsx", "widget.json"]);
+}
