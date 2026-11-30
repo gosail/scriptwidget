@@ -42,6 +42,11 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    /// Interface launch is explicit opt-in; an unreadable or legacy manifest never enables it.
+    pub fn has_interface(&self) -> bool {
+        self.manifest.as_ref().and_then(|m| m.opt_object("interface")).is_some_and(|i| i.get("entry").and_then(Value::as_str) == Some("app.jsx"))
+    }
+
     pub fn files(&self) -> DiskPackageFiles {
         DiskPackageFiles::new(&self.directory)
     }
