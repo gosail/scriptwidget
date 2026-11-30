@@ -202,7 +202,7 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
             let files = self.package.files();
             let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
             request.package_id = self.package.installation.clone();
-            sw_core::interface_storage::invoke_interface_storage(self.studio.runtime.storage(), &request, method, args)
+            sw_core::interface_storage::invoke_interface_storage(self.studio.runtime.storage(), &request, method, args, || !cancelled.load(Ordering::Acquire) && (self.owner)())
         } else { Err("[interface:bridge_denied]".into()) };
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); }
         else { done(result); }
