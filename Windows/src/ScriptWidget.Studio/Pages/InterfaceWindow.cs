@@ -102,29 +102,13 @@ public sealed class InterfaceWindow : Window
         return data;
     });
 
-    private Task<(JsonObject Prepared, SharedScripts Scripts)> CaptureDraftAsync(Draft input, CancellationToken token) => AppServices.WithRuntime(runtime =>
+    private Task<(JsonObject Prepared, SharedScripts Scripts, InterfacePreviewSnapshot Snapshot)> CaptureDraftAsync(Draft input, CancellationToken token) => AppServices.WithRuntime(runtime =>
     {
         token.ThrowIfCancellationRequested();
         var item = AppServices.Library.FindByInstallation(installation) ?? throw new InvalidOperationException("Widget is no longer installed.");
-        var paths = item.Files.Paths();
-        if (paths.Count > 4096 || !paths.Contains(input.Path) || Encoding.UTF8.GetByteCount(input.Text) > 512 * 1024) throw new InvalidOperationException("Invalid preview source.");
-        var text = new Dictionary<string, string>(StringComparer.Ordinal);
-        var binary = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        long total = 0;
-        foreach (var path in paths)
-        {
-            token.ThrowIfCancellationRequested();
-            if (path.Split('/').Any(part => part.StartsWith('.') || part.Equals("__build", StringComparison.OrdinalIgnoreCase) || part.Equals("__compiled", StringComparison.OrdinalIgnoreCase))) continue;
-            var content = path == input.Path ? input.Text : PackageCompiler.IsTextFile(path) ? item.Files.ReadText(path) : null;
-            if (content is null) { binary[path] = []; continue; }
-            var count = Encoding.UTF8.GetByteCount(content); total += count;
-            if (count > 2 * 1024 * 1024 || total > 8 * 1024 * 1024) throw new InvalidOperationException("Preview exceeds package resource budget.");
-            text[path] = content;
-        }
-        if (!text.ContainsKey("app.jsx") || !text.TryGetValue("widget.json", out var manifestText) || JsonNode.Parse(manifestText) is not JsonObject manifest) throw new InvalidOperationException("Create app.jsx and a valid manifest first.");
-        if (!manifest.ContainsKey("interface")) manifest["interface"] = new JsonObject { ["entry"] = "app.jsx" };
-        text["widget.json"] = manifest.ToJsonString();
-        return (runtime.Compiler.PrepareInterface(new MemoryPackageFiles(text, binary)), runtime.Scripts);
+        if (item.Files is not DiskPackageFiles disk) throw new InvalidOperationException("Package files unavailable.");
+        var snapshot = InterfacePreviewSnapshot.Capture(disk, new Dictionary<string, string>(StringComparer.Ordinal) { [input.Path] = input.Text }, token);
+        return (runtime.Compiler.PrepareInterface(snapshot.Files), runtime.Scripts, snapshot);
     });
 
     private sealed class NativeRpc : IInterfaceRpc
@@ -233,6 +217,7 @@ public sealed class InterfaceWindow : Window
                 var preview = await CaptureDraftAsync(input, token);
                 if (closed || epoch != generation || !active) return;
                 Title = "Isolated draft preview — simulated reads and temporary storage";
+                renderer.ReadImage = path => !token.IsCancellationRequested ? preview.Snapshot.ReadImage(path) : null;
                 var isolated = executor = new NativeInterfaceExecutor(preview.Scripts, () => !token.IsCancellationRequested, new IsolatedInterfaceRpc());
                 var started = await isolated.Start(preview.Prepared);
                 if (closed || epoch != generation || executor != isolated) return;
