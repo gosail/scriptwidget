@@ -73,3 +73,18 @@ test("payload copy rejects sparse and accessor arrays and enforces UTF-8 byte li
   if(accessed)throw Error("array accessor executed");
   if(copyJSON(["雪",false,3]).join(",")!=="雪,false,3")throw Error("valid JSON changed");
 });
+
+test("whole-frame UTF-8 budget includes multibyte text and aggregate properties",()=>{
+  const frames=[],s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+  const {$element,$render}=s.globals;
+  $render("valid");
+  for(const tree of ["雪".repeat(180000),["😀".repeat(70000),"😀".repeat(70000)],
+    $element.createElement("text",{a:"雪".repeat(100000),b:"雪".repeat(100000)},[]),
+    $element.createElement("text",Object.fromEntries(Array.from({length:129},(_,i)=>["p"+i,0])),[])]){
+    let denied=false;try{$render(tree)}catch(e){denied=e.message.includes("tree_limit")}
+    if(!denied)throw Error("oversized native frame accepted");
+  }
+  if(frames.length!==1)throw Error("invalid frame published");
+  $render("next");if(frames[1].revision!==2)throw Error("failed frame advanced revision");
+  s.close();
+});
