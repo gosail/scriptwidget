@@ -61,6 +61,32 @@ public sealed class FetchModuleTests(ScriptRuntimeFixture runtime) : IClassFixtu
     }
 
     [Fact]
+    public void InterfaceFetchRejectsRevokedOwnerBeforeSending()
+    {
+        var handler = new FakeHandler(_ => FakeHandler.Text(200, "private"));
+        var request = Request(["example.com"], ownerIsCurrent: () => false);
+        var job = new JsonObject { ["url"] = "https://example.com/", ["method"] = "GET" };
+        Assert.Equal("[interface:identity_changed]", Rejection(new FetchModule(PublicResolver, handler), request, job));
+        Assert.Empty(handler.Requests);
+        Assert.Equal(0, request.Session.NetworkRequests);
+    }
+
+    [Fact]
+    public void InterfaceFetchRejectsResponseAfterOwnerRevocation()
+    {
+        int current = 1;
+        var handler = new FakeHandler(_ =>
+        {
+            Interlocked.Exchange(ref current, 0);
+            return FakeHandler.Text(200, "private");
+        });
+        var request = Request(["example.com"], ownerIsCurrent: () => Volatile.Read(ref current) == 1);
+        var job = new JsonObject { ["url"] = "https://example.com/", ["method"] = "GET" };
+        Assert.Equal("[interface:identity_changed]", Rejection(new FetchModule(PublicResolver, handler), request, job));
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
     public void FetchRequiresDeclaredHost()
     {
         const string script = """fetch("https://example.org/").then(v => $render(<text>ok</text>), e => $render(<text>{String(e)}</text>))""";
@@ -117,7 +143,7 @@ public sealed class FetchModuleTests(ScriptRuntimeFixture runtime) : IClassFixtu
 
     // MARK: - The module without a script
 
-    private static ExecutionRequest Request(string[]? domains = null, Dictionary<string, string>? environments = null) => new()
+    private static ExecutionRequest Request(string[]? domains = null, Dictionary<string, string>? environments = null, Func<bool>? ownerIsCurrent = null) => new()
     {
         Prepared = new PreparedPackage
         {
@@ -127,6 +153,7 @@ public sealed class FetchModuleTests(ScriptRuntimeFixture runtime) : IClassFixtu
         },
         Files = new MemoryPackageFiles(new Dictionary<string, string>()),
         Environments = environments ?? new Dictionary<string, string> { ["widget-size"] = "medium" },
+        OwnerIsCurrent = ownerIsCurrent,
     };
 
     private static (bool OK, JsonNode? Value) Start(FetchModule module, ExecutionRequest request, JsonObject job)
