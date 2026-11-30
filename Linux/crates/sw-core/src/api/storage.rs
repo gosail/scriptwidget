@@ -7,11 +7,11 @@
 //! writes, so app and widget updates do not lose records. Files are readable
 //! by the user only.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,11 +30,30 @@ pub struct StorageModule {
     directory: PathBuf,
 }
 
-/// One lock per storage file, shared by every module instance of the process.
-fn lock_for(file: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(file.to_owned()).or_default().clone()
+/// A stable sidecar inode coordinates the Studio and widget service as well as
+/// threads. Never lock the JSON inode itself: atomic rename replaces that inode.
+/// Closing the descriptor releases the lock even after a process crash.
+fn lock_for(file: &Path) -> std::io::Result<std::fs::File> {
+    let lock_path = file.with_extension("json.lock");
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(lock_path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("Invalid storage lock"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: the live file descriptor belongs to this scope, and flock
+        // does not take a pointer to user memory.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+            return Err(error);
+        }
+        if Instant::now() >= deadline { return Err(std::io::Error::other("[storage:busy]")); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl StorageModule {
@@ -47,7 +66,7 @@ impl StorageModule {
         self.locked(package_id, |file| match read(file).opt_object(key) {
             Some(entry) if entry.opt_string("t") == "s" => entry.opt_string("v"),
             _ => String::new(),
-        })
+        }).unwrap_or_default()
     }
 
     /// Writes a string value on behalf of a native feature. Returns false when a limit rejects it.
@@ -62,18 +81,18 @@ impl StorageModule {
             }
             store.insert(key.to_owned(), json!({ "t": "s", "v": value }));
             self.write(file, &store)
-        })
+        }).unwrap_or(false)
     }
 
     /// All stored entries of a package, for the records screen and tests.
     pub fn snapshot(&self, package_id: &str) -> Object {
-        self.locked(package_id, read)
+        self.locked(package_id, read).unwrap_or_default()
     }
 
     pub fn clear(&self, package_id: &str) {
-        self.locked(package_id, |file| {
+        let _ = self.locked(package_id, |file| {
             let _ = std::fs::remove_file(file);
-        })
+        });
     }
 
     fn file_for(&self, package_id: &str) -> PathBuf {
@@ -81,11 +100,11 @@ impl StorageModule {
         self.directory.join(format!("{name}.json"))
     }
 
-    fn locked<T>(&self, package_id: &str, work: impl FnOnce(&Path) -> T) -> T {
+    fn locked<T>(&self, package_id: &str, work: impl FnOnce(&Path) -> T) -> std::io::Result<T> {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.directory)?;
         let file = self.file_for(package_id);
-        let lock = lock_for(&file);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        work(&file)
+        let _guard = lock_for(&file)?;
+        Ok(work(&file))
     }
 
     fn write(&self, file: &Path, store: &Object) -> bool {
@@ -126,7 +145,9 @@ impl NativeModule for StorageModule {
             return Ok(Some("false".into()));
         }
         let flag = |value: bool| Ok(Some(if value { "true" } else { "false" }.to_owned()));
-        self.locked(&request.package_id, |file| match operation {
+        self.locked(&request.package_id, |file| {
+            if request.session.finished() { return Err("[storage:cancelled]".into()); }
+            match operation {
             "storage.get" => Ok(Some(match read(file).opt_object(&key) {
                 Some(entry) if valid_key(&key) => stringify_object(entry),
                 _ => "null".into(),
@@ -181,7 +202,8 @@ impl NativeModule for StorageModule {
                 Err(error) => error.kind() == std::io::ErrorKind::NotFound,
             }),
             _ => Err(format!("Unsupported operation {operation}")),
-        })
+            }
+        }).map_err(|_| "[storage:busy]".to_owned())?
     }
 }
 
