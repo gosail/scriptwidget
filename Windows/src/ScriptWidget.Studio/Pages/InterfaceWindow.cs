@@ -121,7 +121,7 @@ public sealed class InterfaceWindow : Window
                         value = JsonValue.Create(reply.OptBoolean("ok"));
                     }
                     break;
-                default: value = storage.Invoke(method, arguments); break;
+                default: value = storage.Invoke(method, arguments, () => !cancellation.IsCancellationRequested && source.IsCurrent()); break;
             }
             cancellation.ThrowIfCancellationRequested();
             if (!source.IsCurrent()) throw new InvalidOperationException("[interface:identity_changed]");
