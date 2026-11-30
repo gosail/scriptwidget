@@ -829,6 +829,7 @@ private struct NativeInterfaceControl: View {
         let context = ScriptWidgetElementContext(runtime: nil, debugMode: false, scriptName: package.name, scriptParameter: "", package: package)
         content
             .disabled(!model.interactive || node.props["disabled"] as? Bool == true)
+            .accessibilityLabel(node.string("accessibilityLabel").isEmpty ? node.text : node.string("accessibilityLabel"))
             .modifier(ScriptWidgetAttributeFontModifier(style))
             .modifier(ScriptWidgetAttributeForegroundModifier(style))
             .modifier(ScriptWidgetAttributePaddingModifier(style))
@@ -868,6 +869,25 @@ private struct NativeInterfaceControl: View {
         case "scrollview", "list": ScrollView { LazyVStack(alignment: .leading) { children() } }
         case "#text": Text(node.text)
         case "text": Text(node.text)
+        case "label": Label(node.text, systemImage: node.string("systemName").isEmpty ? "info.circle" : node.string("systemName"))
+        case "section": VStack(alignment: .leading, spacing: 8) {
+            if !node.string("title").isEmpty { Text(node.string("title")).font(.headline) }
+            children()
+        }
+        case "grid":
+            let count = Int(node.number("columns", 2, min: 1, max: 8))
+            let spacing = CGFloat(node.number("spacing", 8, min: 0, max: 64))
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: count), spacing: spacing) { children() }
+        case "date":
+            if let date = ISO8601DateFormatter().date(from: node.string("value")) { Text(date, style: .date) }
+            else { Text(node.text) }
+        case "datepicker", "timepicker":
+            let formatter = ISO8601DateFormatter()
+            if let date = formatter.date(from: node.string("value")) {
+                DatePicker(node.string("title"), selection: Binding(get: { date }, set: {
+                    model.send(node, "onChange", formatter.string(from: $0), input: true)
+                }), displayedComponents: node.tag == "timepicker" ? .hourAndMinute : .date)
+            } else { Text("Invalid date picker value").font(.caption).foregroundStyle(.secondary) }
         case "button":
             Button { model.send(node, "onClick") } label: { HStack { children() } }
                 .buttonStyle(.bordered)
@@ -912,9 +932,27 @@ struct ScriptWidgetInterfaceView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = NativeInterfaceModel()
+    @State private var showingAccess = false
+    @State private var showingPackageAccess = false
+    private var calendarDeclared: Bool { package.readManifest()?.permissions.contains(.calendar) == true }
+    private var remindersDeclared: Bool { package.readManifest()?.permissions.contains(.reminders) == true }
+    private var hasAccessControls: Bool { calendarDeclared || remindersDeclared || ScriptWidgetSystemAccessView.supports(package) }
+    private var managingAccess: Bool { showingAccess || showingPackageAccess }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
+            VStack(spacing: 0) {
+                if hasAccessControls {
+                    HStack {
+                        Spacer()
+                        if calendarDeclared || remindersDeclared {
+                            Button { model.stop(); showingAccess = true } label: { Label("Data Access", systemImage: "lock.shield") }
+                        }
+                        if ScriptWidgetSystemAccessView.supports(package) {
+                            Button { model.stop(); showingPackageAccess = true } label: { Label("Widget Access", systemImage: "gearshape") }
+                        }
+                    }.padding(8).buttonStyle(.bordered)
+                }
             Group {
                 if let failure = model.failure {
                     VStack(spacing: 12) {
@@ -931,6 +969,7 @@ struct ScriptWidgetInterfaceView: View {
                     ProgressView("Opening interface…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            }
 #if os(iOS)
             Button { close() } label: {
                 Image(systemName: "chevron.backward").font(.body.weight(.semibold))
@@ -938,11 +977,31 @@ struct ScriptWidgetInterfaceView: View {
             }.accessibilityLabel("Back to Widgets").padding(12)
 #endif
         }
-        .task { model.sceneChanged(active: scenePhase == .active, package: package, route: route, onClose: close) }
+        .sheet(isPresented: $showingAccess, onDismiss: resumeAfterAccess) {
+            NavigationStack {
+                Form {
+                    if calendarDeclared { Section("Calendar") { CalendarAccessSettingsView() } }
+                    if remindersDeclared { Section("Reminders") { RemindersAccessSettingsView() } }
+                }.navigationTitle("Data Access")
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingAccess = false } } }
+            }
+#if os(macOS)
+            .frame(minWidth: 520, minHeight: 420)
+#endif
+        }
+        .sheet(isPresented: $showingPackageAccess, onDismiss: resumeAfterAccess) {
+            ScriptWidgetSystemAccessView(package: package)
+        }
+        .task { model.sceneChanged(active: scenePhase == .active && !managingAccess, package: package, route: route, onClose: close) }
         .onChange(of: scenePhase) { phase in
-            model.sceneChanged(active: phase == .active, package: package, route: route, onClose: close)
+            model.sceneChanged(active: phase == .active && !managingAccess, package: package, route: route, onClose: close)
         }
         .onDisappear { model.stop() }
+    }
+
+    private func resumeAfterAccess() {
+        guard !managingAccess else { return }
+        model.sceneChanged(active: scenePhase == .active, package: package, route: route, onClose: close)
     }
 
     private func close() {
