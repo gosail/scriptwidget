@@ -206,18 +206,21 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         request.package_id = self.package.installation.clone();
         let context = sw_core::api::support::CallContext::from_request(&request);
         if sw_core::api::support::system_gate::validate(&context, "notifications", false).is_ok() {
-            methods.extend(["notifications.status", "notifications.pending"].map(str::to_owned));
+            methods.extend(["notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel"].map(str::to_owned));
         }
         methods
     }
     fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        self.invoke_with_action(method, args, cancelled, None, done);
+    }
+    fn invoke_with_action(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, action: Option<sw_core::interface::InterfaceActionLease>, done: sw_core::RpcCompletion) {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
         if method == "http.request" {
             self.start_http(args, cancelled, done);
             return;
         }
-        if matches!(method, "notifications.status" | "notifications.pending") {
-            self.start_notification_read(method, args, cancelled, done);
+        if matches!(method, "notifications.status" | "notifications.pending" | "notifications.schedule" | "notifications.cancel") {
+            self.start_notification(method, args, cancelled, action, done);
             return;
         }
         let result = if method == "ui.close" && args.is_null() {
@@ -245,11 +248,18 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
 }
 
 impl InstalledInterfaceRpc {
-    // Only read operations are exposed. Scheduling/cancelling requires a
-    // separately verified native action lease, not a script-supplied flag.
-    fn start_notification_read(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+    // Writes require a native action lease, not a script-supplied flag.
+    fn start_notification(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, action: Option<sw_core::interface::InterfaceActionLease>, done: sw_core::RpcCompletion) {
         use sw_core::api::support::CallContext;
-        if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
+        let writing = matches!(method, "notifications.schedule" | "notifications.cancel");
+        if writing && !action.as_ref().is_some_and(|lease| lease.is_active()) {
+            done(Err("[interface:user_action_required]".into())); return;
+        }
+        if !match method {
+            "notifications.schedule" => args.is_object(),
+            "notifications.cancel" => args.is_string(),
+            _ => args.is_null(),
+        } { done(Err("[interface:invalid_arguments]".into())); return; }
         let files = self.package.files();
         let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
         request.package_id = self.package.installation.clone();
@@ -258,18 +268,26 @@ impl InstalledInterfaceRpc {
         let alive = {
             let owner = owner.clone();
             let cancelled = cancelled.clone();
-            move || !cancelled.load(Ordering::Acquire) && owner()
+            move || !cancelled.load(Ordering::Acquire) && owner() &&
+                (!writing || action.as_ref().is_some_and(|lease| lease.is_active()))
         };
-        let context = CallContext::from_request(&request).with_probes(
+        let mut context = CallContext::from_request(&request).with_probes(
             move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
                 |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
             || false, alive,
         );
+        context.is_action = writing;
         let system = self.studio.runtime.system();
         let module = sw_core::api::notifications::NotificationsModule::new(system.notification_platform.clone(), system.notifications.clone(), system.grants.clone());
         let method = method.to_owned();
         sw_core::api::support::run_detached(move || {
-            done(module.interface_read(&context, &method).map_err(|error| error.0));
+            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
+            let result = match method.as_str() {
+                "notifications.schedule" => module.schedule(&context, args.as_object()),
+                "notifications.cancel" => module.cancel(&context, Some(&args)),
+                _ => module.interface_read(&context, &method),
+            };
+            done(result.map_err(|error| error.0));
         });
     }
 
