@@ -17,6 +17,12 @@ use crate::model::{InterfaceSession, Studio};
 /// Open the opted-in application in its own GPUI window. Ordinary Widget
 /// previews do not load this view or allocate a persistent realm.
 pub(super) fn open(studio: Arc<Studio>, installation: String, cx: &mut App) -> Result<(), String> {
+    open_window(studio, installation, None, cx)
+}
+pub(super) fn open_preview(studio: Arc<Studio>, installation: String, draft: (String, String), cx: &mut App) -> Result<(), String> {
+    open_window(studio, installation, Some(draft), cx)
+}
+fn open_window(studio: Arc<Studio>, installation: String, draft: Option<(String, String)>, cx: &mut App) -> Result<(), String> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(900.), px(680.)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("ScriptWidget".into()), ..Default::default() }),
@@ -24,7 +30,7 @@ pub(super) fn open(studio: Arc<Studio>, installation: String, cx: &mut App) -> R
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| NativeInterfaceView::new(studio, installation, window, cx))
+        cx.new(|cx| NativeInterfaceView::new(studio, installation, draft, window, cx))
     }).map(|_| ()).map_err(|error| error.to_string())
 }
 
@@ -43,6 +49,7 @@ struct Event {
 struct NativeInterfaceView {
     studio: Arc<Studio>,
     installation: String,
+    draft: Option<(String, String)>,
     alive: Arc<AtomicBool>,
     session: Option<InterfaceSession>,
     frame: Option<InterfaceFrame>,
@@ -63,7 +70,7 @@ struct NativeInterfaceView {
 }
 
 impl NativeInterfaceView {
-    fn new(studio: Arc<Studio>, installation: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(studio: Arc<Studio>, installation: String, draft: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.activation_changed(window.is_window_active(), window, cx);
         });
@@ -73,7 +80,7 @@ impl NativeInterfaceView {
                 if this.update_in(cx, |this, window, cx| this.system_changed(change, window, cx)).is_err() { break; }
             }
         });
-        let mut view = Self { studio, installation, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
+        let mut view = Self { studio, installation, draft, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
             fields: HashMap::new(), waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
             busy: false, window_active: window.is_window_active(), system_blocked, paused: false,
             _activation: activation, _system_events: system_events, updating: false, error: None, notice: None };
@@ -156,8 +163,14 @@ impl NativeInterfaceView {
         let studio = self.studio.clone();
         let installation = self.installation.clone();
         let generation = self.generation;
+        let draft = self.draft.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { studio.open_interface(&installation, alive) }).await;
+            let result = cx.background_executor().spawn(async move {
+                match draft {
+                    Some(draft) => studio.open_interface_preview(&installation, draft, alive),
+                    None => studio.open_interface(&installation, alive),
+                }
+            }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.generation != generation { return; }
                 this.busy = false;

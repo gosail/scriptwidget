@@ -222,6 +222,16 @@ impl StudioWindow {
         });
     }
 
+    fn preview_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return; };
+        let Some(editor) = &session.editor else { return; };
+        let Some(card) = self.studio.widget(&session.name) else { return; };
+        let draft = (session.path.clone(), editor.read(cx).value().to_string());
+        if let Err(error) = super::interface::open_preview(self.studio.clone(), card.installation, draft, cx) {
+            self.notify_error(error, window, cx);
+        }
+    }
+
     fn open_saved_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.editor else { return };
         let name = session.name.clone();
@@ -269,6 +279,7 @@ impl StudioWindow {
                 move |this, _, window, cx| this.export(name.clone(), window, cx)
             })))
             .child(Button::new("editor-add").label(t("action.addToDesktop")).outline().on_click(cx.listener(move |this, _, window, cx| this.add_to_desktop(name.clone(), Some(family.clone()), window, cx))))
+            .child(Button::new("editor-interface-preview").label("Preview draft").outline().tooltip("Isolated native preview without saving").on_click(cx.listener(|this, _, window, cx| this.preview_interface(window, cx))))
             .child(Button::new("editor-interface").label("Open Interface").outline().tooltip("Save and open native interface").on_click(cx.listener(|this, _, window, cx| this.open_saved_interface(window, cx))))
             .child(Button::new("editor-save").label(t("action.save")).primary().tooltip(t("editor.saveHint")).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))));
 
