@@ -4,6 +4,9 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.Foundation;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using ScriptWidget.Core;
@@ -23,6 +26,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public List<Record> Records = [];
         public int Pending;
         public string? ImagePath;
+        public string? PlotKey;
+        public bool ParentEnabled;
         public int ImageVersion;
         public bool Mounted = true, Updating;
         public string Handler => Node.Handler("onInput").Length > 0 ? "onInput" : "onChange";
@@ -81,7 +86,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     }
     private void Send(Record record, string kind, JsonNode? value, bool input)
     {
-        if (!active || !record.Mounted || record.Updating || record.Node.Props.OptBoolean("disabled") || record.View is Control { IsEnabled: false }) return;
+        if (!active || !record.Mounted || record.Updating || !record.ParentEnabled || record.Node.Props.OptBoolean("disabled") || record.View is Control { IsEnabled: false }) return;
         if (record.Node.Handler(kind).Length == 0) return;
         var sequence = dispatch(record.Node, kind, value, input);
         if (sequence > 0) record.Pending = sequence;
@@ -92,9 +97,10 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         Panel? children = null;
         switch (node.Tag)
         {
-            case "vstack": case "hstack": case "form": case "list": case "section": case "chartplot":
+            case "vstack": case "hstack": case "form": case "list": case "section":
                 view = children = new StackPanel { Orientation = node.Tag == "hstack" ? Orientation.Horizontal : Orientation.Vertical }; break;
             case "zstack": case "grid": view = children = new Grid(); break;
+            case "chartplot": view = new Border(); break;
             case "scrollview":
                 children = new StackPanel();
                 view = new ScrollViewer { Content = children, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -127,7 +133,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                 text.LostFocus += (_, _) =>
                 {
                     if (record.Mounted && frame is not null && record.Pending == 0)
-                        Configure(record, record.Node, active);
+                        Configure(record, record.Node, record.ParentEnabled);
                 };
                 break;
             case ToggleSwitch toggle: toggle.Toggled += (_, _) => Send(record, record.Node.Handler("onChange").Length > 0 ? "onChange" : "onInput", JsonValue.Create(toggle.IsOn), true); break;
@@ -188,6 +194,102 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         catch (Exception) { /* An unreadable image must not take down the interface. */ }
     }
+    // Native WinUI shapes; no HTML, WebView or script-generated drawing.
+    private static FrameworkElement BuildPlot(JsonObject props)
+    {
+        var type = props.OptString("type");
+        if (props["data"] is not JsonArray data || data.Count is < 1 or > 128 ||
+            type is not ("bar" or "line" or "pie"))
+            return new TextBlock { Text = "Invalid chart data" };
+        var points = new List<(string Label, double Value)>();
+        foreach (var item in data)
+        {
+            if (item is not JsonObject row) return new TextBlock { Text = "Invalid chart data" };
+            var label = row.OptString("label");
+            var value = row.OptDouble("value", double.NaN);
+            if (label.Length is < 1 or > 128 || !double.IsFinite(value) || Math.Abs(value) > 1e12 ||
+                (type == "pie" && value < 0))
+                return new TextBlock { Text = "Invalid chart data" };
+            points.Add((label, value));
+        }
+        var colors = new[] { Microsoft.UI.Colors.SteelBlue, Microsoft.UI.Colors.SeaGreen,
+            Microsoft.UI.Colors.DarkOrange, Microsoft.UI.Colors.MediumPurple,
+            Microsoft.UI.Colors.IndianRed, Microsoft.UI.Colors.OliveDrab };
+        SolidColorBrush Brush(int index) => new(colors[index % colors.Length]);
+        const double width = 320, height = 180, margin = 12;
+        var canvas = new Canvas { Width = width, Height = height };
+        if (type == "pie")
+        {
+            var total = points.Sum(point => point.Value);
+            if (total <= 0) return new TextBlock { Text = "Invalid chart data" };
+            const double radius = 78;
+            var angle = -Math.PI / 2;
+            for (int i = 0; i < points.Count; i++)
+            {
+                var span = 2 * Math.PI * points[i].Value / total;
+                if (span <= 0) continue;
+                var polygon = new Polygon { Fill = Brush(i), Points = new PointCollection() };
+                polygon.Points.Add(new Point(width / 2, height / 2));
+                var segments = Math.Max(1, (int)Math.Ceiling(span * 32));
+                for (int j = 0; j <= segments; j++)
+                {
+                    var a = angle + span * j / segments;
+                    polygon.Points.Add(new Point(width / 2 + radius * Math.Cos(a), height / 2 + radius * Math.Sin(a)));
+                }
+                canvas.Children.Add(polygon);
+                angle += span;
+            }
+        }
+        else
+        {
+            var minimum = Math.Min(0, points.Min(point => point.Value));
+            var maximum = Math.Max(0, points.Max(point => point.Value));
+            if (maximum == minimum) maximum = minimum + 1;
+            double Y(double value) => height - margin - (value - minimum) / (maximum - minimum) * (height - 2 * margin);
+            var zero = Y(0);
+            var axis = new Line { X1 = margin, X2 = width - margin, Y1 = zero, Y2 = zero,
+                Stroke = new SolidColorBrush(Microsoft.UI.Colors.Gray), StrokeThickness = 1 };
+            canvas.Children.Add(axis);
+            var step = (width - 2 * margin) / points.Count;
+            if (type == "bar")
+            {
+                for (int i = 0; i < points.Count; i++)
+                {
+                    var y = Y(points[i].Value);
+                    var bar = new Rectangle { Width = Math.Max(1, step * .75), Height = Math.Abs(y - zero), Fill = Brush(i) };
+                    Canvas.SetLeft(bar, margin + step * i + step * .125);
+                    Canvas.SetTop(bar, Math.Min(y, zero));
+                    canvas.Children.Add(bar);
+                }
+            }
+            else
+            {
+                var line = new Polyline { Stroke = Brush(0), StrokeThickness = 2, Points = new PointCollection() };
+                for (int i = 0; i < points.Count; i++)
+                {
+                    var x = margin + step * (i + .5);
+                    var y = Y(points[i].Value);
+                    line.Points.Add(new Point(x, y));
+                    var dot = new Ellipse { Width = 4, Height = 4, Fill = Brush(0) };
+                    Canvas.SetLeft(dot, x - 2); Canvas.SetTop(dot, y - 2);
+                    canvas.Children.Add(dot);
+                }
+                canvas.Children.Insert(1, line);
+            }
+        }
+        var layout = new StackPanel { Spacing = 4 };
+        layout.Children.Add(new Viewbox { Child = canvas, MaxWidth = 480, Stretch = Stretch.Uniform });
+        // A text legend preserves the exact values and screen-reader access.
+        for (int i = 0; i < points.Count; i++)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            row.Children.Add(new Rectangle { Width = 10, Height = 10, Fill = Brush(type == "line" ? 0 : i) });
+            row.Children.Add(new TextBlock { Text = points[i].Label + ": " + points[i].Value.ToString("G", System.Globalization.CultureInfo.InvariantCulture), TextWrapping = TextWrapping.Wrap });
+            layout.Children.Add(row);
+        }
+        return layout;
+    }
+
     private static bool TryDate(InterfaceNode node, out DateTimeOffset value) => DateTimeOffset.TryParse(node.Props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out value);
     private static double Number(JsonObject props, string key, double fallback, double min, double max)
     {
@@ -201,6 +303,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         var handlerChanged = previous.Handler("onInput") != node.Handler("onInput") || previous.Handler("onChange") != node.Handler("onChange");
         if (handlerChanged) record.Pending = 0;
         record.Node = node;
+        record.ParentEnabled = parentEnabled;
         var props = node.Props;
         var enabled = parentEnabled && !props.OptBoolean("disabled");
         var inputToken = node.Handler(record.Handler);
@@ -290,6 +393,15 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                         foreach (var option in options) combo.Items.Add(new ComboBoxItem { Content = option.Label, Tag = option.Value, IsEnabled = option.Enabled });
                     }
                     if (record.Pending == 0) combo.SelectedIndex = Array.FindIndex(options, option => option.Value == props.OptString("value"));
+                    break;
+                case Border plot when node.Tag == "chartplot":
+                    var plotKey = props.OptString("type") + ":" + props["data"]?.ToJsonString();
+                    if (plotKey != record.PlotKey)
+                    {
+                        record.PlotKey = plotKey;
+                        plot.Child = BuildPlot(props);
+                    }
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(plot, props.OptString("accessibilityLabel", "Chart"));
                     break;
                 case Image image:
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(image, props.OptString("accessibilityLabel"));
