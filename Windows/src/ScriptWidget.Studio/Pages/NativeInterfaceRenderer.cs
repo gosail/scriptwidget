@@ -29,6 +29,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public string? PlotKey;
         public string? SelectionPresentation;
         public string? SelectionKey;
+        public ContentDialog? Dialog;
+        public bool ModalFailed;
         public bool ParentEnabled;
         public int ImageVersion;
         public bool Mounted = true, Updating;
@@ -38,23 +40,90 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     private InterfaceFrame? frame;
     private int completed;
     private bool active;
+    private Record? presentingModal;
+    private bool hidingModal, modalScheduled;
     public Func<string, byte[]?>? ReadImage { get; set; }
     public void Clear()
     {
         foreach (var record in records) Unmount(record);
         records.Clear(); root.Children.Clear(); frame = null; completed = 0; ReadImage = null;
+        active = false;
+        RefreshModal();
     }
     public void Apply(InterfaceFrame next, int completedSequence, bool enabled)
     {
         if (frame is not null && next.Revision < frame.Revision) return;
         frame = next; completed = completedSequence; active = enabled;
         records = Reconcile(root, records, next.Nodes, enabled);
+        RefreshModal();
     }
     public void SetActive(bool enabled)
     {
         active = enabled;
         if (frame is not null) records = Reconcile(root, records, frame.Nodes, enabled);
+        RefreshModal();
     }
+    private static Record? FindModal(IEnumerable<Record> nodes)
+    {
+        foreach (var record in nodes)
+        {
+            if (record.Mounted && record.Dialog is not null && !record.ModalFailed) return record;
+            if (FindModal(record.Records) is { } child) return child;
+        }
+        return null;
+    }
+
+    private void RefreshModal()
+    {
+        var desired = active ? FindModal(records) : null;
+        if (presentingModal is { } current)
+        {
+            if (!ReferenceEquals(desired, current) && !hidingModal)
+            {
+                hidingModal = true;
+                current.Dialog?.Hide();
+            }
+            return;
+        }
+        if (desired is null || modalScheduled) return;
+        // Show only after reconciliation has finished and XamlRoot is ready.
+        modalScheduled = true;
+        if (!root.DispatcherQueue.TryEnqueue(() =>
+        {
+            modalScheduled = false;
+            _ = PresentModalAsync();
+        })) modalScheduled = false;
+    }
+
+    private async Task PresentModalAsync()
+    {
+        if (!active || presentingModal is not null || root.XamlRoot is null ||
+            FindModal(records) is not { Dialog: { } dialog } record) return;
+        presentingModal = record;
+        hidingModal = false;
+        try
+        {
+            dialog.XamlRoot = root.XamlRoot;
+            await dialog.ShowAsync();
+        }
+        catch (Exception)
+        {
+            // A platform presentation failure must not cause a retry loop.
+            record.ModalFailed = true;
+            if (record.View is Border placeholder && record.Mounted)
+            {
+                placeholder.Visibility = Visibility.Visible;
+                placeholder.Child = new TextBlock { Text = "Native dialog unavailable. Close and reopen the interface.", TextWrapping = TextWrapping.Wrap };
+            }
+        }
+        finally
+        {
+            presentingModal = null;
+            hidingModal = false;
+            RefreshModal();
+        }
+    }
+
     private static void Unmount(Record record)
     {
         record.Mounted = false; record.ImageVersion++;
@@ -114,6 +183,12 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                 view = children = new StackPanel { Orientation = node.Tag == "hstack" ? Orientation.Horizontal : Orientation.Vertical }; break;
             case "zstack": case "grid": view = children = new Grid(); break;
             case "chartplot": view = new Border(); break;
+            case "dialog": case "sheet":
+                children = new StackPanel { Spacing = 8 };
+                // The placeholder has no layout footprint. Its children live
+                // in the real WinUI modal rather than the background tree.
+                view = new Border { Visibility = Visibility.Collapsed };
+                break;
             case "scrollview":
                 children = new StackPanel();
                 view = new ScrollViewer { Content = children, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -142,6 +217,24 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         var record = new Record(view, node) { Children = children,
             SelectionPresentation = node.Tag == "select" ? SelectionPresentation(node) : null };
+        if (node.Tag is "dialog" or "sheet")
+        {
+            var dialog = new ContentDialog
+            {
+                FullSizeDesired = node.Tag == "sheet",
+                Content = new ScrollViewer { Content = children, MaxHeight = 560, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+            };
+            record.Dialog = dialog;
+            dialog.Closing += (_, args) =>
+            {
+                if (hidingModal || !record.Mounted || !active) return;
+                // JS owns open state. A close request is a data event; the
+                // dialog disappears only after the script removes its node.
+                args.Cancel = true;
+                if (!record.Updating && record.ParentEnabled && record.Node.Handler("onChange").Length > 0)
+                    Send(record, "onChange", JsonValue.Create(false), false);
+            };
+        }
         switch (view)
         {
             case Button button: button.Click += (_, _) => Send(record, "onClick", null, false); break;
@@ -391,6 +484,11 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             {
                 control.IsEnabled = enabled;
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(control, props.OptString("accessibilityLabel", node.Text));
+            }
+            if (record.Dialog is { } dialog)
+            {
+                dialog.Title = props.OptString("title");
+                dialog.CloseButtonText = enabled && node.Handler("onChange").Length > 0 ? "Close" : "";
             }
             if (record.Children is StackPanel stack) stack.Spacing = Number(props, "spacing", 0, 0, 128);
             if (record.Children is { } panel) record.Records = Reconcile(panel, record.Records, node.Children, enabled);
