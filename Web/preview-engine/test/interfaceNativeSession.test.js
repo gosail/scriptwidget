@@ -314,3 +314,18 @@ test("native driver refuses detached lifecycle work without requiring an RPC",as
   release();await Promise.resolve();await Promise.resolve();
   if(frames.length!==1||await new Promise(r=>driver.dispatch(JSON.stringify(event),r)))throw Error("closed realm delivered late event");
 });
+
+
+test("preview CAS refuses a different existing storage type while allowing missing keys",async()=>{
+ let g;const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},methods:["preview.local"],publish:()=>{},invoke:()=>{throw Error("real RPC")},evaluate:(_,globals)=>{g=globals;g.$render("preview")}});
+ await ready;
+ if(!await g.$storage.compareAndSetJSON("missing",{},{a:1}))throw Error("missing object CAS failed");
+ if(await g.$storage.compareAndSetString("missing","","overwritten"))throw Error("object replaced by string CAS");
+ if((await g.$storage.getJSON("missing")).a!==1)throw Error("object changed");
+ await g.$storage.setString("string","");
+ if(await g.$storage.compareAndSetJSON("string",{},{a:2}))throw Error("string replaced by object CAS");
+ if(!await g.$storage.compareAndSetString("string","","ok"))throw Error("matching string CAS failed");
+ await g.$storage.remove("missing");
+ if(!await g.$storage.compareAndSetString("missing","","new"))throw Error("removed key not treated as missing");
+ await session.close();
+});

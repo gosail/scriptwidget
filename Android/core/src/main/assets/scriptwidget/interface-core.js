@@ -552,7 +552,12 @@ function previewAdapter() {
       boundedUTF8Length(encoded,64*1024,"storage_limit");return encoded;
     };
     const cas=name.startsWith("compare");
-    if(cas&&encode(args[1])!==value)return false;
+    if(cas){
+      const expected=encode(args[1]);
+      // Production CAS treats an existing key of another storage type as
+      // a conflict, not a missing key. Preserve that rule in draft previews.
+      if((previous&&previous.kind!==kind)||expected!==value)return false;
+    }
     const next=encode(args[cas?2:1]);
     let bytes=0;
     for(const [k,v] of store)if(k!==key)bytes+=boundedUTF8Length(k,256)+boundedUTF8Length(v.value,64*1024);
