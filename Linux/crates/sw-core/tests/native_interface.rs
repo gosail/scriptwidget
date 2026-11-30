@@ -62,3 +62,33 @@ fn isolated_preview_has_no_native_authority() {
     let frame: Value = serde_json::from_str(&started.frame.unwrap()).unwrap();
     assert_eq!(frame["tree"], "2");
 }
+
+#[test]
+fn native_action_lease_is_bound_to_validated_click_and_revoked_at_turn_end() {
+    use std::sync::Mutex;
+    use sw_core::interface::InterfaceActionLease;
+    #[derive(Default)]
+    struct LeaseRpc(Mutex<Vec<Option<InterfaceActionLease>>>);
+    impl InterfaceRpc for LeaseRpc {
+        fn methods(&self) -> Vec<String> { vec!["storage.getString".into()] }
+        fn invoke(&self, _: &str, _: Value, _: Arc<AtomicBool>, _: RpcCompletion) { panic!("missing turn context"); }
+        fn invoke_with_action(&self, _: &str, _: Value, _: Arc<AtomicBool>, action: Option<InterfaceActionLease>, done: RpcCompletion) {
+            assert!(action.as_ref().is_none_or(InterfaceActionLease::is_active));
+            self.0.lock().unwrap().push(action);
+            done(Ok(json!("ok")));
+        }
+    }
+    let scripts = Arc::new(SharedScripts::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/scriptwidget")).unwrap());
+    let rpc = Arc::new(LeaseRpc::default());
+    let executor = NativeInterfaceExecutor::new(scripts, Arc::new(|| true), rpc.clone()).unwrap();
+    let started = await_turn(executor.start(json!({"ok":true,"interface":{"entry":"app.jsx"},"code":r#"async function $main(){await $storage.getString("k");$render($element.createElement("button",{onClick:async()=>{await $storage.getString("k")}},[]))}"#}), json!({})));
+    assert!(started.accepted, "{:?}", started.error);
+    let frame: Value = serde_json::from_str(&started.frame.unwrap()).unwrap();
+    let event = json!({"revision":frame["revision"],"id":frame["tree"]["events"]["onClick"],"kind":"onClick"});
+    assert!(!await_turn(executor.dispatch(json!({"revision":frame["revision"],"id":"e999999","kind":"onClick"}))).accepted);
+    assert!(await_turn(executor.dispatch(event)).accepted);
+    let leases = rpc.0.lock().unwrap();
+    assert_eq!(leases.len(), 2);
+    assert!(leases[0].is_none());
+    assert!(!leases[1].as_ref().unwrap().is_active());
+}

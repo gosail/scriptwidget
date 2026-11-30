@@ -15,11 +15,37 @@ const EVENT_BYTES: usize = 64 * 1024;
 const MAX_RPC: usize = 16;
 
 pub type RpcCompletion = Box<dyn FnOnce(Result<Value, String>) + Send>;
+
+/// A native, turn-scoped capability. Only the executor can mint one.
+/// Cloning it does not extend the lifetime of the original turn.
+#[derive(Clone)]
+pub struct InterfaceActionLease(Arc<AtomicBool>);
+impl InterfaceActionLease {
+    pub fn is_active(&self) -> bool { self.0.load(Ordering::Acquire) }
+}
+struct ActionTurn(InterfaceActionLease);
+impl Drop for ActionTurn {
+    fn drop(&mut self) { self.0.0.store(false, Ordering::Release); }
+}
+fn action_event(frame: &crate::interface_frame::InterfaceFrame, event: &Value) -> bool {
+    let Some(kind @ ("onClick" | "onSubmit")) = event["kind"].as_str() else { return false; };
+    let Some(id) = event["id"].as_str() else { return false; };
+    if !event["revision"].as_u64().is_some_and(|revision| revision > 0 && revision <= frame.revision) { return false; }
+    fn contains(nodes: &[crate::interface_frame::InterfaceNode], kind: &str, id: &str) -> bool {
+        nodes.iter().any(|node| node.props.get("disabled").and_then(Value::as_bool) != Some(true)
+            && (node.handler(kind) == Some(id) || contains(&node.children, kind, id)))
+    }
+    contains(&frame.nodes, kind, id)
+}
+
 /// Explicit capabilities only. Implementations validate the live installation and grants.
 /// Long-running operations must return promptly and cooperate with cancellation.
 pub trait InterfaceRpc: Send + Sync + 'static {
     fn methods(&self) -> Vec<String>;
     fn invoke(&self, method: &str, args: Value, cancelled: Arc<AtomicBool>, done: RpcCompletion);
+    fn invoke_with_action(&self, method: &str, args: Value, cancelled: Arc<AtomicBool>, _action: Option<InterfaceActionLease>, done: RpcCompletion) {
+        self.invoke(method, args, cancelled, done);
+    }
 }
 
 /// No production capability is granted to editor preview realms.
@@ -138,6 +164,8 @@ struct State {
     completion: Option<Value>,
     failure: Option<String>,
     last_revision: u64,
+    last_frame: Option<crate::interface_frame::InterfaceFrame>,
+    action: Option<InterfaceActionLease>,
     last_rpc: u64,
     pending: HashSet<u64>,
 }
@@ -166,6 +194,7 @@ fn run_lane(
                 let frame: Value = serde_json::from_str(data).map_err(|_| "[interface:invalid_frame]")?;
                 let revision = frame["revision"].as_u64().ok_or("[interface:invalid_frame]")?;
                 if revision <= state.last_revision || frame.get("tree").is_none() { return Err("[interface:invalid_frame]".into()); }
+                state.last_frame = Some(crate::interface_frame::InterfaceFrame::decode(data)?);
                 state.last_revision = revision;
                 state.frame = Some(data.to_owned());
             }
@@ -187,10 +216,11 @@ fn run_lane(
                 if args.len() > FRAME_BYTES { return Err("[interface:payload_limit]".into()); }
                 let args = serde_json::from_str(args).map_err(|_| "[interface:invalid_arguments]")?;
                 state.last_rpc = id; state.pending.insert(id);
+                let action = state.action.clone().filter(InterfaceActionLease::is_active);
                 drop(state);
                 let deliver = delivery.clone();
                 let cancelled = closed.clone();
-                rpc.invoke(method, args, closed.clone(), Box::new(move |result| {
+                rpc.invoke_with_action(method, args, closed.clone(), action, Box::new(move |result| {
                     if cancelled.load(Ordering::Acquire) { return; }
                     let response = match result {
                         Ok(value) => json!({"ok":true,"value":value}),
@@ -226,10 +256,19 @@ fn run_lane(
             let limit = if job.kind == "start" { 32 * 1024 * 1024 } else { EVENT_BYTES };
             if job.first.as_ref().is_some_and(|s| s.len() > limit) || job.second.as_ref().is_some_and(|s| s.len() > 8192) { return Err("[interface:payload_limit]".into()); }
             if job.kind == "resume" { foreground.store(true, Ordering::Release); }
-            {
+            // Native admission consults the last validated frame rather than
+            // trusting a kind or action flag in RPC arguments. RAII revokes
+            // on every return, timeout, panic and rejected dispatch.
+            let _action_turn = {
                 let mut current = state.borrow_mut();
+                let lease = if job.kind == "dispatch" && current.last_frame.as_ref().is_some_and(|frame|
+                    job.first.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok()).is_some_and(|event| action_event(frame, &event))) {
+                    Some(InterfaceActionLease(Arc::new(AtomicBool::new(true))))
+                } else { None };
+                current.action = lease.clone();
                 current.turn = job.kind.into(); current.frame = None; current.failure = None; current.completion = None;
-            }
+                lease.map(ActionTurn)
+            };
             let deadline = Instant::now() + BUDGET;
             if job.kind == "start" {
                 let mut created = Engine::new(&host).map_err(|e| e.message)?;
