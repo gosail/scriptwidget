@@ -1,7 +1,7 @@
 //! Translate the interface storage contract into the existing Widget storage.
 use serde_json::{Value, json};
 use crate::api::StorageModule;
-use crate::executor::{ExecutionRequest, NativeModule};
+use crate::executor::ExecutionRequest;
 use crate::json::Object;
 
 pub const INTERFACE_STORAGE_METHODS: &[&str] = &[
@@ -9,7 +9,7 @@ pub const INTERFACE_STORAGE_METHODS: &[&str] = &[
     "storage.compareAndSetString", "storage.compareAndSetJSON", "storage.remove", "storage.keys", "storage.clear",
 ];
 
-pub fn invoke_interface_storage(storage: &StorageModule, request: &ExecutionRequest<'_>, method: &str, arguments: Value) -> Result<Value, String> {
+pub fn invoke_interface_storage(storage: &StorageModule, request: &ExecutionRequest<'_>, method: &str, arguments: Value, owner_is_current: impl FnOnce() -> bool) -> Result<Value, String> {
     let invalid = || "[interface:invalid_arguments]".to_owned();
     let args = arguments.as_array().ok_or_else(invalid)?;
     let name = method.strip_prefix("storage.").ok_or_else(invalid)?;
@@ -45,7 +45,7 @@ pub fn invoke_interface_storage(storage: &StorageModule, request: &ExecutionRequ
         _ => name,
     };
     let text = serde_json::to_string(&payload).map_err(|_| invalid())?;
-    let result = storage.call(request, &format!("storage.{operation}"), Some(&text))?.unwrap_or("null".into());
+    let result = storage.call_guarded(request, &format!("storage.{operation}"), Some(&text), owner_is_current)?.unwrap_or("null".into());
     let decoded: Value = serde_json::from_str(&result).map_err(|_| invalid())?;
     if operation != "get" { return Ok(decoded); }
     let stored = if decoded["t"].as_str() == Some(kind) { decoded["v"].as_str() } else { None };
