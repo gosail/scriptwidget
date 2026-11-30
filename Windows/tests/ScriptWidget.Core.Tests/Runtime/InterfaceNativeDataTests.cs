@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
+using System.Text;
 using ScriptWidget.Core.Api;
 using ScriptWidget.Core.Runtime;
 
@@ -40,6 +42,53 @@ public sealed class InterfaceNativeDataTests
             Assert.Equal("2", storage.GetString("a", "count"));
             Assert.Equal("", storage.GetString("b", "count"));
             Assert.Throws<ArgumentException>(() => adapter.Invoke("storage.getString", Json.Parse("""["count","b"]""")));
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void StorageTransactionChecksRevocationAndReleasesMutex()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "sw-interface-" + Guid.NewGuid());
+        try
+        {
+            var storage = new StorageModule(directory);
+            var request = new ExecutionRequest { Prepared = new PreparedPackage { Code = "" }, Files = new MemoryPackageFiles(new Dictionary<string,string>()), PackageID = "a" };
+            var adapter = new InterfaceStorage(storage, request);
+            Assert.True(storage.SetString("a", "count", "1"));
+            Assert.Throws<InvalidOperationException>(() => adapter.Invoke("storage.compareAndSetString", Json.Parse("""["count","1","2"]"""), () => false));
+            Assert.Equal("1", storage.GetString("a", "count"));
+            Assert.True(adapter.Invoke("storage.compareAndSetString", Json.Parse("""["count","1","2"]"""), () => true)!.GetValue<bool>());
+            Assert.Equal("2", storage.GetString("a", "count"));
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public async Task IndependentMutexHandleBlocksStorageAndReleasesOnExit()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "sw-interface-" + Guid.NewGuid());
+        try
+        {
+            var storage = new StorageModule(directory);
+            var file = Path.Combine(directory, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("a"))) + ".json");
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var holder = Task.Run(() =>
+            {
+                using var mutex = new Mutex(false, StorageModule.LockName(file));
+                Assert.True(mutex.WaitOne(TimeSpan.FromSeconds(5)));
+                try { held.Set(); Assert.True(release.Wait(TimeSpan.FromSeconds(10))); }
+                finally { mutex.ReleaseMutex(); }
+            });
+            try
+            {
+                Assert.True(held.Wait(TimeSpan.FromSeconds(5)));
+                Assert.False(storage.SetString("a", "count", "denied"));
+            }
+            finally { release.Set(); await holder; }
+            Assert.True(storage.SetString("a", "count", "allowed"));
+            Assert.Equal("allowed", storage.GetString("a", "count"));
         }
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }
