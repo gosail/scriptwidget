@@ -191,6 +191,7 @@ struct InstalledInterfaceRpc {
     owner: Arc<dyn Fn() -> bool + Send + Sync>,
     close_requested: Arc<AtomicBool>,
     network_requests: std::sync::atomic::AtomicU32,
+    data_queries: Arc<std::sync::atomic::AtomicU32>,
 }
 impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
     fn methods(&self) -> Vec<String> {
@@ -200,12 +201,23 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
             .is_some_and(|permissions| permissions.iter().any(|value| value.as_str() == Some("network"))) {
             methods.push("http.request".into());
         }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let context = sw_core::api::support::CallContext::from_request(&request);
+        if sw_core::api::support::system_gate::validate(&context, "notifications", false).is_ok() {
+            methods.extend(["notifications.status", "notifications.pending"].map(str::to_owned));
+        }
         methods
     }
     fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
         if method == "http.request" {
             self.start_http(args, cancelled, done);
+            return;
+        }
+        if matches!(method, "notifications.status" | "notifications.pending") {
+            self.start_notification_read(method, args, cancelled, done);
             return;
         }
         let result = if method == "ui.close" && args.is_null() {
@@ -233,6 +245,43 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
 }
 
 impl InstalledInterfaceRpc {
+    // Only read operations are exposed. Scheduling/cancelling requires a
+    // separately verified native action lease, not a script-supplied flag.
+    fn start_notification_read(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::{CallContext, system_gate};
+        if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let alive = {
+            let owner = owner.clone();
+            let cancelled = cancelled.clone();
+            move || !cancelled.load(Ordering::Acquire) && owner()
+        };
+        let context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            || false, alive,
+        );
+        let system = self.studio.runtime.system();
+        let module = sw_core::api::notifications::NotificationsModule::new(system.notification_platform.clone(), system.notifications.clone(), system.grants.clone());
+        let grants = system.grants.clone();
+        let status = method == "notifications.status";
+        sw_core::api::support::run_detached(move || {
+            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
+            let result = if status { module.status(&context) } else { module.pending(&context) };
+            // Recheck the grant even for status, which queries the desktop
+            // service and can outlive a permission change.
+            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
+            if let Err(error) = system_gate::validate_granted(&context, "notifications", false, Some(&grants)) {
+                done(Err(error.0)); return;
+            }
+            done(result.map_err(|error| error.0));
+        });
+    }
+
     fn start_http(&self, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
         let Some(job) = args.as_object() else { done(Err("[interface:invalid_arguments]".into())); return; };
         let files = self.package.files();
@@ -387,7 +436,7 @@ impl Studio {
         if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
         let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
         let close_requested = Arc::new(AtomicBool::new(false));
-        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0) });
+        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0), data_queries: Arc::new(std::sync::atomic::AtomicU32::new(0)) });
         let image_owner = owner.clone();
         let image_files = item.files();
         let image_reader = Arc::new(move |path: &str| {
