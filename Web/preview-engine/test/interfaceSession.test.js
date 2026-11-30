@@ -221,3 +221,22 @@ test("explicit native chart types validate signed values, unique labels and pie 
  let denied=false;try{s.globals.$render(e("chartplot",{type:"pie",data:[{label:"A",value:-1}]},[]))}catch(e){denied=true}if(!denied)throw Error("internal chart bypass");
  denied=false;try{e("chartplot",{type:"line",data:[{label:"A",value:1}]},[e("button",{onClick:()=>{}},[])])}catch{denied=true}if(!denied)throw Error("raw internal plot accepted");
 });
+
+
+test("select and tab authority follows enabled options across queued frames",async()=>{
+  let frame,calls=[];const s=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});
+  const {$element,$render}=s.globals,e=$element.createElement;
+  const draw=(disabled=false,include=true)=>$render(e("tabs",{value:"a",onChange:v=>calls.push(v)},[
+    e("tab",{value:"a"},[]),include?e("tab",{value:"b",disabled},[]):null]));
+  const event=value=>({revision:frame.revision,id:frame.tree.children[0].events.onChange,kind:"onChange",value});
+  draw();const first=event("b");const queued=s.dispatch(first);draw(true);
+  if(frame.tree.children[0].children[1].props.disabled!==true)throw Error("disabled tab lost");
+  if(await queued||await s.dispatch(event("b"))||await s.dispatch(event("missing")))throw Error("invalid selection delivered");
+  draw();if(await s.dispatch(first))throw Error("revoked token revived");
+  if(!await s.dispatch(event("b"))||calls.join(",")!=="b")throw Error("valid selection denied");
+  const removed=s.dispatch(event("b"));draw(false,false);draw();if(await removed)throw Error("removed option replayed");
+  $render(e("select",{onInput:v=>calls.push(v)},[[e("option",{value:3},["Three"]),e("option",{value:"x",disabled:true},[])]]));
+  const input=value=>({revision:frame.revision,id:frame.tree.events.onInput,kind:"onInput",value});
+  if(await s.dispatch(input("x"))||!await s.dispatch(input("3"))||calls.join(",")!=="b,3")throw Error("direct select validation");
+  await s.close();
+});

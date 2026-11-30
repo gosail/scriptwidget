@@ -60,7 +60,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       if(typeof p.name==="string")el.name=p.name;else el.removeAttribute("name");
     }
     if(["textfield","textarea"].includes(tag))el.placeholder=typeof p.placeholder==="string"?p.placeholder:"";
-    if(["textfield","textarea","checkbox","toggle","button","select","slider"].includes(tag))el.disabled=p.disabled===true;
+    if(["textfield","textarea","checkbox","toggle","button","select","slider","option"].includes(tag))el.disabled=p.disabled===true;
     if(typeof p.accessibilityLabel==="string")el.setAttribute("aria-label",p.accessibilityLabel);else el.removeAttribute("aria-label");
     record.events=v.events??{};record.props=p;record.initialized=true;
   }

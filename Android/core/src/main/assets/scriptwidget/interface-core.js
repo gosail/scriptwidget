@@ -264,7 +264,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       const change=p.onChange;
       if(change!==undefined&&typeof change!=="function")fail("invalid_handler");
       delete base.value;delete base.onChange;
-      const choices=flattened.map(page=>createElement("option",{key:page.props.value,value:page.props.value},[text(page.props.title??page.props.value)]));
+      const choices=flattened.map(page=>createElement("option",{key:page.props.value,value:page.props.value,disabled:page.props.disabled===true},[text(page.props.title??page.props.value)]));
       const selector=createElement("select",{key:"selector",presentation:tag,value:selected,accessibilityLabel:p.accessibilityLabel??(tag==="tabs"?"Tabs":"Sidebar"),...(change?{onChange:change}:{})},choices);
       const page=flattened.find(item=>item.props.value===selected);
       // Keep page identities distinct. Hidden pages never publish handlers.
@@ -278,6 +278,21 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     }
     return registerNode(tag,props,children);
   }
+  // Selection authority belongs to the current rendered, enabled options,
+  // not merely to a continuously mounted select handler.
+  function selectionValues(children) {
+    const values=new Set();
+    const visit=item=>{
+      if(Array.isArray(item)){for(const child of item)visit(child);return;}
+      if(!item||item.tag!=="option"||item.props.disabled===true)return;
+      const value=item.props.value;
+      if(typeof value==="string"||typeof value==="number"&&Number.isFinite(value))values.add(String(value));
+    };
+    visit(children);
+    return [...values].sort();
+  }
+  const acceptsValue=(handler,value)=>handler.selection===null||
+    ((typeof value==="string"||typeof value==="number"&&Number.isFinite(value))&&handler.selection.includes(String(value)));
   function render(root) {
     requireOpen();
     if (!active) fail("paused");
@@ -311,6 +326,11 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       const props = Object.create(null), events = Object.create(null);
       if(Object.keys(value.props).length>128)fail("tree_limit");
       charge(value.tag);
+      // Only select needs its children decoded before allocating event tokens.
+      // A changed enabled-option set revokes old tokens, including when an
+      // option is removed/disabled and reintroduced before a queued event runs.
+      const selectChildren=value.tag==="select"?visit(value.children,depth+1,path+'/'+value.tag,{index:0,keys:new Set()},enabled):null;
+      const selection=value.tag==="select"?selectionValues(selectChildren):null;
       for (const [key, item] of Object.entries(value.props)) {
         if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) fail("invalid_prop");
         if (item === undefined) continue;
@@ -319,12 +339,13 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
           // Disabled subtrees revoke event authority, including queued events.
           // Re-enabling a control allocates a fresh token rather than replaying it.
           if (!enabled) continue;
-          const identity=JSON.stringify([path,value.tag,value.props.key??null,key]);
+          const eventSelection=selection!==null&&["onChange","onInput"].includes(key)?selection:null;
+          const identity=JSON.stringify([path,value.tag,value.props.key??null,key,eventSelection]);
           const existing=identities.get(identity);
           const id=existing?.id ?? "e"+(++serial);
           const first=existing?.first ?? nextRevision;
           nextIdentities.set(identity,{id,first});
-          nextHandlers.set(id, {kind:key, fn:item, first});
+          nextHandlers.set(id, {kind:key, fn:item, first, selection:eventSelection});
           events[key] = id;
         } else {
           if (/^on/i.test(key) || typeof item === "function") fail("invalid_prop");
@@ -332,7 +353,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
           charge(key);charge(props[key]);
         }
       }
-      return {tag:value.tag, props, events, children:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()},enabled)};
+      return {tag:value.tag, props, events, children:value.tag==="select"?selectChildren:visit(value.children, depth+1, path+'/'+value.tag,{index:0,keys:new Set()},enabled)};
     }
     const tree = visit(root, 0, 'root',{index:0,keys:new Set()});
     // Validate the complete frame, not just its UTF-16 tree length. The
@@ -365,13 +386,13 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     const {revision:eventRevision,id,kind,inputSequence,value=null}=captured??{};
     if(!Number.isSafeInteger(eventRevision)||eventRevision<1||eventRevision>revision||typeof id!=="string")return Promise.resolve(false);
     const generation=epoch, handler=handlers.get(id);
-    if(!handler || eventRevision<handler.first || handler.kind!==kind)return Promise.resolve(false);
+    if(!handler || eventRevision<handler.first || handler.kind!==kind || !acceptsValue(handler,value))return Promise.resolve(false);
     const ack=Number.isSafeInteger(inputSequence)&&inputSequence>0?{id,sequence:inputSequence}:null;
     pending++;
     return enqueue(async () => {
       if(closed || !active || generation!==epoch)return false;
       const current=handlers.get(id);
-      if(!current || eventRevision<current.first || current.kind!==kind)return false;
+      if(!current || eventRevision<current.first || current.kind!==kind || !acceptsValue(current,value))return false;
       inputAck=ack;
       userAction=kind==="onClick"||kind==="onSubmit";
       try {await current.fn(value);return !closed && active && generation===epoch;}
