@@ -99,6 +99,17 @@ fn slider_config(node: &InterfaceNode) -> ((f32,f32,f32),f32) {
     ((low,high,step),read("value",low as f64,low as f64,high as f64))
 }
 
+// A queued native callback may outlive its rendered control. Validate both
+// the event token and the selected option against the current frame.
+fn select_event_is_current(node: &InterfaceNode, token: &str, value: &str) -> bool {
+    node.tag == "select" && !token.is_empty() &&
+        !node.props.opt_bool("disabled", false) &&
+        node.handler("onChange") == Some(token) &&
+        node.children.iter().any(|option| option.tag == "option" &&
+            !option.props.opt_bool("disabled", false) &&
+            option.props.get("value").and_then(Value::as_str) == Some(value))
+}
+
 struct Event {
     id: String,
     kind: String,
@@ -458,6 +469,11 @@ impl NativeInterfaceView {
         self.pump(window, cx);
         sequence
     }
+    fn send_selection(&mut self, identity: &str, token: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.node(identity).is_some_and(|node| select_event_is_current(node, token, value)) {
+            self.send(identity, "onChange", json!(value), false, window, cx);
+        }
+    }
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.can_run() || self.paused || !self.alive.load(Ordering::Acquire) { return; }
         let Some(executor) = self.session.as_ref().map(|session| session.executor.clone()) else { return; };
@@ -515,11 +531,16 @@ impl NativeInterfaceView {
             "text" | "#text" | "label" | "date" => div().p(px(padding)).child(SharedString::from(node.text())).into_any_element(),
             "button" => {
                 let identity = node.identity.clone();
-                Button::new(id).label(node.text()).primary().disabled(!enabled || node.handler("onClick").is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| { this.send(&identity, "onClick", Value::Null, false, window, cx); })).into_any_element()
+                let token = node.handler("onClick").unwrap_or_default().to_owned();
+                Button::new(id).label(node.text()).primary().disabled(!enabled || token.is_empty())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !token.is_empty() && this.node(&identity).and_then(|node| node.handler("onClick")) == Some(token.as_str()) {
+                            this.send(&identity, "onClick", Value::Null, false, window, cx);
+                        }
+                    })).into_any_element()
             }
             "textfield" => self.fields.get(&node.identity).map(|field| {
-                Input::new(&field.state).aria_label(node.props.opt_string("accessibilityLabel")).disabled(!enabled).into_any_element()
+                Input::new(&field.state).aria_label(node.props.opt_string("accessibilityLabel")).disabled(!enabled || field.handler.is_empty()).into_any_element()
             }).unwrap_or_else(|| div().into_any_element()),
             "toggle" | "checkbox" => {
                 let identity = node.identity.clone();
@@ -552,19 +573,18 @@ impl NativeInterfaceView {
                     let identity=node.identity.clone();
                     let token=node.handler("onChange").unwrap_or_default().to_owned();
                     return TabBar::new(id).selected_index(selected)
-                        .children(options.iter().map(|option|Tab::new().label(option.text()).disabled(!enabled||token.is_empty())))
+                        .children(options.iter().map(|option|Tab::new().label(option.text()).disabled(!enabled||token.is_empty()||option.props.opt_bool("disabled", false))))
                         .on_click(cx.listener(move |this,index:&usize,window,cx|{
-                            if this.node(&identity).and_then(|node|node.handler("onChange"))==Some(token.as_str()){
-                                if let Some(value)=values.get(*index){this.send(&identity,"onChange",json!(value),false,window,cx);}
-                            }
+                            if let Some(value)=values.get(*index){this.send_selection(&identity,&token,value,window,cx);}
                         })).into_any_element();
                 }
                 let options = node.children.iter().filter(|option| option.tag == "option").map(|option| {
                     let identity = node.identity.clone();
                     let value = option.props.opt_string("value");
                     let label = if current == value { format!("✓ {}", option.text()) } else { option.text() };
-                    Button::new(SharedString::from(option.identity.clone())).label(label).outline().disabled(!enabled || node.handler("onChange").is_none())
-                        .on_click(cx.listener(move |this, _, window, cx| { this.send(&identity, "onChange", json!(value), false, window, cx); }))
+                    let token = node.handler("onChange").unwrap_or_default().to_owned();
+                    Button::new(SharedString::from(option.identity.clone())).label(label).outline().disabled(!enabled || token.is_empty() || option.props.opt_bool("disabled", false))
+                        .on_click(cx.listener(move |this, _, window, cx| { this.send_selection(&identity, &token, &value, window, cx); }))
                 }).collect::<Vec<_>>();
                 if node.props.opt_string("presentation")=="sidebar" {v_flex().w(px(160.)).gap_1().children(options).into_any_element()} else {h_flex().flex_wrap().gap_1().children(options).into_any_element()}
             }
@@ -621,7 +641,31 @@ impl Render for NativeInterfaceView {
 
 #[cfg(test)]
 mod image_tests {
-    use super::decode_interface_image;
+    use super::{decode_interface_image, select_event_is_current};
+    use serde_json::json;
+    use sw_core::InterfaceFrame;
+
+    #[test]
+    fn selection_rejects_removed_disabled_or_replaced_targets() {
+        let frame = InterfaceFrame::decode(&json!({"revision":2,"tree":{
+            "tag":"select","props":{},"events":{"onChange":"e2"},"children":[
+                {"tag":"option","props":{"value":"a"},"events":{},"children":["A"]},
+                {"tag":"option","props":{"value":"b","disabled":true},"events":{},"children":["B"]}
+            ]
+        }}).to_string()).unwrap();
+        let node = &frame.nodes[0];
+        assert!(select_event_is_current(node, "e2", "a"));
+        assert!(!select_event_is_current(node, "e1", "a"));
+        assert!(!select_event_is_current(node, "e2", "removed"));
+        assert!(!select_event_is_current(node, "e2", "b"));
+        assert!(!select_event_is_current(node, "", "a"));
+        let mut disabled = node.clone();
+        disabled.props.insert("disabled".into(), json!(true));
+        assert!(!select_event_is_current(&disabled, "e2", "a"));
+        let mut replacement = node.clone();
+        replacement.tag = "button".into();
+        assert!(!select_event_is_current(&replacement, "e2", "a"));
+    }
     #[test]
     fn refuses_non_image_and_oversized_header() {
         assert!(decode_interface_image(b"not an image").is_none());
