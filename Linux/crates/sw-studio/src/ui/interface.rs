@@ -11,7 +11,7 @@ use gpui_kit::component::{checkbox::Checkbox, switch::Switch,
     time_field::{TimeField, TimeFieldState, TimeFieldEvent},
     tab::{TabBar, Tab}, chart::{LineChart,BarChart,PieChart}};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::{AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size};
@@ -58,8 +58,8 @@ fn open_window(studio: Arc<Studio>, installation: String, draft: Option<Vec<(Str
     }).map(|_| ()).map_err(|error| error.to_string())
 }
 
-struct Field {
-    state: Entity<InputState>,
+struct Field<S: 'static = InputState> {
+    state: Entity<S>,
     _subscription: Subscription,
     handler: String,
     pending: u64,
@@ -138,6 +138,7 @@ struct NativeInterfaceView {
     session: Option<InterfaceSession>,
     frame: Option<InterfaceFrame>,
     fields: HashMap<String, Field>,
+    textareas: HashMap<String, Field<TextareaState>>,
     sliders: HashMap<String, SliderField>,
     temporal: HashMap<String, TemporalField>,
     images: HashMap<String, Option<Shown>>,
@@ -169,7 +170,7 @@ impl NativeInterfaceView {
             }
         });
         let mut view = Self { studio, installation, draft, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
-            fields: HashMap::new(), sliders: HashMap::new(), temporal: HashMap::new(), images: HashMap::new(), image_loading: false, waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
+            fields: HashMap::new(), textareas: HashMap::new(), sliders: HashMap::new(), temporal: HashMap::new(), images: HashMap::new(), image_loading: false, waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
             busy: false, window_active: window.is_window_active(), system_blocked, paused: false,
             _activation: activation, _system_events: system_events, updating: false, error: None, notice: None };
         if view.can_run() { view.restart(window, cx); }
@@ -179,7 +180,7 @@ impl NativeInterfaceView {
         self.alive.store(false, Ordering::Release);
         if let Some(session) = self.session.take() { session.executor.close(); }
         self.generation = self.generation.wrapping_add(1);
-        self.fields.clear(); self.sliders.clear(); self.temporal.clear(); self.images.clear(); self.image_loading = false; self.waiting.clear(); self.frame = None; self.busy = false;
+        self.fields.clear(); self.textareas.clear(); self.sliders.clear(); self.temporal.clear(); self.images.clear(); self.image_loading = false; self.waiting.clear(); self.frame = None; self.busy = false;
         self.sequence = 0; self.completed = 0; self.paused = false;
     }
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
@@ -203,6 +204,7 @@ impl NativeInterfaceView {
             self.waiting.clear();
             self.completed = self.sequence;
             for field in self.fields.values_mut() { field.pending = 0; }
+            for field in self.textareas.values_mut() { field.pending = 0; }
             for field in self.sliders.values_mut() { field.pending = 0; }
             for field in self.temporal.values_mut() { field.pending = 0; }
             // An executing realm cannot be safely suspended. Its generation
@@ -457,6 +459,54 @@ impl NativeInterfaceView {
             }
         }
         self.updating = false;
+        self.sync_textareas(window, cx);
+    }
+    fn sync_textareas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return; };
+        let mut nodes = Vec::new();
+        fn visit(nodes: &[InterfaceNode], fields: &mut Vec<InterfaceNode>) {
+            for node in nodes {
+                if node.tag == "textarea" { fields.push(node.clone()); }
+                visit(&node.children, fields);
+            }
+        }
+        visit(&frame.nodes, &mut nodes);
+        let keep: HashSet<&str> = nodes.iter().map(|node| node.identity.as_str()).collect();
+        self.textareas.retain(|identity, _| keep.contains(identity.as_str()));
+        self.updating = true;
+        for node in &nodes {
+            let handler = node.handler("onInput").or_else(|| node.handler("onChange")).unwrap_or_default().to_owned();
+            let value = node.props.opt_string("value");
+            if self.textareas.get(&node.identity).is_some_and(|field| field.handler != handler) { self.textareas.remove(&node.identity); }
+            if let Some(field) = self.textareas.get_mut(&node.identity) {
+                let ack = if frame.ack_id.as_deref() == Some(field.handler.as_str()) { frame.ack_sequence } else { 0 };
+                let acknowledged = field.pending > 0 && ack >= field.pending;
+                if field.pending > 0 && (acknowledged || self.completed >= field.pending) { field.pending = 0; }
+                let focused = field.state.read(cx).focus_handle(cx).is_focused(window);
+                // Only a matching acknowledgement can update a focused
+                // editor; unrelated frames must leave a newer draft intact.
+                if field.pending == 0 && (!focused || acknowledged) && field.state.read(cx).value().to_string() != value {
+                    field.state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                }
+            } else {
+                let field = cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder(node.props.opt_string("placeholder")).default_value(value));
+                let identity = node.identity.clone();
+                let subscription = cx.subscribe_in(&field, window, move |this, field, event: &InputEvent, window, cx| {
+                    if this.updating || !matches!(event, InputEvent::Change) { return; }
+                    let text = field.read(cx).value().to_string();
+                    // Never let a delayed event from a removed entity address a replacement.
+                    if this.textareas.get(&identity).is_none_or(|current| current.state.entity_id() != field.entity_id()) { return; }
+                    let Some(node) = this.node(&identity).cloned() else { return; };
+                    let kind = if node.handler("onInput").is_some() { "onInput" } else { "onChange" };
+                    let sequence = this.send(&identity, kind, json!(text), true, window, cx);
+                    if sequence > 0 {
+                        if let Some(current) = this.textareas.get_mut(&identity) { current.pending = sequence; }
+                    }
+                });
+                self.textareas.insert(node.identity.clone(), Field { state: field, _subscription: subscription, handler, pending: 0 });
+            }
+        }
+        self.updating = false;
     }
     fn node(&self, identity: &str) -> Option<&InterfaceNode> {
         fn find<'a>(nodes: &'a [InterfaceNode], identity: &str, enabled: bool) -> Option<&'a InterfaceNode> {
@@ -592,6 +642,10 @@ impl NativeInterfaceView {
             }
             "textfield" => self.fields.get(&node.identity).map(|field| {
                 Input::new(&field.state).aria_label(node.props.opt_string("accessibilityLabel")).disabled(!enabled || field.handler.is_empty()).into_any_element()
+            }).unwrap_or_else(|| div().into_any_element()),
+            "textarea" => self.textareas.get(&node.identity).map(|field| {
+                Textarea::new(&field.state).aria_label(node.props.opt_string("accessibilityLabel"))
+                    .disabled(!enabled || field.handler.is_empty()).into_any_element()
             }).unwrap_or_else(|| div().into_any_element()),
             "toggle" | "checkbox" => {
                 let identity = node.identity.clone();
