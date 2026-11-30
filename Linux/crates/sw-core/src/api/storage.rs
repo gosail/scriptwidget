@@ -236,3 +236,53 @@ fn read(file: &Path) -> Object {
     }
     std::fs::read_to_string(file).ok().and_then(|text| parse_object(&text).ok()).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod storage_lock_tests {
+    use super::*;
+    use crate::{MemoryPackageFiles, PreparedPackage};
+
+    #[test]
+    fn independent_process_cannot_enter_held_storage_transaction() {
+        const CHILD: &str = "SW_TEST_STORAGE_LOCK_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(path);
+            assert!(lock_for(&path).is_err(), "another process bypassed the storage lock");
+            return;
+        }
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random test directory");
+        let directory = std::env::temp_dir().join(format!("sw-storage-lock-{}-{}", std::process::id(), u64::from_ne_bytes(random)));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("record.json");
+        let lock = lock_for(&file).expect("parent lock");
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "api::storage::storage_lock_tests::independent_process_cannot_enter_held_storage_transaction", "--nocapture"])
+            .env(CHILD, &file).output().unwrap();
+        assert!(outcome.status.success(), "{}", String::from_utf8_lossy(&outcome.stdout));
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"), "child test did not execute");
+        drop(lock);
+        assert!(lock_for(&file).is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn revoked_owner_cannot_mutate_storage_and_lock_is_released() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random test directory");
+        let directory = std::env::temp_dir().join(format!("sw-storage-owner-{}-{}", std::process::id(), u64::from_ne_bytes(random)));
+        let storage = StorageModule::new(&directory);
+        let prepared = PreparedPackage::default();
+        let files = MemoryPackageFiles::default();
+        let mut request = ExecutionRequest::new(&prepared, &files);
+        request.package_id = "a".into();
+        assert!(storage.set_string("a", "count", "1"));
+        let data = r#"{"key":"count","t":"s","expected":"1","v":"2"}"#;
+        assert!(storage.call_guarded(&request, "storage.cas", Some(data), || false).is_err());
+        assert_eq!(storage.get_string("a", "count"), "1");
+        assert_eq!(storage.call_guarded(&request, "storage.cas", Some(data), || true).unwrap().as_deref(), Some("true"));
+        assert_eq!(storage.get_string("a", "count"), "2");
+        assert_eq!(storage.get_string("b", "count"), "");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
