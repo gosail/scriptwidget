@@ -395,3 +395,22 @@ fn native_interface_rechecks_notification_grant_after_platform_query() {
     assert_eq!(module.interface_read(&reader(OWNER), "notifications.status").unwrap_err().0, code(SystemServiceError::PermissionDenied));
     assert!(fixture.grants.granted(OTHER, "notifications").unwrap());
 }
+
+#[test]
+fn notification_transactions_refuse_cross_process_lock_and_revoked_publication() {
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(fixture.directory.join("notifications.json.lock")).unwrap();
+    // Independent descriptor models another process holding the sidecar.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(fixture.module.pending(&reader(OWNER)).unwrap_err().0, code(SystemServiceError::Unavailable));
+    drop(lock);
+    let checks = Arc::new(AtomicU32::new(0));
+    let count = checks.clone();
+    let mut context = reader(OWNER).with_probes(|| true, || false, move || count.fetch_add(1, Ordering::SeqCst) == 0);
+    context.is_action = true;
+    let options = options(json!({"key":"revoked","title":"T","body":"B","daily":{"hour":1,"minute":2}}));
+    assert!(fixture.module.schedule(&context, Some(&options)).is_err());
+    assert!(fixture.store.all().unwrap().is_empty());
+}
