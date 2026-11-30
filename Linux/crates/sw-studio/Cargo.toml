@@ -16,7 +16,7 @@ publish.workspace = true
 # the strings), so `cargo test --workspace` stays quick and works on a Mac
 # and in CI.
 [features]
-ui = ["dep:gpui-kit", "dep:lsp-types", "dep:futures", "dep:image", "dep:smallvec", "dep:sw-host"]
+ui = ["dep:chrono", "dep:gpui-kit", "dep:lsp-types", "dep:futures", "dep:image", "dep:smallvec", "dep:sw-host"]
 
 [[bin]]
 name = "scriptwidget-studio"
@@ -30,6 +30,7 @@ sw-host = { workspace = true, optional = true }
 serde_json.workspace = true
 libc.workspace = true
 getrandom.workspace = true
+chrono = { version = "0.4", optional = true }
 
 # gpui-kit (github.com/longbridge/gpui-kit, Apache-2.0) is released weekly and
 # its interfaces move, so the version is exact. 0.10.0 re-exports

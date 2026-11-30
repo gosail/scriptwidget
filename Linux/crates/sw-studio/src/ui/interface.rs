@@ -5,6 +5,12 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use super::interface_lifecycle;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{checkbox::Checkbox, switch::Switch,
+    slider::{Slider, SliderState, SliderEvent},
+    date_picker::{DatePicker, DatePickerState, DatePickerEvent},
+    time_field::{TimeField, TimeFieldState, TimeFieldEvent},
+    tab::{TabBar, Tab}};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
@@ -58,6 +64,41 @@ struct Field {
     handler: String,
     pending: u64,
 }
+struct SliderField {
+    state: Entity<SliderState>,
+    _subscription: Subscription,
+    config: (f32,f32,f32),
+    handler: String,
+    pending: u64,
+}
+enum DateField {
+    Date(Entity<DatePickerState>),
+    Time(Entity<TimeFieldState>),
+}
+struct TemporalField {
+    state: DateField,
+    _subscription: Subscription,
+    handler: String,
+    pending: u64,
+}
+fn local_date(node: &InterfaceNode) -> Option<NaiveDateTime> {
+    DateTime::parse_from_rfc3339(&node.props.opt_string("value")).ok().map(|date| date.with_timezone(&Local).naive_local())
+}
+fn date_result(value: NaiveDateTime) -> Option<String> {
+    // Refuse ambiguous/nonexistent local times rather than silently shifting a user's selection.
+    Local.from_local_datetime(&value).single().map(|date| date.to_rfc3339())
+}
+fn slider_config(node: &InterfaceNode) -> ((f32,f32,f32),f32) {
+    let read = |name: &str, fallback: f64, min: f64, max: f64| {
+        let value = node.props.get(name).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(fallback);
+        value.clamp(min,max) as f32
+    };
+    let low=read("min",0.,-1000000.,999999.);
+    let high=read("max",100.,(low+1.) as f64,1000000.);
+    let step=read("step",1.,0.00001,(high-low) as f64);
+    ((low,high,step),read("value",low as f64,low as f64,high as f64))
+}
+
 struct Event {
     id: String,
     kind: String,
@@ -72,6 +113,8 @@ struct NativeInterfaceView {
     session: Option<InterfaceSession>,
     frame: Option<InterfaceFrame>,
     fields: HashMap<String, Field>,
+    sliders: HashMap<String, SliderField>,
+    temporal: HashMap<String, TemporalField>,
     images: HashMap<String, Option<Shown>>,
     image_loading: bool,
     waiting: VecDeque<Event>,
@@ -101,7 +144,7 @@ impl NativeInterfaceView {
             }
         });
         let mut view = Self { studio, installation, draft, alive: Arc::new(AtomicBool::new(false)), session: None, frame: None,
-            fields: HashMap::new(), images: HashMap::new(), image_loading: false, waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
+            fields: HashMap::new(), sliders: HashMap::new(), temporal: HashMap::new(), images: HashMap::new(), image_loading: false, waiting: VecDeque::new(), generation: 0, sequence: 0, completed: 0,
             busy: false, window_active: window.is_window_active(), system_blocked, paused: false,
             _activation: activation, _system_events: system_events, updating: false, error: None, notice: None };
         if view.can_run() { view.restart(window, cx); }
@@ -111,7 +154,7 @@ impl NativeInterfaceView {
         self.alive.store(false, Ordering::Release);
         if let Some(session) = self.session.take() { session.executor.close(); }
         self.generation = self.generation.wrapping_add(1);
-        self.fields.clear(); self.images.clear(); self.image_loading = false; self.waiting.clear(); self.frame = None; self.busy = false;
+        self.fields.clear(); self.sliders.clear(); self.temporal.clear(); self.images.clear(); self.image_loading = false; self.waiting.clear(); self.frame = None; self.busy = false;
         self.sequence = 0; self.completed = 0; self.paused = false;
     }
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
@@ -135,6 +178,8 @@ impl NativeInterfaceView {
             self.waiting.clear();
             self.completed = self.sequence;
             for field in self.fields.values_mut() { field.pending = 0; }
+            for field in self.sliders.values_mut() { field.pending = 0; }
+            for field in self.temporal.values_mut() { field.pending = 0; }
             // An executing realm cannot be safely suspended. Its generation
             // and installation lease are revoked before a new one can start.
             if self.busy { self.stop(); }
@@ -220,6 +265,7 @@ impl NativeInterfaceView {
             }
         }
         self.sync_fields(window, cx);
+        self.sync_native_fields(window,cx);
         self.sync_images(window, cx);
         cx.notify();
     }
@@ -256,6 +302,88 @@ impl NativeInterfaceView {
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn sync_native_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return; };
+        let mut nodes = Vec::new();
+        fn collect(nodes: &[InterfaceNode], out: &mut Vec<InterfaceNode>) {
+            for node in nodes {
+                if matches!(node.tag.as_str(),"slider"|"datepicker"|"timepicker") { out.push(node.clone()); }
+                collect(&node.children,out);
+            }
+        }
+        collect(&frame.nodes,&mut nodes);
+        let keep: HashSet<_> = nodes.iter().map(|n| n.identity.as_str()).collect();
+        self.sliders.retain(|key,_| keep.contains(key.as_str()));
+        self.temporal.retain(|key,_| keep.contains(key.as_str()));
+        self.updating=true;
+        for node in nodes {
+            let identity=node.identity.clone();
+            let handler=node.handler("onInput").or_else(||node.handler("onChange")).unwrap_or_default().to_owned();
+            if node.tag=="slider" {
+                let (config,value)=slider_config(&node);
+                if self.sliders.get(&identity).is_some_and(|field| field.config!=config||field.handler!=handler) { self.sliders.remove(&identity); }
+                if let Some(field)=self.sliders.get_mut(&identity) {
+                    if field.pending<=self.completed {field.pending=0;}
+                    if field.pending==0 && (field.state.read(cx).value().start()-value).abs()>f32::EPSILON {field.state.update(cx,|state,cx|state.set_value(value,window,cx));}
+                    continue;
+                }
+                let (low,high,step)=config;
+                let state=cx.new(|_|SliderState::new().min(low).max(high).step(step).default_value(value));
+                let key=identity.clone();
+                let subscription=cx.subscribe_in(&state,window,move |this,state,event:&SliderEvent,window,cx|{
+                    if this.updating||this.sliders.get(&key).is_none_or(|field|field.state.entity_id()!=state.entity_id()){return;}
+                    let Some(node)=this.node(&key) else {return;};
+                    let (kind,value)=match event {
+                        SliderEvent::Change(value) if node.handler("onInput").is_some()=>("onInput",value.start()),
+                        SliderEvent::Release(value) if node.handler("onChange").is_some()=>("onChange",value.start()),
+                        _=>return,
+                    };
+                    let sequence=this.send(&key,kind,json!(value),true,window,cx);
+                    if sequence>0 {if let Some(field)=this.sliders.get_mut(&key){field.pending=sequence;}}
+                });
+                self.sliders.insert(identity,SliderField{state,_subscription:subscription,config,handler,pending:0});
+                continue;
+            }
+            let Some(value)=local_date(&node) else {self.temporal.remove(&identity);continue;};
+            if self.temporal.get(&identity).is_some_and(|f|f.handler!=handler){self.temporal.remove(&identity);}
+            if let Some(field)=self.temporal.get_mut(&identity){
+                if field.pending<=self.completed{field.pending=0;}
+                if field.pending==0 {
+                    match &field.state {
+                        DateField::Date(state) if state.read(cx).date_time().start().map(|d|d.date())!=Some(value.date())=>state.update(cx,|state,cx|state.set_date(value.date(),window,cx)),
+                        DateField::Time(state) if state.read(cx).time()!=value.time()=>state.update(cx,|state,cx|state.set_time(value.time(),window,cx)),
+                        _=>{}
+                    }
+                }
+                continue;
+            }
+            let key=identity.clone();
+            let (state,subscription)=if node.tag=="datepicker" {
+                let state=cx.new(|cx|{let mut state=DatePickerState::new(window,cx);state.set_date(value.date(),window,cx);state});
+                let subscription=cx.subscribe_in(&state,window,move |this,state,event:&DatePickerEvent,window,cx|{
+                    if this.updating||!this.temporal.get(&key).is_some_and(|f|matches!(&f.state,DateField::Date(current) if current.entity_id()==state.entity_id())){return;}
+                    let DatePickerEvent::Change(date)=event;
+                    let Some(value)=this.node(&key).and_then(local_date).and_then(|old|date.start().and_then(|d|date_result(d.date().and_time(old.time())))) else {return;};
+                    let sequence=this.send(&key,"onChange",json!(value),true,window,cx);
+                    if sequence>0 {if let Some(field)=this.temporal.get_mut(&key){field.pending=sequence;}}
+                });
+                (DateField::Date(state),subscription)
+            }else{
+                let state=cx.new(|cx|{let mut state=TimeFieldState::new(window,cx);state.set_time(value.time(),window,cx);state});
+                let subscription=cx.subscribe_in(&state,window,move |this,state,event:&TimeFieldEvent,window,cx|{
+                    if this.updating||!this.temporal.get(&key).is_some_and(|f|matches!(&f.state,DateField::Time(current) if current.entity_id()==state.entity_id())){return;}
+                    let TimeFieldEvent::Change(time)=event;
+                    let Some(value)=this.node(&key).and_then(local_date).and_then(|old|date_result(old.date().and_time(*time))) else {return;};
+                    let sequence=this.send(&key,"onChange",json!(value),true,window,cx);
+                    if sequence>0 {if let Some(field)=this.temporal.get_mut(&key){field.pending=sequence;}}
+                });
+                (DateField::Time(state),subscription)
+            };
+            self.temporal.insert(identity,TemporalField{state,_subscription:subscription,handler,pending:0});
+        }
+        self.updating=false;
     }
 
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -397,13 +525,40 @@ impl NativeInterfaceView {
                 let identity = node.identity.clone();
                 let checked = node.props.opt_bool("checked", node.props.opt_bool("value", false));
                 let kind = if node.handler("onChange").is_some() { "onChange" } else { "onInput" };
-                Button::new(id).label(format!("{} {}", if checked { "☑" } else { "☐" }, node.text())).outline()
-                    .disabled(!enabled || node.handler(kind).is_none()).on_click(cx.listener(move |this, _, window, cx| {
-                        this.send(&identity, kind, json!(!checked), true, window, cx);
-                    })).into_any_element()
+                let token=node.handler(kind).unwrap_or_default().to_owned();
+                let label=node.text();
+                let accessibility=node.props.opt_string("accessibilityLabel");
+                let disabled=!enabled||token.is_empty();
+                let change=cx.listener(move |this, value:&bool,window,cx|{
+                    if this.node(&identity).and_then(|node|node.handler(kind))==Some(token.as_str()){
+                        this.send(&identity,kind,json!(*value),true,window,cx);
+                    }
+                });
+                if node.tag=="checkbox" { Checkbox::new(id).label(label).checked(checked).accessibility_label(accessibility).disabled(disabled).on_change(change).into_any_element() }
+                else { Switch::new(id).label(label).checked(checked).accessibility_label(accessibility).disabled(disabled).on_change(change).into_any_element() }
             }
+            "slider" => self.sliders.get(&node.identity).map(|field| Slider::new(&field.state)
+                .disabled(!enabled||field.handler.is_empty()).accessibility_label(node.props.opt_string("accessibilityLabel")).into_any_element()).unwrap_or_else(||div().into_any_element()),
+            "datepicker"|"timepicker" => self.temporal.get(&node.identity).map(|field| match &field.state {
+                DateField::Date(state)=>DatePicker::new(state).disabled(!enabled||field.handler.is_empty()).into_any_element(),
+                DateField::Time(state)=>TimeField::new(state).disabled(!enabled||field.handler.is_empty()).into_any_element(),
+            }).unwrap_or_else(||div().child("Invalid date picker value").into_any_element()),
             "select" => {
                 let current = node.props.opt_string("value");
+                if node.props.opt_string("presentation")=="tabs" {
+                    let options:Vec<_>=node.children.iter().filter(|option|option.tag=="option").collect();
+                    let values:Vec<_>=options.iter().map(|option|option.props.opt_string("value")).collect();
+                    let selected=values.iter().position(|value|value==&current).unwrap_or(0);
+                    let identity=node.identity.clone();
+                    let token=node.handler("onChange").unwrap_or_default().to_owned();
+                    return TabBar::new(id).selected_index(selected)
+                        .children(options.iter().map(|option|Tab::new().label(option.text()).disabled(!enabled||token.is_empty())))
+                        .on_click(cx.listener(move |this,index:&usize,window,cx|{
+                            if this.node(&identity).and_then(|node|node.handler("onChange"))==Some(token.as_str()){
+                                if let Some(value)=values.get(*index){this.send(&identity,"onChange",json!(value),false,window,cx);}
+                            }
+                        })).into_any_element();
+                }
                 let options = node.children.iter().filter(|option| option.tag == "option").map(|option| {
                     let identity = node.identity.clone();
                     let value = option.props.opt_string("value");
@@ -411,7 +566,7 @@ impl NativeInterfaceView {
                     Button::new(SharedString::from(option.identity.clone())).label(label).outline().disabled(!enabled || node.handler("onChange").is_none())
                         .on_click(cx.listener(move |this, _, window, cx| { this.send(&identity, "onChange", json!(value), false, window, cx); }))
                 }).collect::<Vec<_>>();
-                h_flex().flex_wrap().gap_1().children(options).into_any_element()
+                if node.props.opt_string("presentation")=="sidebar" {v_flex().w(px(160.)).gap_1().children(options).into_any_element()} else {h_flex().flex_wrap().gap_1().children(options).into_any_element()}
             }
             "image" => {
                 let source = node.props.opt_string("src");
