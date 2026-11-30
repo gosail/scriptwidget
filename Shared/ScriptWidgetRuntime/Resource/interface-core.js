@@ -313,10 +313,11 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
   // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
   // user continuations in flight. Detached RPC also prevents idle suspension.
   const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0;
-  let closing=null;
+  let closing=null, signalClosed;
+  const whenClosed=new Promise(resolve=>{signalClosed=resolve});
   function close() {
     if (closed) return closing;
-    closed=true; active=false; epoch++; cancelRequests(); handlers.clear(); identities.clear();
+    closed=true; active=false; epoch++; signalClosed(); cancelRequests(); handlers.clear(); identities.clear();
     closing=emit("close"); lifecycle.clear(); allowed.clear();
     return closing;
   }
@@ -343,7 +344,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], onError 
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed});
 }
 
 
@@ -366,6 +367,7 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
     if(normalizePackagePath(path)===path&&publicPath(path)&&/\.(jsx?|mjs)$/i.test(path)&&path.toLowerCase()!=="app.jsx"&&module?.ok===true&&typeof module.code==="string")modules[path]=module.code;
   }
   const $import=relative=>{
+    if(!session.isOpen())throw Error("[interface:closed]");
     const path=normalizePackagePath(relative);
     if(!publicPath(path)||!Object.hasOwn(modules,path)||typeof evaluateImport!=="function")return false;
     if(loaded.has(path))return true;
@@ -386,14 +388,17 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   const storageNames=["getString","setString","getJSON","setJSON","compareAndSetString","compareAndSetJSON","remove","keys","clear"];
   const $storage=Object.freeze(Object.fromEntries(storageNames.map(name=>[name,(...args)=>session.globals.$ui.request("storage."+name,args)])));
   const globals=Object.freeze({...session.globals,$file,$storage,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
-  const ready=(async()=>{
-    try {
-      await evaluate(prepared.code+"\n;return await $main();",globals);
-      if(launchError!==null)throw Error("[interface:script_error] "+launchError);
-      if(count===0)throw Error("[interface:missing_render]");
-      return session;
-    }catch(e){session.close();throw e}
+  const evaluation=(async()=>{
+    await evaluate(prepared.code+"\n;return await $main();",globals);
+    if(!session.isOpen())throw Error("[interface:closed]");
+    if(launchError!==null)throw Error("[interface:script_error] "+launchError);
+    if(count===0)throw Error("[interface:missing_render]");
+    return session;
   })();
+  // An evaluator can remain pending even after cancellation. Never let a
+  // closed startup wait indefinitely or become ready after its first frame.
+  const ready=Promise.race([evaluation,session.whenClosed.then(()=>{throw Error("[interface:closed]")})])
+    .catch(error=>{session.close();throw error});
   // Return the live handle synchronously so hosts can cancel startup before
   // a pending native operation or the first render has completed.
   return Object.freeze({session,ready});

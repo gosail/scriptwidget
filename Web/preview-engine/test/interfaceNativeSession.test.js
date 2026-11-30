@@ -118,3 +118,18 @@ test("native import detects cycles and does not cache failed evaluations",async(
     evaluateImport:()=>{if(++attempts===1)globals.$import("lib.js")},publish:()=>{},invoke:async()=>null});
   await ready;if(attempts!==2)throw Error("failed import cached or duplicate execution");await session.close();
 });
+
+test("closed startup rejects even when an evaluator remains pending after its first frame",async()=>{
+  let release,g,imports=0;const frames=[];
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:"",imports:{"lib.js":{ok:true,code:"lib"}}},
+    evaluate:(_code,globals)=>{g=globals;g.$render("initial");return new Promise(resolve=>release=resolve)},
+    evaluateImport:()=>imports++,publish:f=>frames.push(f),invoke:async()=>null});
+  const rejected=ready.then(()=>false,e=>e.message.includes("closed"));
+  await session.close();
+  // The evaluator has not been released; ready must already reject.
+  if(!await rejected)throw Error("closed startup became ready");
+  let blocked=false;try{g.$import("lib.js")}catch(e){blocked=e.message.includes("closed")}
+  if(!blocked||imports!==0)throw Error("closed realm imported code");
+  release();await Promise.resolve();
+  if(frames.length!==1)throw Error("unexpected frame");
+});

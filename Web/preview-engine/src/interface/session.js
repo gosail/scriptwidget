@@ -158,10 +158,11 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
   // user continuations in flight. Detached RPC also prevents idle suspension.
   const isQuiescent=()=>!closed&&pending===0&&pendingRequests.size===0;
-  let closing=null;
+  let closing=null, signalClosed;
+  const whenClosed=new Promise(resolve=>{signalClosed=resolve});
   function close() {
     if (closed) return closing;
-    closed=true; active=false; epoch++; cancelRequests(); handlers.clear(); identities.clear();
+    closed=true; active=false; epoch++; signalClosed(); cancelRequests(); handlers.clear(); identities.clear();
     closing=emit("close"); lifecycle.clear(); allowed.clear();
     return closing;
   }
@@ -188,6 +189,6 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], o
   });
   // The bundled Babel preset targets ScriptWidget.createElement with variadic children.
   const ScriptWidget=Object.freeze({Fragment:"Fragment",createElement:(tag,props,...children)=>createElement(tag,props,children)});
-  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent});
+  return Object.freeze({globals:Object.freeze({ScriptWidget,$element:Object.freeze({createElement}),$render:render,$ui}),dispatch,pause,resume,close,isQuiescent,whenClosed,isOpen:()=>!closed});
 }
 
