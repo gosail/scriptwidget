@@ -252,7 +252,7 @@ impl StudioWindow {
         let Some(card) = self.studio.widget(&session.name).filter(|card| card.installation == session.installation) else {
             return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
         };
-        let draft = (session.path.clone(), editor.read(cx).value().to_string());
+        let draft = vec![(session.path.clone(), editor.read(cx).value().to_string())];
         if let Err(error) = super::interface::open_preview(self.studio.clone(), card.installation, draft, cx) {
             self.notify_error(error, window, cx);
         }

@@ -278,13 +278,24 @@ impl InstalledInterfaceRpc {
 
 // Editor previews own a bounded immutable resource snapshot. A missing or
 // over-limit binary remains a manifest path, never a live filesystem handle.
-fn snapshot_interface_preview(files: &DiskPackageFiles, draft: &(String, String), alive: &AtomicBool) -> Result<(MemoryPackageFiles, std::collections::HashSet<String>), StudioError> {
+fn snapshot_interface_preview(files: &DiskPackageFiles, drafts: &[(String, String)], alive: &AtomicBool) -> Result<(MemoryPackageFiles, std::collections::HashSet<String>), StudioError> {
     const MAX_TEXT: usize = 8 * 1024 * 1024;
     const MAX_BINARY: usize = 16 * 1024 * 1024;
     const MAX_ASSET: u64 = 2 * 1024 * 1024;
     let paths = files.list()?;
-    if paths.len() > 4096 || !paths.contains(&draft.0) || !is_text_file(&draft.0) || draft.1.len() > 512 * 1024 {
+    if paths.len() > 4096 || drafts.len() > 128 {
         return Err(StudioError("Invalid preview source.".into()));
+    }
+    let mut edits = HashMap::new();
+    let mut draft_bytes = 0usize;
+    for (path, content) in drafts {
+        if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+        draft_bytes = draft_bytes.saturating_add(content.len());
+        if !paths.contains(path) || !is_text_file(path) || content.len() > 512 * 1024 ||
+            draft_bytes > MAX_TEXT || path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) ||
+            edits.insert(path.as_str(), content.as_str()).is_some() {
+            return Err(StudioError("Invalid or duplicate preview source.".into()));
+        }
     }
     let mut text = HashMap::new();
     let mut binary = HashMap::new();
@@ -293,7 +304,7 @@ fn snapshot_interface_preview(files: &DiskPackageFiles, draft: &(String, String)
     for path in paths {
         if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
         if path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) { continue; }
-        let content = if path == draft.0 { Some(draft.1.clone()) } else if is_text_file(&path) { files.read_text(&path) } else { None };
+        let content = if let Some(content) = edits.get(path.as_str()) { Some((*content).to_owned()) } else if is_text_file(&path) { files.read_text(&path) } else { None };
         if let Some(content) = content {
             total = total.saturating_add(content.len());
             if content.len() > MAX_ASSET as usize || total > MAX_TEXT { return Err(StudioError("Preview exceeds resource budget.".into())); }
@@ -329,9 +340,9 @@ impl Studio {
 
     /// Compile and launch only the currently installed and enabled app.jsx.
     /// Call off the GPUI thread, because compilation and disk reads can block.
-    pub(crate) fn open_interface_preview(self: &Arc<Self>, installation: &str, draft: (String, String), alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
+    pub(crate) fn open_interface_preview(self: &Arc<Self>, installation: &str, drafts: Vec<(String, String)>, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
         let item = self.library.find_by_installation(installation).ok_or_else(|| StudioError("Widget is no longer installed.".into()))?;
-        let (snapshot, image_paths) = snapshot_interface_preview(&item.files(), &draft, &alive)?;
+        let (snapshot, image_paths) = snapshot_interface_preview(&item.files(), &drafts, &alive)?;
         let snapshot = Arc::new(snapshot);
         let prepared = self.runtime.compiler().prepare_interface(snapshot.as_ref()).map_err(|error| StudioError(error.message))?;
         let preview_alive = alive.clone();
@@ -816,8 +827,14 @@ mod tests {
         std::os::unix::fs::symlink(&secret, app.parent().unwrap().join("linked.png")).unwrap();
         let files = DiskPackageFiles::new(app.parent().unwrap());
         let alive = AtomicBool::new(true);
-        let draft = ("app.jsx".to_owned(), "draft app".to_owned());
-        let (snapshot, images) = snapshot_interface_preview(&files, &draft, &alive).unwrap();
+        let drafts = vec![("app.jsx".to_owned(), "draft app".to_owned()), ("main.jsx".to_owned(), "draft widget".to_owned())];
+        let (snapshot, images) = snapshot_interface_preview(&files, &drafts, &alive).unwrap();
+        assert_eq!(snapshot.read_text("main.jsx").as_deref(), Some("draft widget"));
+        assert_eq!(files.read_text("main.jsx").as_deref(), Some("widget"));
+        let duplicate = vec![drafts[0].clone(), drafts[0].clone()];
+        assert!(snapshot_interface_preview(&files, &duplicate, &alive).is_err());
+        let outside = vec![("../secret.png".to_owned(), "draft".to_owned())];
+        assert!(snapshot_interface_preview(&files, &outside, &alive).is_err());
         std::fs::write(&image, b"new image").unwrap();
         assert_eq!(snapshot.read_text("app.jsx").as_deref(), Some("draft app"));
         assert_eq!(snapshot.read_bytes("assets/photo.png").as_deref(), Some(b"old image".as_slice()));
@@ -827,7 +844,7 @@ mod tests {
         assert!(!snapshot.exists("linked.png") && !snapshot.exists("../secret.png"));
         assert_eq!(std::fs::read(&app).unwrap(), b"saved app");
         alive.store(false, Ordering::Release);
-        assert!(snapshot_interface_preview(&files, &draft, &alive).is_err());
+        assert!(snapshot_interface_preview(&files, &drafts, &alive).is_err());
     }
 
     #[test]

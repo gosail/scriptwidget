@@ -43,10 +43,10 @@ fn decode_interface_image(bytes: &[u8]) -> Option<Picture> {
 pub(super) fn open(studio: Arc<Studio>, installation: String, cx: &mut App) -> Result<(), String> {
     open_window(studio, installation, None, cx)
 }
-pub(super) fn open_preview(studio: Arc<Studio>, installation: String, draft: (String, String), cx: &mut App) -> Result<(), String> {
+pub(super) fn open_preview(studio: Arc<Studio>, installation: String, draft: Vec<(String, String)>, cx: &mut App) -> Result<(), String> {
     open_window(studio, installation, Some(draft), cx)
 }
-fn open_window(studio: Arc<Studio>, installation: String, draft: Option<(String, String)>, cx: &mut App) -> Result<(), String> {
+fn open_window(studio: Arc<Studio>, installation: String, draft: Option<Vec<(String, String)>>, cx: &mut App) -> Result<(), String> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(900.), px(680.)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("ScriptWidget".into()), ..Default::default() }),
@@ -122,7 +122,7 @@ struct Event {
 struct NativeInterfaceView {
     studio: Arc<Studio>,
     installation: String,
-    draft: Option<(String, String)>,
+    draft: Option<Vec<(String, String)>>,
     alive: Arc<AtomicBool>,
     session: Option<InterfaceSession>,
     frame: Option<InterfaceFrame>,
@@ -147,7 +147,7 @@ struct NativeInterfaceView {
 }
 
 impl NativeInterfaceView {
-    fn new(studio: Arc<Studio>, installation: String, draft: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(studio: Arc<Studio>, installation: String, draft: Option<Vec<(String, String)>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.activation_changed(window.is_window_active(), window, cx);
         });
