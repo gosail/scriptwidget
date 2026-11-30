@@ -27,6 +27,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public int Pending;
         public string? ImagePath;
         public string? PlotKey;
+        public string? SelectionPresentation;
+        public string? SelectionKey;
         public bool ParentEnabled;
         public int ImageVersion;
         public bool Mounted = true, Updating;
@@ -67,6 +69,12 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         {
             if (!byKey.Remove(node.Identity, out var record))
                 record = Create(node);
+            else if (node.Tag == "select" && record.SelectionPresentation != SelectionPresentation(node))
+            {
+                // Switching presentation changes the native control class.
+                Unmount(record); panel.Children.Remove(record.View);
+                record = Create(node);
+            }
             Configure(record, node, enabled);
             next.Add(record);
         }
@@ -91,6 +99,11 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         var sequence = dispatch(record.Node, kind, value, input);
         if (sequence > 0) record.Pending = sequence;
     }
+    private static string SelectionPresentation(InterfaceNode node) => node.Props.OptString("presentation") switch
+    {
+        "tabs" => "tabs", "sidebar" => "sidebar", _ => "dropdown"
+    };
+
     private Record Create(InterfaceNode node)
     {
         FrameworkElement view;
@@ -110,7 +123,15 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case "toggle": view = new ToggleSwitch(); break;
             case "checkbox": view = new CheckBox(); break;
             case "slider": view = new Slider(); break;
-            case "select": view = new ComboBox(); break;
+            case "select":
+                view = SelectionPresentation(node) switch
+                {
+                    "tabs" => new ScrollViewer { Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 },
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled },
+                    "sidebar" => new StackPanel { Orientation = Orientation.Vertical, Spacing = 4, MinWidth = 100, MaxWidth = 220 },
+                    _ => new ComboBox()
+                };
+                break;
             case "image": view = new Image { MaxWidth = 480, MaxHeight = 320, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }; break;
             case "datepicker": view = new CalendarDatePicker(); break;
             case "timepicker": view = new TimePicker(); break;
@@ -119,7 +140,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case "spacer": view = new Border { MinHeight = 8, MinWidth = 8 }; break;
             default: view = new TextBlock { TextWrapping = TextWrapping.Wrap }; break;
         }
-        var record = new Record(view, node) { Children = children };
+        var record = new Record(view, node) { Children = children,
+            SelectionPresentation = node.Tag == "select" ? SelectionPresentation(node) : null };
         switch (view)
         {
             case Button button: button.Click += (_, _) => Send(record, "onClick", null, false); break;
@@ -290,6 +312,52 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         return layout;
     }
 
+    private void ConfigureSelectionButtons(Record record, bool enabled)
+    {
+        var panel = record.View is ScrollViewer scroll ? scroll.Content as StackPanel : record.View as StackPanel;
+        if (panel is null) return;
+        var node = record.Node;
+        var kind = node.Handler("onChange").Length > 0 ? "onChange" : "onInput";
+        var token = node.Handler(kind);
+        var options = node.Children.Where(child => child.Tag == "option").ToArray();
+        // Include the current handler in the identity: revoked handlers must
+        // not survive through a previously attached native callback.
+        var key = new JsonArray(JsonValue.Create(token), JsonValue.Create(kind),
+            new JsonArray(options.Select(option => (JsonNode?)new JsonArray(
+                JsonValue.Create(option.Text), JsonValue.Create(option.Props.OptString("value")),
+                JsonValue.Create(option.Props.OptBoolean("disabled")))).ToArray())).ToJsonString();
+        if (record.SelectionKey != key)
+        {
+            record.SelectionKey = key;
+            panel.Children.Clear();
+            foreach (var option in options)
+            {
+                var value = option.Props.OptString("value");
+                var button = new ToggleButton { Content = option.Text, Tag = value };
+                if (record.SelectionPresentation == "sidebar") button.HorizontalAlignment = HorizontalAlignment.Stretch;
+                button.Click += (_, _) =>
+                {
+                    if (!panel.Children.Contains(button) || record.Node.Handler(kind) != token || token.Length == 0 ||
+                        !record.Node.Children.Any(child => child.Tag == "option" &&
+                            !child.Props.OptBoolean("disabled") && child.Props.OptString("value") == value)) return;
+                    // The script owns selection. Suppress the native toggle
+                    // until the next authoritative render arrives.
+                    button.IsChecked = record.Node.Props.OptString("value") == value;
+                    if (button.IsEnabled) Send(record, kind, JsonValue.Create(value), false);
+                };
+                panel.Children.Add(button);
+            }
+        }
+        for (int index = 0; index < options.Length; index++)
+        {
+            if (panel.Children[index] is not ToggleButton button) continue;
+            var option = options[index];
+            button.IsEnabled = enabled && token.Length > 0 && !option.Props.OptBoolean("disabled");
+            button.IsChecked = node.Props.OptString("value") == option.Props.OptString("value");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, option.Text);
+        }
+    }
+
     private static bool TryDate(InterfaceNode node, out DateTimeOffset value) => DateTimeOffset.TryParse(node.Props.OptString("value"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out value);
     private static double Number(JsonObject props, string key, double fallback, double min, double max)
     {
@@ -340,6 +408,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                 grid.ColumnSpacing = grid.RowSpacing = Number(props, "spacing", 8, 0, 64);
                 for (int i = 0; i < grid.Children.Count; i++) { Grid.SetColumn(grid.Children[i], i % columns); Grid.SetRow(grid.Children[i], i / columns); }
             }
+            if (record.SelectionPresentation is "tabs" or "sidebar")
+                ConfigureSelectionButtons(record, enabled);
             switch (view)
             {
                 case TextBlock text:
