@@ -55,7 +55,8 @@ enum ScriptWidgetRuntimeCalendarWrites {
                 try ScriptWidgetReminderMutationLedger.perform(request, container: snapshot.context.container, backend: snapshot.context.defaults,
                     key: context.access.privateKey("calendarReceipts"), validate: {
                         try context.validate()
-                        guard ScriptWidgetRuntimeCalendar.systemAuthorizationStatus() == "authorized" else { throw ScriptWidgetSystemServiceError.permissionDenied }
+                        guard context.state.package.readManifest()?.permissions.contains(.calendar) == true,
+                              ScriptWidgetRuntimeCalendar.systemAuthorizationStatus() == "authorized" else { throw ScriptWidgetSystemServiceError.permissionDenied }
                     }) { beforeCommit in
                         try beforeCommit()
                         try store.save(event, span: .thisEvent, commit: true)

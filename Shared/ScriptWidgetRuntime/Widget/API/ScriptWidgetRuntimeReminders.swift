@@ -318,7 +318,7 @@ enum ScriptWidgetRemindersCache {
     private static func mutate(_ kind: ScriptWidgetReminderMutation.Kind, _ options: [String: Any]) -> ScriptWidgetRuntimePromise {
         let state = JSContext.current()?.scriptWidgetRunningState
         return ScriptWidgetRuntimePromise { resolve, reject in
-            guard let state, let snapshot = state.executionSnapshot,
+            guard let state, let snapshot = state.executionSnapshot, let actionLease = state.userActionLease,
                   ScriptWidgetReminderMutation.permitsAction(state), permitted(state),
                   state.package.readManifest()?.permissions.contains(.remindersWrite) == true else {
                 reject.call(withArguments: ["[permission_denied] Declare reminders and remindersWrite and invoke a declared native action"]); return
@@ -330,7 +330,7 @@ enum ScriptWidgetRemindersCache {
             queue.async {
                 do {
                     func validate() throws {
-                        guard ScriptWidgetReminderMutation.permitsAction(state), permitted(state),
+                        guard state.userActionLease == actionLease, ScriptWidgetReminderMutation.permitsAction(state), permitted(state),
                               state.package.readManifest()?.permissions.contains(.remindersWrite) == true,
                               status(state) == "authorized" else { throw ScriptWidgetRemindersError.denied }
                     }

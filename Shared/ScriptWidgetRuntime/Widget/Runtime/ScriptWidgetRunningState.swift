@@ -283,7 +283,13 @@ class ScriptWidgetRunningState {
     #endif
 
     /// Native action dispatch authority; never derived from script environments.
-    let isUserInitiatedAction: Bool
+    private let declaredActionLease: UUID?
+    private let interfaceActionLease: (() -> UUID?)?
+    var userActionLease: UUID? {
+        if let interfaceActionLease { return interfaceActionLease() }
+        return declaredActionLease
+    }
+    var isUserInitiatedAction: Bool { userActionLease != nil }
     let isDarkMode: Bool?
     let isTimelineProjection: Bool
     let isLiveActivityPresentation: Bool
@@ -299,8 +305,9 @@ class ScriptWidgetRunningState {
         return sharedFetchManager
     }
 
-    init(package: ScriptWidgetPackage, isDarkMode: Bool? = nil, isTimelineProjection: Bool = false, isLiveActivityPresentation: Bool = false, executionSnapshot: ScriptWidgetExecutionSnapshot? = nil, isUserInitiatedAction: Bool = false) {
-        self.isUserInitiatedAction = isUserInitiatedAction
+    init(package: ScriptWidgetPackage, isDarkMode: Bool? = nil, isTimelineProjection: Bool = false, isLiveActivityPresentation: Bool = false, executionSnapshot: ScriptWidgetExecutionSnapshot? = nil, isUserInitiatedAction: Bool = false, interfaceActionLease: (() -> UUID?)? = nil) {
+        self.declaredActionLease = isUserInitiatedAction ? UUID() : nil
+        self.interfaceActionLease = interfaceActionLease
         self.isDarkMode = isDarkMode
         self.isTimelineProjection = isTimelineProjection
         self.isLiveActivityPresentation = isLiveActivityPresentation

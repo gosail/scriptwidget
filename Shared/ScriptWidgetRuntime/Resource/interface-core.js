@@ -165,7 +165,11 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   const lifecycle = new Map();
   const nodes = new WeakSet();
   const pendingRequests = new Set();
-  let inputAck=null;
+  let inputAck=null, userAction=false;
+  // Sensitive system operations require a real, currently dispatched native
+  // activation, even if a method happens to be in the package capability set.
+  // The native host independently enforces the same boundary.
+  const actionMethods=new Set(["calendar.create","calendar.update","calendar.requestAuthorization","reminders.create","reminders.update","reminders.setCompleted","reminders.requestAuthorization"]);
   let handlers = new Map(), identities = new Map(), revision = 0, serial = 0, epoch = 0, pending = 0, closed = false, active = true, queue = Promise.resolve();
   let currentRoute=normalizeRoute(route?.path,route?.params);
   const history=[];
@@ -270,9 +274,10 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
       const current=handlers.get(id);
       if(!current || eventRevision<current.first || current.kind!==kind)return false;
       inputAck=ack;
+      userAction=kind==="onClick"||kind==="onSubmit";
       try {await current.fn(value);return !closed && active && generation===epoch;}
       catch(error){if(!closed && active && generation===epoch)onError(error);return false;}
-      finally {inputAck=null}
+      finally {inputAck=null;userAction=false}
     }).finally(()=>pending--);
   }
   function on(event, fn) {
@@ -295,6 +300,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   async function request(method, args = null) {
     requireOpen();
     if (!active || typeof method !== "string" || !allowed.has(method)) fail("bridge_denied");
+    if(actionMethods.has(method)&&!userAction)fail("user_action_required");
     const data = copyJSON(args);
     // The host adapter independently validates owner, grants, session, and method.
     if(pendingRequests.size>=16)fail("bridge_busy");
@@ -317,7 +323,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
     for(const request of pendingRequests)request.cancel();
     pendingRequests.clear();
   }
-  function pause() { if (!closed && active) { active=false; epoch++; cancelRequests(); return emit("pause"); } return Promise.resolve(); }
+  function pause() { if (!closed && active) { active=false; userAction=false; epoch++; cancelRequests(); return emit("pause"); } return Promise.resolve(); }
   function resume() { if (!closed && !active) { active=true; return emit("resume"); } return Promise.resolve(); }
   // Native hosts may retain an idle realm, but cannot safely suspend arbitrary
   // user continuations in flight. Detached RPC also prevents idle suspension.
@@ -326,7 +332,7 @@ function createInterfaceSession({ route, publish, invoke, methods = [], localCap
   const whenClosed=new Promise(resolve=>{signalClosed=resolve});
   function close() {
     if (closed) return closing;
-    closed=true; active=false; epoch++; signalClosed(); cancelRequests(); handlers.clear(); identities.clear();
+    closed=true; active=false; userAction=false; epoch++; signalClosed(); cancelRequests(); handlers.clear(); identities.clear();
     closing=emit("close"); lifecycle.clear(); allowed.clear();
     return closing;
   }
@@ -394,6 +400,7 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   }
   const $import=relative=>{
     if(!session.isOpen())throw Error("[interface:closed]");
+    if(!session.isActive())throw Error("[interface:paused]");
     const path=normalizePackagePath(relative);
     if(!publicPath(path)||!Object.hasOwn(modules,path)||typeof evaluateImport!=="function")return false;
     if(loaded.has(path))return true;

@@ -134,3 +134,23 @@ test("queued dispatch snapshots token, revision, acknowledgement and payload",as
   if(ack.id!==tree[1].events.onInput||ack.sequence!==4)throw Error("acknowledgement changed");
   await s.close();
 });
+
+test("sensitive native operations require an active click or submit, not startup, input or resume",async()=>{
+  let frame, calls=[];const methods=["calendar.create","calendar.update","reminders.setCompleted","calendar.requestAuthorization"];
+  const s=createInterfaceSession({methods,publish:f=>frame=f,invoke:async(m)=>{calls.push(m);return true}});
+  const {$element,$render,$ui}=s.globals;
+  const denied=async(m)=>{try{await $ui.request(m);return false}catch(e){return e.message.includes("user_action_required")}};
+  for(const m of methods)if(!await denied(m))throw Error("startup mutation allowed");
+  $render([$element.createElement("button",{onClick:async()=>{await $ui.request("calendar.create");await $ui.request("reminders.setCompleted")}},[]),
+    $element.createElement("textfield",{onInput:async()=>{if(!await denied("calendar.update"))throw Error("input mutation allowed")},onSubmit:()=> $ui.request("calendar.requestAuthorization")},[])]);
+  const click={revision:frame.revision,id:frame.tree[0].events.onClick,kind:"onClick"};
+  const input={revision:frame.revision,id:frame.tree[1].events.onInput,kind:"onInput"};
+  const submit={revision:frame.revision,id:frame.tree[1].events.onSubmit,kind:"onSubmit"};
+  if(!await s.dispatch(input)||calls.length)throw Error("input authority");
+  if(await s.dispatch({...click,revision:999}))throw Error("forged action");
+  if(!await s.dispatch(click)||!await s.dispatch(submit)||calls.join(",")!=="calendar.create,reminders.setCompleted,calendar.requestAuthorization")throw Error("valid activation failed");
+  if(!await denied("calendar.create"))throw Error("lease survived turn");
+  $ui.on("resume",async()=>{if(!await denied("calendar.update"))throw Error("resume mutation allowed")});
+  await s.pause();await s.resume();if(calls.length!==3)throw Error("resume forwarded mutation");
+  await s.close();
+});

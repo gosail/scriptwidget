@@ -38,6 +38,7 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   }
   const $import=relative=>{
     if(!session.isOpen())throw Error("[interface:closed]");
+    if(!session.isActive())throw Error("[interface:paused]");
     const path=normalizePackagePath(relative);
     if(!publicPath(path)||!Object.hasOwn(modules,path)||typeof evaluateImport!=="function")return false;
     if(loaded.has(path))return true;

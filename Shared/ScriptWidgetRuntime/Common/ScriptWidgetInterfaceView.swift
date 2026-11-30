@@ -158,9 +158,30 @@ struct NativeInterfaceFrame {
 /// One JSContext per interface, isolated from the WidgetKit renderer. All
 /// engine access is serialized on the existing execution callback lane.
 /// Native APIs are deliberately limited until their persistent lifetimes are audited.
+private final class NativeInterfaceActionLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lease: UUID?
+    private var validate: (() -> Bool)?
+    func begin(_ token: UUID, validate: @escaping () -> Bool) {
+        lock.lock(); defer { lock.unlock() }
+        lease = token; self.validate = validate
+    }
+    func revoke() {
+        lock.lock(); defer { lock.unlock() }
+        lease = nil; validate = nil
+    }
+    var current: UUID? {
+        lock.lock(); let token = lease; let check = validate; lock.unlock()
+        guard let token, check?() == true else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return lease == token ? token : nil
+    }
+}
+
 private final class NativeInterfaceEngine: @unchecked Sendable {
     private let package: ScriptWidgetPackage
     private let state: ScriptWidgetRunningState
+    private let actionLease: NativeInterfaceActionLease
     private let report: (String) -> Void
     private let publish: (NativeInterfaceFrame) -> Void
     private let onClose: () -> Void
@@ -179,7 +200,9 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     init(package: ScriptWidgetPackage, publish: @escaping (NativeInterfaceFrame) -> Void,
          report: @escaping (String) -> Void, onClose: @escaping () -> Void) {
         self.package = package
-        self.state = ScriptWidgetRunningState(package: package)
+        let lease = NativeInterfaceActionLease()
+        self.actionLease = lease
+        self.state = ScriptWidgetRunningState(package: package, interfaceActionLease: { lease.current })
         self.publish = publish
         self.report = report
         self.onClose = onClose
@@ -221,16 +244,28 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
 
     func setForeground(_ active: Bool) {
-        lock.lock(); foreground = active; lock.unlock()
+        lock.lock(); foreground = active; if !active { actionLease.revoke() }; lock.unlock()
     }
     private var foregroundAllowed: Bool {
         lock.lock(); defer { lock.unlock() }
         return foreground
     }
 
-    private func budget(_ seconds: TimeInterval) -> UUID {
+    private func budget(_ seconds: TimeInterval, userAction: Bool = false) -> UUID {
         let token = UUID()
-        lock.lock(); operation = token; lock.unlock()
+        let manifest = sourceFiles["widget.json"]
+        let primary = package
+        lock.lock()
+        operation = token
+        actionLease.revoke()
+        if userAction, foreground, let manifest {
+            actionLease.begin(token) {
+                // Re-read the primary manifest, not the captured build copy.
+                guard let bytes = ScriptWidgetPackageFiles.read(root: primary.path, relative: "widget.json", maximumBytes: 2 * 1024 * 1024) else { return false }
+                return String(data: bytes, encoding: .utf8) == manifest
+            }
+        }
+        lock.unlock()
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.finish(token) else { return }
             self.state.executionSession.cancel(.timeout)
@@ -243,11 +278,12 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard operation == token else { return false }
         operation = nil
+        actionLease.revoke()
         return true
     }
     private func fail(_ message: String) {
         state.executionSession.cancel(.explicit)
-        lock.lock(); operation = nil; lock.unlock()
+        lock.lock(); operation = nil; actionLease.revoke(); lock.unlock()
         report(String(message.prefix(512)))
         queue.async { [weak self] in self?.release() }
     }
@@ -261,7 +297,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     }
     func stop() {
         state.executionSession.cancel(.explicit)
-        lock.lock(); operation = nil; lock.unlock()
+        lock.lock(); operation = nil; actionLease.revoke(); lock.unlock()
         queue.async { self.release() }
     }
 
@@ -389,9 +425,24 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                             "calendar.authorizationStatus": () => calendar.authorizationStatus(),
                             "calendar.calendars": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return calendar.calendars(); },
                             "calendar.events": args => calendar.events(args),
+                            "calendar.create": args => calendar.create(args),
+                            "calendar.update": args => calendar.update(args),
+                            "calendar.requestAuthorization": args => {
+                                if (args !== null) throw Error("[interface:invalid_arguments]");
+                                if (calendar.authorizationStatus() !== "authorized") throw Error("[interface:authorization_required] Use the native interface access controls.");
+                                return true;
+                            },
                             "reminders.authorizationStatus": () => reminders.authorizationStatus(),
                             "reminders.lists": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return reminders.lists(); },
                             "reminders.items": args => reminders.items(args),
+                            "reminders.create": args => reminders.create(args),
+                            "reminders.update": args => reminders.update(args),
+                            "reminders.setCompleted": args => reminders.setCompleted(args),
+                            "reminders.requestAuthorization": args => {
+                                if (args !== null) throw Error("[interface:invalid_arguments]");
+                                if (reminders.authorizationStatus() !== "authorized") throw Error("[interface:authorization_required] Use the native interface access controls.");
+                                return true;
+                            },
                             "http.request": job => {
                                 if (!job || typeof job.url !== "string") throw Error("[interface:invalid_arguments]");
                                 const params = {};
@@ -429,6 +480,8 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 if (method.endsWith(".authorizationStatus") && args !== null) throw Error("[interface:invalid_arguments]");
                                 if ((method === "calendar.events" || method === "reminders.items") &&
                                     args !== null && (typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
+                                if (["calendar.create","calendar.update","reminders.create","reminders.update","reminders.setCompleted"].includes(method) &&
+                                    (!args || typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
                                 const value = await methods[method](args);
                                 if (authorize(method) !== token) throw Error("[interface:cancelled]");
                                 return stringify({ok:true,value:value ?? null});
@@ -498,7 +551,9 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
             guard let driver, let context, state.executionSession.isActive, foregroundAllowed, !operationAllowed else { complete(false); return }
             do { try validateOwner() }
             catch { fail(error.localizedDescription); complete(false); return }
-            let token = budget(5)
+            let event = (try? JSONSerialization.jsonObject(with: Data(eventJSON.utf8))) as? [String: Any]
+            let kind = event?["kind"] as? String
+            let token = budget(5, userAction: kind == "onClick" || kind == "onSubmit")
             let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, error in
                 guard let self, self.finish(token), self.state.executionSession.isActive else { return }
                 if !ok && !error.isEmpty { self.fail(error) }
@@ -535,10 +590,12 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         if let manifest = package.readManifest() {
             if manifest.permissions.contains(.network) { methods.append("http.request") }
             if manifest.permissions.contains(.calendar) {
-                methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events"]
+                methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events", "calendar.requestAuthorization"]
+                if manifest.permissions.contains(.calendarWrite) { methods += ["calendar.create", "calendar.update"] }
             }
             if manifest.permissions.contains(.reminders) {
-                methods += ["reminders.authorizationStatus", "reminders.lists", "reminders.items"]
+                methods += ["reminders.authorizationStatus", "reminders.lists", "reminders.items", "reminders.requestAuthorization"]
+                if manifest.permissions.contains(.remindersWrite) { methods += ["reminders.create", "reminders.update", "reminders.setCompleted"] }
             }
         }
         return methods
@@ -546,11 +603,13 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
 
     // Revalidate the live owner, manifest and foreground turn before invoking
     // an asynchronous service and again before its response enters the realm.
-    // Writes and permission prompts stay outside this read-only bridge.
+    // Writes require a native action lease; system prompts use native UI.
+    private static let actionMethods: Set<String> = ["calendar.create", "calendar.update", "calendar.requestAuthorization", "reminders.create", "reminders.update", "reminders.setCompleted", "reminders.requestAuthorization"]
     private func authorizationToken(for method: String) -> String {
         guard methods.contains(method), (try? validateOwner()) != nil else { return "" }
         lock.lock(); defer { lock.unlock() }
         guard foreground, state.executionSession.isActive else { return "" }
+        if Self.actionMethods.contains(method) { guard let operation, actionLease.current == operation else { return "" } }
         return operation?.uuidString ?? ""
     }
     private func invoke(_ method: String, argsJSON: String) -> String {
