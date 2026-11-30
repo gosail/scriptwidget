@@ -156,3 +156,28 @@ test("sensitive native operations require an active click or submit, not startup
 });
 
 test("calendar and reminder deletion require live native user action",async()=>{let frame;const calls=[];const s=createInterfaceSession({methods:["calendar.delete","reminders.delete"],publish:f=>frame=f,invoke:async(m,args)=>{calls.push([m,args]);return true}});const {$ui,$render,$element}=s.globals;for(const m of ["calendar.delete","reminders.delete"]){let denied=false;try{await $ui.request(m,{id:"x"})}catch(e){denied=e.message.includes("user_action_required")}if(!denied)throw Error("startup delete allowed")} $render($element.createElement("button",{onClick:async()=>{await $ui.request("calendar.delete",{id:"x"});await $ui.request("reminders.delete",{id:"y"})}},[]));if(!await s.dispatch({revision:frame.revision,id:frame.tree.events.onClick,kind:"onClick"})||calls.length!==2)throw Error("native delete failed");await s.close();});
+
+test("portable table and bar chart lower to bounded native layout data",()=>{
+ const frames=[];const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+ const {$element,$render}=s.globals;const e=$element.createElement;
+ $render([e("table",{columns:["Name","Value"],rows:[["A",2],["B",3]]},[]),e("chart",{data:[{label:"A",value:2},{label:"B",value:4}],max:4},[])]);
+ const [table,chart]=frames[0].tree;
+ if(table.tag!=="grid"||table.props.columns!==2||table.children.length!==6||table.children[2].children[0]!=="A")throw Error("table mapping");
+ if(chart.tag!=="vstack"||chart.children[0].children[1].tag!=="progress"||chart.children[0].children[1].props.value!==.5)throw Error("chart mapping");
+ for(const job of [()=>e("table",{columns:[],rows:[]},[]),()=>e("table",{columns:["a"],rows:Array(129).fill([])},[]),()=>e("chart",{data:[{label:"bad",value:-1}]},[])]){
+  let denied=false;try{job()}catch{denied=true}if(!denied)throw Error("bad component accepted");
+ }
+});
+test("controlled tabs and sidebar revoke hidden page events without promoting selection to write authority",async()=>{
+ let frame,selected="a",calls=0,denied=false;
+ const s=createInterfaceSession({methods:["calendar.delete"],publish:f=>frame=f,invoke:async()=>{calls++;return true}});
+ const {$element,$render,$ui}=s.globals;const e=$element.createElement;
+ const draw=()=> $render(e("tabs",{value:selected,onChange:async v=>{try{await $ui.request("calendar.delete",{})}catch(e){denied=e.message.includes("user_action_required")}selected=v;draw()}},[
+  e("tab",{value:"a",title:"A"},[e("button",{onClick:()=>{calls++}},["A"])]),e("tab",{value:"b",title:"B"},[e("button",{onClick:()=>{calls+=10}},["B"])])
+ ]));
+ draw();const stale={revision:frame.revision,id:frame.tree.children[1].children[0].events.onClick,kind:"onClick"};
+ const change={revision:frame.revision,id:frame.tree.children[0].events.onChange,kind:"onChange",value:"b"};
+ if(!await s.dispatch(change)||!denied||calls||await s.dispatch(stale))throw Error("hidden page retained authority");
+ if(frame.tree.children[1].props.key!=="page-b")throw Error("incorrect page");
+ await s.close();
+});

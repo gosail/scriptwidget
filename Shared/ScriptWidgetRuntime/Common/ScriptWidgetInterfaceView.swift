@@ -1,6 +1,7 @@
 import SwiftUI
 import JavaScriptCore
 import WidgetKit
+import ImageIO
 #if os(macOS)
 import AppKit
 #endif
@@ -953,9 +954,45 @@ private struct NativeInterfaceControl: View {
             }
         case "divider": Divider()
         case "spacer": Spacer(minLength: 0)
+        case "image": NativeInterfacePackageImage(root: package.path, source: node.string("src"), label: node.string("accessibilityLabel"))
         case "icon": Image(systemName: node.string("systemName").isEmpty ? "questionmark.circle" : node.string("systemName"))
         case "progress": ProgressView(value: node.number("value", 0, min: 0, max: 1))
         default: Text("Unsupported interface component: \(node.tag)").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct NativeInterfacePackageImage: View {
+    let root: URL
+    let source: String
+    let label: String
+    @State private var image: CGImage?
+    var body: some View {
+        Group {
+            if let image { Image(decorative: image, scale: 1).resizable().scaledToFit() }
+            else { Text("Image unavailable").font(.caption).foregroundStyle(.secondary) }
+        }.accessibilityLabel(label).task(id: source) {
+            image = nil
+            let root = root, source = source
+            let decoded = await Task.detached(priority: .utility) { () -> CGImage? in
+                guard source.utf8.count <= 1024,
+                      !source.split(separator: "/", omittingEmptySubsequences: false).contains(where: {
+                          $0.isEmpty || $0.hasPrefix(".") || ["__build", "__compiled"].contains($0.lowercased())
+                      }), ["png", "jpg", "jpeg"].contains((source as NSString).pathExtension.lowercased()),
+                      let bytes = ScriptWidgetPackageFiles.read(root: root, relative: source, maximumBytes: 2 * 1024 * 1024),
+                      let decoder = CGImageSourceCreateWithData(bytes as CFData, nil),
+                      CGImageSourceGetCount(decoder) == 1,
+                      let properties = CGImageSourceCopyPropertiesAtIndex(decoder, 0, nil) as? [CFString: Any],
+                      let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                      let height = properties[kCGImagePropertyPixelHeight] as? Int,
+                      (1...4096).contains(width), (1...4096).contains(height) else { return nil }
+                return CGImageSourceCreateThumbnailAtIndex(decoder, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 2048,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ] as CFDictionary)
+            }.value
+            if !Task.isCancelled { image = decoded }
         }
     }
 }

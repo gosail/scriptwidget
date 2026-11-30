@@ -485,6 +485,20 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
                 }
             }
         }
+        "datepicker", "timepicker" -> {
+            val context = LocalContext.current
+            val date = runCatching { java.time.OffsetDateTime.parse(node.string("value")).atZoneSameInstant(java.time.ZoneId.systemDefault()) }.getOrNull()
+            if (date == null) Text("Invalid date picker value", modifier)
+            else OutlinedButton(onClick = {
+                if (node.tag == "datepicker") android.app.DatePickerDialog(context, { _, year, month, day ->
+                    val value = date.with(java.time.LocalDate.of(year, month + 1, day)).toOffsetDateTime().toString()
+                    send(node, "onChange", value, true)
+                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+                else android.app.TimePickerDialog(context, { _, hour, minute ->
+                    send(node, "onChange", date.withHour(hour).withMinute(minute).toOffsetDateTime().toString(), true)
+                }, date.hour, date.minute, android.text.format.DateFormat.is24HourFormat(context)).show()
+            }, modifier = modifier, enabled = enabled && node.events.has("onChange")) { Text(if (node.tag == "datepicker") date.toLocalDate().toString() else date.toLocalTime().toString()) }
+        }
         "date" -> Text(runCatching { java.time.OffsetDateTime.parse(node.string("value")).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDate().toString() }.getOrDefault(node.text), modifier)
         "text", "#text", "label" -> Text(node.text, modifier, style = when(node.string("font")) {
             "title" -> MaterialTheme.typography.headlineSmall

@@ -27,6 +27,68 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
     if (typeof tag === "function") return tag({...props, children});
     if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
     if (["webview","iframe","html","script","object","embed"].includes(tag)) fail("unsupported_tag");
+    if (["table","chart","tabs","sidebar"].includes(tag)) {
+      const p=props??{}, base={...p};
+      const limit=(array,n)=>{if(!Array.isArray(array)||array.length>n)fail("component_limit");return array};
+      const text=value=>{
+        if(value===null||value===undefined)return "";
+        if(typeof value!=="string"&&typeof value!=="number"&&typeof value!=="boolean")fail("invalid_component");
+        if(String(value).length>2048)fail("component_limit");
+        return String(value);
+      };
+      const label=(value,key,style={})=>createElement("text",{key,...style},[text(value)]);
+      if(tag==="table"){
+        const columns=limit(p.columns,8), rows=limit(p.rows,128);
+        if(!columns.length)fail("invalid_component");
+        delete base.columns;delete base.rows;
+        const cells=columns.map((value,i)=>label(value,"header-"+i,{fontWeight:"bold"}));
+        for(let i=0;i<rows.length;i++){
+          const row=limit(rows[i],columns.length);
+          for(let j=0;j<columns.length;j++)cells.push(label(row[j],"row-"+i+"-"+j));
+        }
+        return createElement("grid",{...base,columns:columns.length},cells);
+      }
+      if(tag==="chart"){
+        const data=limit(p.data,128), maximum=p.max??Math.max(1,...data.map(item=>item?.value??0));
+        if(typeof maximum!=="number"||!Number.isFinite(maximum)||maximum<=0)fail("invalid_component");
+        delete base.data;delete base.max;
+        const bars=data.map((item,i)=>{
+          if(!item||typeof item.value!=="number"||!Number.isFinite(item.value)||item.value<0||item.value>maximum)fail("invalid_component");
+          return createElement("vstack",{key:"bar-"+i,spacing:3},[
+            createElement("hstack",{key:"caption"},[label(item.label,"name"),createElement("spacer",{},[]),label(item.value,"value")]),
+            createElement("progress",{key:"bar",frame:"max",value:item.value/maximum,accessibilityLabel:text(item.label)+" "+item.value},[])
+          ]);
+        });
+        return createElement("vstack",base,bars);
+      }
+      const flattened=[];
+      const walk=(items,depth=0)=>{
+        if(depth>16||flattened.length>32)fail("component_limit");
+        if(Array.isArray(items)){for(const item of items)walk(item,depth+1);return}
+        if(items===null||items===undefined||typeof items==="boolean")return;
+        if(!nodes.has(items)||items.tag!=="tab")fail("invalid_component");
+        flattened.push(items);
+      };
+      walk(children??[]);
+      if(flattened.length>32)fail("component_limit");
+      const values=new Set();
+      for(const page of flattened){
+        const value=page.props.value;
+        if(typeof value!=="string"||!value||value.length>128||values.has(value))fail("invalid_component");
+        values.add(value);
+      }
+      const selected=p.value??flattened[0]?.props.value??"";
+      if(typeof selected!=="string"||(!values.has(selected)&&flattened.length))fail("invalid_component");
+      const change=p.onChange;
+      if(change!==undefined&&typeof change!=="function")fail("invalid_handler");
+      delete base.value;delete base.onChange;
+      const choices=flattened.map(page=>createElement("option",{key:page.props.value,value:page.props.value},[text(page.props.title??page.props.value)]));
+      const selector=createElement("select",{key:"selector",value:selected,accessibilityLabel:p.accessibilityLabel??(tag==="tabs"?"Tabs":"Sidebar"),...(change?{onChange:change}:{})},choices);
+      const page=flattened.find(item=>item.props.value===selected);
+      // Keep page identities distinct. Hidden pages never publish handlers.
+      const body=page?createElement("vstack",{key:"page-"+selected,disabled:page.props.disabled===true},page.children):null;
+      return createElement(tag==="tabs"?"vstack":"hstack",base,[selector,body]);
+    }
     const node = Object.freeze({tag, props: {...props}, children: children ?? []});
     nodes.add(node);
     return node;
