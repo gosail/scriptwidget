@@ -110,6 +110,17 @@ fn select_event_is_current(node: &InterfaceNode, token: &str, value: &str) -> bo
             option.props.get("value").and_then(Value::as_str) == Some(value))
 }
 
+// Locate the single modal together with the enabled state inherited from
+// every ancestor. The shared runtime independently revokes background events.
+fn find_modal(nodes: &[InterfaceNode], parent_enabled: bool) -> Option<(&InterfaceNode, bool)> {
+    for node in nodes {
+        let enabled = parent_enabled && !node.props.opt_bool("disabled", false);
+        if matches!(node.tag.as_str(), "dialog" | "sheet") { return Some((node, enabled)); }
+        if let Some(modal) = find_modal(&node.children, enabled) { return Some(modal); }
+    }
+    None
+}
+
 struct Event {
     id: String,
     kind: String,
@@ -559,6 +570,26 @@ impl NativeInterfaceView {
                         }
                     })).into_any_element()
             }
+            "dialog" | "sheet" => {
+                let identity = node.identity.clone();
+                let token = node.handler("onChange").unwrap_or_default().to_owned();
+                let mut header = h_flex().gap_2().child(div().flex_1().font_semibold()
+                    .child(SharedString::from(node.props.opt_string("title"))));
+                if !token.is_empty() {
+                    header = header.child(Button::new((id.clone(), "dismiss")).label("Close").outline().disabled(!enabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.node(&identity).and_then(|node| node.handler("onChange")) == Some(token.as_str()) {
+                                this.send(&identity, "onChange", json!(false), false, window, cx);
+                            }
+                        })));
+                }
+                v_flex().w_full().max_w(px(if node.tag == "sheet" { 760. } else { 520. }))
+                    .rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).p_4().gap_3()
+                    .child(header)
+                    .child(div().id(id).max_h(px(500.)).overflow_y_scrollbar()
+                        .child(v_flex().gap(px(spacing)).p(px(padding)).children(self.render_nodes(&node.children, enabled, cx))))
+                    .into_any_element()
+            }
             "textfield" => self.fields.get(&node.identity).map(|field| {
                 Input::new(&field.state).aria_label(node.props.opt_string("accessibilityLabel")).disabled(!enabled || field.handler.is_empty()).into_any_element()
             }).unwrap_or_else(|| div().into_any_element()),
@@ -645,6 +676,17 @@ impl Drop for NativeInterfaceView {
 }
 impl Render for NativeInterfaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.error.is_none() {
+            if let Some((modal, enabled)) = self.frame.as_ref().and_then(|frame| find_modal(&frame.nodes,
+                self.can_run() && !self.paused && self.alive.load(Ordering::Acquire))) {
+                // In-window modal presentation: background views are not
+                // mounted while the modal is visible, including focus targets.
+                let mut layout = v_flex().size_full().items_center().p_3().child(div().flex_1());
+                layout = layout.child(self.render_node(modal, enabled, cx));
+                if modal.tag == "dialog" { layout = layout.child(div().flex_1()); }
+                return div().id("native-interface-modal").size_full().bg(cx.theme().background).child(layout).into_any_element();
+            }
+        }
         let content = if let Some(error) = &self.error {
             v_flex().gap_3().child(div().text_color(cx.theme().danger).child(SharedString::from(error.clone())))
                 .child(Button::new("interface-restart").label("Restart").primary().on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))))
@@ -655,13 +697,13 @@ impl Render for NativeInterfaceView {
                 .children(self.notice.as_ref().map(|notice| div().text_color(cx.theme().muted_foreground).child(SharedString::from(notice.clone()))))
                 .into_any_element()
         } else { div().child(if self.can_run() { "Opening interface…" } else { "Interface suspended" }).into_any_element() };
-        div().id("native-interface").size_full().bg(cx.theme().background).overflow_y_scrollbar().child(v_flex().p_3().child(content))
+        div().id("native-interface").size_full().bg(cx.theme().background).overflow_y_scrollbar().child(v_flex().p_3().child(content)).into_any_element()
     }
 }
 
 #[cfg(test)]
 mod image_tests {
-    use super::{decode_interface_image, select_event_is_current};
+    use super::{decode_interface_image, find_modal, select_event_is_current};
     use serde_json::json;
     use sw_core::InterfaceFrame;
 
@@ -685,6 +727,20 @@ mod image_tests {
         let mut replacement = node.clone();
         replacement.tag = "button".into();
         assert!(!select_event_is_current(&replacement, "e2", "a"));
+    }
+    #[test]
+    fn modal_inherits_disabled_ancestor_and_runtime_state() {
+        let frame = InterfaceFrame::decode(&json!({"revision":1,"tree":{"tag":"vstack","props":{"disabled":true},"events":{},"children":[
+            {"tag":"sheet","props":{"open":true},"events":{},"children":[]}
+        ]}}).to_string()).unwrap();
+        let (node, enabled) = find_modal(&frame.nodes, true).unwrap();
+        assert_eq!(node.tag, "sheet");
+        assert!(!enabled);
+        let mut nodes = frame.nodes.clone();
+        nodes[0].props.remove("disabled");
+        assert!(find_modal(&nodes, true).unwrap().1);
+        assert!(!find_modal(&nodes, false).unwrap().1);
+        assert!(find_modal(&[], true).is_none());
     }
     #[test]
     fn refuses_non_image_and_oversized_header() {
