@@ -22,6 +22,10 @@ import com.everettjf.scriptwidget.core.api.DeviceInfo
 import com.everettjf.scriptwidget.core.api.RuntimePolicy
 import com.everettjf.scriptwidget.core.runtime.ExecutionRequest
 import com.everettjf.scriptwidget.core.runtime.InterfaceRPC
+import com.everettjf.scriptwidget.core.runtime.IsolatedInterfaceRPC
+import com.everettjf.scriptwidget.core.runtime.MemoryPackageFiles
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.everettjf.scriptwidget.core.runtime.InterfaceTurn
 import com.everettjf.scriptwidget.core.runtime.NativeInterfaceExecutor
 import com.everettjf.scriptwidget.core.runtime.PackageCompiler
@@ -559,5 +563,115 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         "divider" -> HorizontalDivider(modifier)
         "progress" -> LinearProgressIndicator(progress = { node.number("value", 0f, 0f, 1f) }, modifier = modifier)
         else -> Text("Unsupported interface component: ${node.tag}", modifier, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+/** Native, ephemeral preview of editor text. Snapshot only; no saved storage,
+ * host info, location, network, system actions or installation RPC at all. */
+@Composable
+internal fun NativeInterfacePreview(installation: String, draftPath: String, draft: String, onClose: () -> Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val alive = remember { AtomicBoolean(true) }
+    var executor by remember { mutableStateOf<NativeInterfaceExecutor?>(null) }
+    var frame by remember { mutableStateOf<NativeFrame?>(null) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(true) }
+    var completed by remember { mutableIntStateOf(0) }
+    var sequence by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    fun stop() {
+        alive.set(false)
+        executor?.close()
+    }
+    fun accept(turn: InterfaceTurn) {
+        if (!alive.get()) return
+        if (turn.error != null) { failure = turn.error; stop(); return }
+        turn.frame?.let { frame = decodeFrame(it) }
+    }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) { stop(); onClose() }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer); stop() }
+    }
+    LaunchedEffect(Unit) {
+        var created: NativeInterfaceExecutor? = null
+        try {
+            val prepared = withContext(Dispatchers.IO) {
+                check(draft.toByteArray().size <= 512 * 1024) { "Draft exceeds the editor limit." }
+                val source = AppServices.library.findByInstallation(installation) ?: error("Widget is no longer installed.")
+                val paths = source.files.paths()
+                check(paths.size <= 4096 && draftPath in paths) { "Package changed." }
+                val text = linkedMapOf<String, String>()
+                val binary = linkedMapOf<String, ByteArray>()
+                var bytes = 0L
+                for (path in paths) {
+                    if (path.split('/').any { it.startsWith(".") || it.equals("__build", true) || it.equals("__compiled", true) }) continue
+                    val content = if (path == draftPath) draft else if (PackageCompiler.isTextFile(path)) source.files.readText(path) else null
+                    if (content == null) binary[path] = byteArrayOf()
+                    else {
+                        val count = content.toByteArray().size
+                        bytes += count
+                        check(count <= 2 * 1024 * 1024 && bytes <= 8 * 1024 * 1024) { "Preview package exceeds the resource budget." }
+                        text[path] = content
+                    }
+                }
+                // Preview an existing app.jsx even if its installed entry is
+                // disabled. The temporary opt-in never reaches disk.
+                val manifest = JSONObject(text["widget.json"] ?: error("A valid widget.json is required."))
+                check("app.jsx" in text) { "Create app.jsx first." }
+                if (!manifest.has("interface")) manifest.put("interface", JSONObject().put("entry", "app.jsx"))
+                text["widget.json"] = manifest.toString()
+                AppServices.runtime.compiler.prepareInterface(MemoryPackageFiles(text.toMap(), binary.toMap()))
+            }
+            if (!alive.get()) return@LaunchedEffect
+            val current = NativeInterfaceExecutor(AppServices.runtime.scripts, { alive.get() }, IsolatedInterfaceRPC)
+            created = current; executor = current
+            val started = withContext(Dispatchers.IO) { current.start(prepared).get(8, TimeUnit.SECONDS) }
+            if (!started.accepted && started.error == null) error("Preview could not start.")
+            accept(started)
+        } catch (cancelled: CancellationException) { created?.close(); throw cancelled }
+        catch (error: Exception) { failure = error.message ?: "Preview failed."; stop() }
+        finally { busy = false }
+    }
+    fun send(node: NativeNode, kind: String, value: Any?, input: Boolean): Int {
+        val current = executor ?: return 0
+        val snapshot = frame ?: return 0
+        if (!alive.get() || busy) return 0
+        val id = node.events.optString(kind).takeIf { it.isNotEmpty() } ?: return 0
+        val next = if (input) ++sequence else 0
+        val event = JSONObject().put("revision", snapshot.revision).put("kind", kind).put("id", id).put("value", value ?: JSONObject.NULL)
+        if (next != 0) event.put("inputSequence", next)
+        if (event.toString().toByteArray().size > 64 * 1024) return 0
+        busy = true
+        scope.launch {
+            try {
+                val turn = withContext(Dispatchers.IO) { current.dispatch(event).get(8, TimeUnit.SECONDS) }
+                accept(turn); completed = maxOf(completed, next)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { failure = error.message ?: "Preview failed."; stop() }
+            finally { busy = false }
+        }
+        return next
+    }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.safeDrawingPadding().padding(12.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Isolated interface preview", style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onClose) { Text("Close") }
+                }
+                Text("Draft snapshot · System APIs and persistent storage disabled", style = MaterialTheme.typography.bodySmall)
+                HorizontalDivider()
+                val problem = failure
+                val current = frame
+                if (problem != null) Text(problem, color = MaterialTheme.colorScheme.error)
+                else if (current == null) CircularProgressIndicator()
+                else Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    NativeNodes(current.nodes, current, completed, alive.get() && !busy, ::send)
+                }
+            }
+        }
     }
 }

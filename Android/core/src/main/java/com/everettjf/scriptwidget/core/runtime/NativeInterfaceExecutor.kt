@@ -20,6 +20,15 @@ interface InterfaceRPC {
     fun invoke(method: String, arguments: Any?): CompletableFuture<String>
 }
 
+/** A preview gets no installation RPC capability, even when its draft
+ * manifest declares every permission. Never forward a preview call to a
+ * production storage, network or system service. */
+object IsolatedInterfaceRPC : InterfaceRPC {
+    override val methods: Set<String> = emptySet()
+    override fun invoke(method: String, arguments: Any?): CompletableFuture<String> =
+        CompletableFuture.completedFuture("""{"ok":false,"error":"[interface:preview_denied]"}""")
+}
+
 /** Native data only. No QuickJS object or callback crosses the engine thread. */
 data class InterfaceTurn(val accepted: Boolean, val frame: String?, val error: String? = null)
 

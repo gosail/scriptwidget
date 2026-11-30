@@ -75,6 +75,7 @@ fun EditorScreen(navigation: NavController, name: String) {
     if (installed == null) { Text("This widget is no longer installed.", Modifier.padding(32.dp)); return }
     var paths by remember { mutableStateOf(installed.files.paths().filter { PackageCompiler.isTextFile(it) }.sortedBy { if (it == "main.jsx") "" else it }) }
     var interfaceEnabled by remember { mutableStateOf(installed.hasInterface()) }
+    var previewDraft by remember { mutableStateOf<Pair<String, String>?>(null) }
     var path by remember { mutableStateOf(paths.firstOrNull() ?: "main.jsx") }
     var saved by remember { mutableStateOf(installed.files.readText(path).orEmpty()) }
     var text by remember { mutableStateOf(TextFieldValue(saved)) }
@@ -158,7 +159,8 @@ fun EditorScreen(navigation: NavController, name: String) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    BackHandler { saveThen { navigation.popBackStack() } }
+    BackHandler { if (previewDraft != null) previewDraft = null else saveThen { navigation.popBackStack() } }
+    previewDraft?.let { (file, content) -> NativeInterfacePreview(installed.installation, file, content) { previewDraft = null } }
 
     Scaffold(topBar = {
         TopAppBar(
@@ -185,6 +187,14 @@ fun EditorScreen(navigation: NavController, name: String) {
                 }) { Text("Save & open interface") }
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if ("app.jsx" in paths) TextButton(onClick = {
+                    val expectedPath = path
+                    if (plain) previewDraft = expectedPath to text.text
+                    else studio.content { content ->
+                        if (expectedPath == path && content != null) previewDraft = expectedPath to content
+                        else Toast.makeText(context, "Editor content is unavailable.", Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Preview draft") }
                 if (installed.manifest != null) TextButton(onClick = { setInterface(!interfaceEnabled) }) { Text(if (interfaceEnabled) "Disable interface (keep source)" else "Enable / create app.jsx") }
             }
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
