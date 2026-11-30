@@ -171,6 +171,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     private var lastReload: Date?
     private let lock = NSLock()
     private var operation: UUID?
+    private var foreground = true
     private var queue: DispatchQueue { state.executionSession.callbackQueue }
     private static let storageMethods: Set<String> = ["getString", "setString", "getJSON", "setJSON", "compareAndSetString", "compareAndSetJSON", "remove", "keys", "clear"]
 
@@ -203,6 +204,14 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
     private var operationAllowed: Bool {
         lock.lock(); defer { lock.unlock() }
         return operation != nil
+    }
+
+    func setForeground(_ active: Bool) {
+        lock.lock(); foreground = active; lock.unlock()
+    }
+    private var foregroundAllowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return foreground
     }
 
     private func budget(_ seconds: TimeInterval) -> UUID {
@@ -347,7 +356,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                                    operationAllowed: { [weak self] in self?.operationAllowed == true })
                 context.evaluateScript(core)
                 let sendFrame: @convention(block) (String) -> Void = { [weak self] json in
-                    guard let self, self.operationAllowed, self.state.executionSession.isActive else { return }
+                    guard let self, self.operationAllowed, self.foregroundAllowed, self.state.executionSession.isActive else { return }
                     do {
                         try self.validateOwner()
                         self.publish(try NativeInterfaceFrame(json))
@@ -385,7 +394,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
 
     func dispatch(_ eventJSON: String, complete: @escaping (Bool) -> Void) {
         queue.async { [self] in
-            guard let driver, let context, state.executionSession.isActive else { complete(false); return }
+            guard let driver, let context, state.executionSession.isActive, foregroundAllowed, !operationAllowed else { complete(false); return }
             do { try validateOwner() }
             catch { fail(error.localizedDescription); complete(false); return }
             let token = budget(5)
@@ -398,13 +407,34 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         }
     }
 
+    // Only the model's idle session may enter this transition. A busy
+    // session is cancelled rather than allowing suspended work to cross epochs.
+    func transition(_ resume: Bool, complete: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            guard let driver, let context, state.executionSession.isActive, !operationAllowed else {
+                complete(false); return
+            }
+            do { try validateOwner() }
+            catch { fail(error.localizedDescription); complete(false); return }
+            if resume { setForeground(true) }
+            let token = budget(5)
+            let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, _ in
+                guard let self, self.finish(token), self.state.executionSession.isActive else { return }
+                if !ok { self.setForeground(false) }
+                complete(ok)
+            }
+            guard let callback = JSValue(object: done, in: context) else { finish(token); complete(false); return }
+            _ = driver.invokeMethod(resume ? "resume" : "pause", withArguments: [callback])
+        }
+    }
+
     private var methods: [String] {
         ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
     }
     private func invoke(_ method: String, argsJSON: String) -> String {
         do {
             try validateOwner()
-            guard operationAllowed, methods.contains(method), argsJSON.utf8.count <= 512 * 1024,
+            guard operationAllowed, foregroundAllowed, methods.contains(method), argsJSON.utf8.count <= 512 * 1024,
                   let data = argsJSON.data(using: .utf8) else { throw bridgeError("[interface:bridge_denied]") }
             let args = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
             let value: Any
@@ -470,10 +500,14 @@ private final class NativeInterfaceModel: ObservableObject {
     @Published var frame: NativeInterfaceFrame?
     @Published var failure: String?
     @Published var ready = false
+    @Published private(set) var interactive = false
     @Published var notice: String?
     private var engine: NativeInterfaceEngine?
     private var generation = UUID()
     private var busy = false
+    private var desiredActive = true
+    private var suspended = false
+    private var lifecycleBusy = false
     private struct Event { let id: String; let kind: String; let json: String; let sequence: Int? }
     private var nextSequence = 0
     @Published private(set) var completedSequence = 0
@@ -506,18 +540,69 @@ private final class NativeInterfaceModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.generation == token else { return }
                 self.ready = success
+                self.interactive = success && self.desiredActive
             }
         }
     }
 
     func stop() {
-        generation = UUID(); ready = false; busy = false
+        generation = UUID(); ready = false; interactive = false; busy = false
+        suspended = false; lifecycleBusy = false
         waiting.removeAll(); frame = nil; nextSequence = 0; completedSequence = 0
         engine?.stop(); engine = nil
     }
+    /// Keep the frame and view identities mounted during an idle suspension.
+    /// Discard an executing realm at the background boundary, not its authority.
+    func sceneChanged(active: Bool, package: ScriptWidgetPackage, route: [String: Any], onClose: @escaping () -> Void) {
+        desiredActive = active
+        if !active {
+            interactive = false
+            engine?.setForeground(false)
+            guard engine != nil else { return }
+            if !ready || busy || (lifecycleBusy && suspended) {
+                stop(); return
+            }
+            if !suspended && !lifecycleBusy { changeSuspension(resume: false) }
+            return
+        }
+        if engine == nil {
+            if failure == nil { start(package: package, route: route, onClose: onClose) }
+            return
+        }
+        if lifecycleBusy { return }
+        if suspended { changeSuspension(resume: true) }
+        else { interactive = ready }
+    }
+
+    private func changeSuspension(resume: Bool) {
+        guard let engine, !lifecycleBusy else { return }
+        lifecycleBusy = true
+        interactive = false
+        let token = generation
+        engine.transition(resume) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self, self.generation == token else { return }
+                self.lifecycleBusy = false
+                if !ok {
+                    self.stop()
+                    self.failure = "The interface could not safely resume or suspend. Restart to continue."
+                    return
+                }
+                self.suspended = !resume
+                if self.desiredActive && self.suspended {
+                    self.changeSuspension(resume: true)
+                } else if !self.desiredActive && !self.suspended {
+                    self.changeSuspension(resume: false)
+                } else {
+                    self.interactive = self.desiredActive && self.ready
+                }
+            }
+        }
+    }
+
     @discardableResult
     func send(_ node: NativeInterfaceNode, _ kind: String, _ value: Any = NSNull(), input: Bool = false) -> Int? {
-        guard ready, let frame, let id = node.events[kind] else { return nil }
+        guard interactive, let frame, let id = node.events[kind] else { return nil }
         var payload: [String: Any] = ["revision": frame.revision, "id": id, "kind": kind, "value": value]
         let sequence: Int?
         if input { nextSequence += 1; sequence = nextSequence; payload["inputSequence"] = nextSequence }
@@ -531,7 +616,7 @@ private final class NativeInterfaceModel: ObservableObject {
         return sequence
     }
     private func pump() {
-        guard !busy, ready, let engine, !waiting.isEmpty else { return }
+        guard !busy, interactive, let engine, !waiting.isEmpty else { return }
         busy = true
         let token = generation, event = waiting.removeFirst()
         engine.dispatch(event.json) { [weak self] _ in
@@ -562,7 +647,7 @@ private struct NativeInterfaceControl: View {
         let style = ScriptWidgetRuntimeElement(tagString: node.tag, props: node.nativeStyleProps, children: nil)
         let context = ScriptWidgetElementContext(runtime: nil, debugMode: false, scriptName: package.name, scriptParameter: "", package: package)
         content
-            .disabled(!model.ready || node.props["disabled"] as? Bool == true)
+            .disabled(!model.interactive || node.props["disabled"] as? Bool == true)
             .modifier(ScriptWidgetAttributeFontModifier(style))
             .modifier(ScriptWidgetAttributeForegroundModifier(style))
             .modifier(ScriptWidgetAttributePaddingModifier(style))
@@ -672,11 +757,9 @@ struct ScriptWidgetInterfaceView: View {
             }.accessibilityLabel("Back to Widgets").padding(12)
 #endif
         }
-        .task { if scenePhase == .active { load() } }
+        .task { model.sceneChanged(active: scenePhase == .active, package: package, route: route, onClose: close) }
         .onChange(of: scenePhase) { phase in
-            // Until native pause is independently audited, close/rebuild the
-            // context at the background boundary rather than keep authority alive.
-            if phase == .active { load() } else { model.stop() }
+            model.sceneChanged(active: phase == .active, package: package, route: route, onClose: close)
         }
         .onDisappear { model.stop() }
     }
