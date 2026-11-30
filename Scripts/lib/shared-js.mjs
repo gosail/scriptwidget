@@ -47,10 +47,10 @@ export async function buildSharedJS({ output, banner, compilerFingerprint, hostF
   fs.writeFileSync(path.join(output, "interface-core.js"), buildNativeSessionSource());
   fs.writeFileSync(path.join(output, "kernel.js"), `${banner}globalThis.__swKernel = ${scriptWidgetKernel.toString()};\n`);
 
-  const prepareModules = ["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js"];
+  const prepareModules = ["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js", "interface/contract.js", "interface/prepare.js"];
   fs.writeFileSync(path.join(output, "prepare.js"),
     `${banner}globalThis.__swPrepareBundle = (function () {\n${prepareModules.map(moduleBody).join("\n")}\n` +
-    "return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath };\n})();\n");
+    "return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath, prepareInterface };\n})();\n");
 
   // A QuickJS host is a native host: it implements the native API version.
   const contract = { ...runtimeContract, apiVersion: runtimeContract.nativeAPIVersion, compilerFingerprint };
