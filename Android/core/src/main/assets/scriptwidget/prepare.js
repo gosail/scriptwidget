@@ -859,13 +859,25 @@ function validateManifest(manifest, paths, { checkEntryExists = true } = {}) {
 /// bundled support.bundle/core.js with presets: ['scriptwidget'].
 function createCompiler(transform) {
   const cache = new Map();
+  const capacity=16*1024*1024;
+  let bytes=0;
   return {
     fingerprint: runtimeContract.compilerFingerprint,
     transform(source) {
-      if (cache.has(source)) return cache.get(source);
+      if (cache.has(source)) {
+        const cached=cache.get(source);cache.delete(source);cache.set(source,cached);
+        return cached.result;
+      }
       const result = transform(source);
-      if (cache.size > 64) cache.delete(cache.keys().next().value);
-      cache.set(source, result);
+      if(typeof result!=="string")return result;
+      const cost=utf8ByteLength(source)+utf8ByteLength(result);
+      if(cost<=capacity){
+        while(cache.size>=64||bytes+cost>capacity){
+          const oldest=cache.keys().next().value;
+          bytes-=cache.get(oldest).cost;cache.delete(oldest);
+        }
+        cache.set(source,{result,cost});bytes+=cost;
+      }
       return result;
     },
   };
@@ -949,5 +961,118 @@ function preparePackage(compiler, { files, entry, prelude = "", manifest = null,
   return { ok: true, code: main.code, imports, files: textFiles, manifest: selected, hasManifest: present || manifest !== null, actionID: action?.id ?? null, timelineEnvironment };
 }
 
-return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath };
+// Shared interface contract. Pure data only: native adapters must supply trusted
+// installation identity and revalidate permissions, files and session at dispatch.
+// Not registered in production runtimes until all manifest readers are updated.
+function validateInterface(config, paths) {
+  if (config === undefined) return null;
+  if (!config || typeof config !== "object" || Array.isArray(config) || ![Object.prototype,null].includes(Object.getPrototypeOf(config))) throw new Error("[invalid_interface] Expected an interface object.");
+  if (Object.keys(config).some(k => k !== "entry" && k !== "presentation") || config.entry !== "app.jsx") throw new Error("[invalid_interface] The only interface entry is app.jsx.");
+  const presentation = config.presentation === undefined ? "auto" : config.presentation;
+  if (!["auto","fullscreen","window"].includes(presentation)) throw new Error("[invalid_interface] Invalid presentation.");
+  if (!Array.isArray(paths) || !paths.includes("app.jsx") || paths.filter(p => typeof p === "string" && p.toLowerCase() === "app.jsx").length !== 1) throw new Error("[invalid_interface] Missing or ambiguous app.jsx.");
+  return Object.freeze({entry:"app.jsx",presentation});
+}
+
+function normalizeRoute(path="/",params={}) {
+  if (typeof path !== "string" || path.length > 256 || !/^\/(?:[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(path)) throw new Error("[invalid_route] Invalid page path.");
+  if (!params || typeof params !== "object" || Array.isArray(params) || ![Object.prototype,null].includes(Object.getPrototypeOf(params))) throw new Error("[invalid_route] Expected a parameter object.");
+  const entries=Object.entries(params);
+  if (entries.length>24) throw new Error("[invalid_route] Too many parameters.");
+  const clean=Object.create(null);
+  for (const [key,value] of entries) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key) || ["constructor","prototype"].includes(key)) throw new Error("[invalid_route] Invalid parameter name.");
+    if (!(value===null || typeof value==="boolean" || typeof value==="number" && Number.isFinite(value) || typeof value==="string" && value.length<=1024)) throw new Error("[invalid_route] Invalid parameter value.");
+    clean[key]=value;
+  }
+  const json=JSON.stringify(clean);
+  if (encodeURIComponent(json).length>4096) throw new Error("[invalid_route] Parameters too large.");
+  return Object.freeze({path,params:Object.freeze(clean)});
+}
+
+function interfaceURL(owner,path="/",params={}) {
+  const route=normalizeRoute(path,params);
+  return "scriptwidget://interface?owner="+encodeURIComponent(validOwner(owner))+"&path="+encodeURIComponent(route.path)+"&params="+encodeURIComponent(JSON.stringify(route.params));
+}
+
+function parseInterfaceURL(url) {
+  if(typeof url!=="string" || url.length>8192 || !url.startsWith("scriptwidget://interface?")) throw new Error("[invalid_route] Invalid interface URL.");
+  const fields=Object.create(null);
+  for(const part of url.slice("scriptwidget://interface?".length).split("&")){
+    const i=part.indexOf("=");
+    const key=part.slice(0,i);
+    if(i<1 || !["owner","path","params"].includes(key) || Object.hasOwn(fields,key)) throw new Error("[invalid_route] Unknown or duplicate field.");
+    fields[key]=decodeURIComponent(part.slice(i+1));
+  }
+  if(Object.keys(fields).length!==3) throw new Error("[invalid_route] Missing field.");
+  const owner=validOwner(fields.owner);
+  const route=normalizeRoute(fields.path,JSON.parse(fields.params));
+  return Object.freeze({owner,...route});
+}
+
+function resolveWidgetTap({owner,interfaceConfig,explicitAction=null}) {
+  // Existing hit testing/dispatch stays authoritative: even an action that fails
+  // must not fall through into launching an unrelated interface.
+  if (explicitAction !== null && explicitAction !== undefined) return Object.freeze({kind:"existingAction",action:explicitAction});
+  if (interfaceConfig == null) return Object.freeze({kind:"legacy"});
+  return Object.freeze({kind:"interface",url:interfaceURL(owner)});
+}
+
+function validOwner(owner) {
+  if (typeof owner !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(owner)) throw new Error("[invalid_route] Invalid installation identity.");
+  return owner;
+}
+
+// Interface-only preflight. Native hosts must separately authorize execution.
+
+function prepareInterface(compiler, files) {
+  const error = (code, message) => ({ok:false,error:{kind:"scriptError",code,message}});
+  if (!files || typeof files !== "object" || Array.isArray(files)) return error("invalid_package","Expected package files.");
+  const paths=Object.keys(files);
+  if(paths.length>4096 || paths.some(path=>normalizePackagePath(path)!==path)) return error("invalid_path","Package paths must be canonical.");
+  if(paths.some(path=>path.toLowerCase()==="widget.json" && path!=="widget.json")) return error("invalid_manifest_case","Use widget.json.");
+  if(typeof files["widget.json"]!=="string") return error("missing_manifest","The interface requires explicit opt-in.");
+  let raw;
+  try {raw=JSON.parse(files["widget.json"])} catch {return error("invalid_manifest","Invalid widget.json.")}
+  if(!raw || typeof raw!=="object" || Array.isArray(raw)) return error("invalid_manifest","Expected widget.json object.");
+  if(!Object.hasOwn(raw,"interface")) return error("interface_disabled","No interface is enabled.");
+  let config;
+  try {config=validateInterface(raw.interface,paths)} catch {return error("invalid_interface","Expected a valid app.jsx interface.")}
+  // The canonical package validator now understands the optional field.
+  // A valid manifest grants no native capabilities by itself.
+  const decoded=decodeManifest(files["widget.json"]);
+  if(decoded.error)return error("invalid_manifest",decoded.error);
+  const validation=validateManifest(decoded.manifest,paths);
+  if(!validation.valid)return error("invalid_manifest",validation.issues.find(x=>x.severity==="error").message);
+  if(normalizePackagePath(decoded.manifest.entry).toLowerCase()==="app.jsx")return error("invalid_entry","Widget and interface entry must be separate.");
+  if(typeof files[config.entry]!=="string")return error("invalid_interface","app.jsx must contain text.");
+  // Reject excess resources before compilation. Internal cache/build paths
+  // must not become executable modules or script-visible snapshot files.
+  const fileSnapshot=Object.create(null);
+  let fileBytes=0,moduleSourceBytes=0;
+  const main=normalizePackagePath(decoded.manifest.entry);
+  const modulePaths=[];
+  for(const path of paths){
+    if(typeof files[path]!=="string"||path.split("/").some(part=>part.startsWith(".")||["__build","__compiled"].includes(part.toLowerCase())))continue;
+    const size=utf8ByteLength(files[path]);
+    if(size>2*1024*1024||(fileBytes+=size)>8*1024*1024)return error("file_limit","Interface files exceed the resource budget.");
+    fileSnapshot[path]=files[path];
+    if(path!==main&&path!==config.entry&&/\.(jsx?|mjs)$/i.test(path)){
+      modulePaths.push(path);
+      if(modulePaths.length>128||(moduleSourceBytes+=size)>4*1024*1024)return error("import_limit","Interface module source exceeds the package budget.");
+    }
+  }
+  const result=compilePackageEntry(compiler,files[config.entry]);
+  if(!result.ok)return {ok:false,error:{kind:result.kind,message:result.message}};
+  const imports=Object.create(null);
+  let bytes=moduleSourceBytes;
+  for(const path of modulePaths){
+    const compiled=compilePackageEntry(compiler,files[path],{wrap:false});
+    if(compiled.ok&&(bytes+=utf8ByteLength(compiled.code))>8*1024*1024)return error("import_limit","Interface compiled modules exceed the package budget.");
+    imports[path]=compiled.ok?{ok:true,code:compiled.code}:{ok:false,message:compiled.message};
+  }
+  return {ok:true,code:result.code,interface:config,manifest:decoded.manifest,imports,fileSnapshot};
+}
+
+return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath, prepareInterface };
 })();
