@@ -226,7 +226,7 @@ impl Studio {
             let Some(current) = studio.library.find_by_installation(&owner_id) else { return false; };
             if current.directory != directory || !current.has_interface() { return false; }
             let files = current.files();
-            expected.iter().filter(|(path, _)| *path == "widget.json" || is_text_file(path) && (path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs")))
+            expected.iter().filter(|(path, _)| *path == "widget.json" || Path::new(path).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["js", "jsx", "mjs"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))))
                 .all(|(path, value)| files.read_text(path).as_deref() == value.as_str())
         });
         if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
