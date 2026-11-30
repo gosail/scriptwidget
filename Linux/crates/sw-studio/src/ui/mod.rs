@@ -8,6 +8,7 @@ mod access;
 mod ai;
 mod editor;
 mod gallery;
+mod interface;
 mod library;
 mod preview_pane;
 mod settings;
