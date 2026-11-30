@@ -636,27 +636,33 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
             var expanded by remember { mutableStateOf(false) }
             val options = node.children.filter { it.tag == "option" }
             val selected = options.indexOfFirst { it.string("value") == node.string("value") }
+            val selectable = enabled && node.events.has("onChange")
+            val canSelect: (NativeNode) -> Boolean = { option -> selectable && !option.props.optBoolean("disabled") }
             if (node.string("presentation") == "tabs" && selected >= 0) {
                 ScrollableTabRow(selectedTabIndex = selected, modifier = modifier) {
                     options.forEachIndexed { index, option ->
-                        Tab(selected = index == selected, enabled = enabled && node.events.has("onChange"),
-                            onClick = { send(node, "onChange", option.string("value"), false) }, text = { Text(option.text) })
+                        Tab(selected = index == selected, enabled = canSelect(option),
+                            onClick = { if (canSelect(option)) send(node, "onChange", option.string("value"), false) }, text = { Text(option.text) })
                     }
                 }
             } else if (node.string("presentation") == "sidebar") {
                 Column(modifier.widthIn(min = 100.dp, max = 180.dp)) {
                     options.forEachIndexed { index, option ->
-                        NavigationDrawerItem(label = { Text(option.text) }, selected = index == selected,
-                            onClick = { if (enabled && node.events.has("onChange")) send(node, "onChange", option.string("value"), false) })
+                        NavigationDrawerItem(label = {
+                            if (canSelect(option)) Text(option.text)
+                            else Text(option.text, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
+                        }, selected = index == selected,
+                            onClick = { if (canSelect(option)) send(node, "onChange", option.string("value"), false) })
                     }
                 }
             } else Box(modifier) {
-                TextButton(onClick = { expanded = true }, enabled = enabled) {
+                TextButton(onClick = { expanded = true }, enabled = selectable) {
                     Text(options.firstOrNull { it.string("value") == node.string("value") }?.text ?: node.string("value"))
                 }
                 DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-                    options.forEach { option -> DropdownMenuItem(text = { Text(option.text) }, onClick = {
-                        expanded = false; send(node, "onChange", option.string("value"), false)
+                    options.forEach { option -> DropdownMenuItem(text = { Text(option.text) }, enabled = canSelect(option), onClick = {
+                        expanded = false
+                        if (canSelect(option)) send(node, "onChange", option.string("value"), false)
                     }) }
                 }
             }

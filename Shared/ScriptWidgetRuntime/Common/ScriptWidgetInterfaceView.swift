@@ -1016,24 +1016,28 @@ private struct NativeInterfaceControl: View {
                 set: { model.send(node, node.events["onInput"] == nil ? "onChange" : "onInput", $0) }), in: low...high)
         case "select":
             let choices = node.children.filter { $0.tag == "option" }
-            let selection = Binding(get: { node.string("value") }, set: { model.send(node, "onChange", $0) })
+            let canSelect = node.events["onChange"] != nil
+            let selection = Binding(get: { node.string("value") }, set: { value in
+                guard canSelect, choices.contains(where: { $0.string("value") == value && $0.props["disabled"] as? Bool != true }) else { return }
+                model.send(node, "onChange", value)
+            })
             if node.string("presentation") == "tabs" {
                 Picker(node.string("accessibilityLabel"), selection: selection) {
-                    ForEach(choices) { option in Text(option.text).tag(option.string("value")) }
-                }.pickerStyle(.segmented)
+                    ForEach(choices) { option in Text(option.text).tag(option.string("value")).disabled(option.props["disabled"] as? Bool == true) }
+                }.pickerStyle(.segmented).disabled(!canSelect)
             } else if node.string("presentation") == "sidebar" {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(choices) { option in
-                        Button { model.send(node, "onChange", option.string("value")) } label: {
+                        Button { selection.wrappedValue = option.string("value") } label: {
                             Label(option.text, systemImage: option.string("value") == selection.wrappedValue ? "checkmark.circle.fill" : "circle")
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).disabled(!canSelect || option.props["disabled"] as? Bool == true)
                     }
                 }.frame(minWidth: 100, idealWidth: 160, maxWidth: 220)
             } else {
                 Picker(node.string("accessibilityLabel"), selection: selection) {
-                    ForEach(choices) { option in Text(option.text).tag(option.string("value")) }
-                }
+                    ForEach(choices) { option in Text(option.text).tag(option.string("value")).disabled(option.props["disabled"] as? Bool == true) }
+                }.disabled(!canSelect)
             }
         case "dialog", "sheet":
             Color.clear.frame(width: 0, height: 0)

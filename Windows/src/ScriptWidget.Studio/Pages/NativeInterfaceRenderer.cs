@@ -153,7 +153,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case ComboBox combo:
                 combo.SelectionChanged += (_, _) =>
                 {
-                    if (combo.SelectedItem is ComboBoxItem option && option.Tag is string value)
+                    if (combo.SelectedItem is ComboBoxItem { IsEnabled: true } option && option.Tag is string value &&
+                        record.Node.Children.Any(child => child.Tag == "option" && !child.Props.OptBoolean("disabled") && child.Props.OptString("value") == value))
                         Send(record, record.Node.Handler("onChange").Length > 0 ? "onChange" : "onInput", JsonValue.Create(value), true);
                 };
                 break;
@@ -262,12 +263,13 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                     if (record.Pending == 0) slider.Value = Number(props, "value", low, low, high);
                     break;
                 case ComboBox combo:
-                    var options = node.Children.Where(child => child.Tag == "option").Select(child => (Label: child.Text, Value: child.Props.OptString("value"))).ToArray();
-                    var same = combo.Items.Count == options.Length && options.Select((option, index) => combo.Items[index] is ComboBoxItem item && Equals(item.Content, option.Label) && Equals(item.Tag, option.Value)).All(x => x);
+                    var options = node.Children.Where(child => child.Tag == "option").Select(child => (Label: child.Text, Value: child.Props.OptString("value"), Enabled: !child.Props.OptBoolean("disabled"))).ToArray();
+                    combo.IsEnabled = enabled && (node.Handler("onChange").Length > 0 || node.Handler("onInput").Length > 0);
+                    var same = combo.Items.Count == options.Length && options.Select((option, index) => combo.Items[index] is ComboBoxItem item && Equals(item.Content, option.Label) && Equals(item.Tag, option.Value) && item.IsEnabled == option.Enabled).All(x => x);
                     if (!same)
                     {
                         combo.Items.Clear();
-                        foreach (var option in options) combo.Items.Add(new ComboBoxItem { Content = option.Label, Tag = option.Value });
+                        foreach (var option in options) combo.Items.Add(new ComboBoxItem { Content = option.Label, Tag = option.Value, IsEnabled = option.Enabled });
                     }
                     if (record.Pending == 0) combo.SelectedIndex = Array.FindIndex(options, option => option.Value == props.OptString("value"));
                     break;
