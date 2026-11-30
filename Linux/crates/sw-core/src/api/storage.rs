@@ -135,6 +135,12 @@ impl NativeModule for StorageModule {
     }
 
     fn call(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>) -> HostResult {
+        self.call_guarded(request, operation, payload, || true)
+    }
+}
+
+impl StorageModule {
+    pub fn call_guarded(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>, owner_is_current: impl FnOnce() -> bool) -> HostResult {
         let arguments = match payload {
             Some(payload) => parse_object(payload)?,
             None => Object::new(),
@@ -146,7 +152,7 @@ impl NativeModule for StorageModule {
         }
         let flag = |value: bool| Ok(Some(if value { "true" } else { "false" }.to_owned()));
         self.locked(&request.package_id, |file| {
-            if request.session.finished() { return Err("[storage:cancelled]".into()); }
+            if request.session.finished() || !owner_is_current() { return Err("[storage:cancelled]".into()); }
             match operation {
             "storage.get" => Ok(Some(match read(file).opt_object(&key) {
                 Some(entry) if valid_key(&key) => stringify_object(entry),
