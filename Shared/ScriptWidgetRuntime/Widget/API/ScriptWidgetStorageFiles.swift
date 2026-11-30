@@ -244,7 +244,7 @@ final class ScriptWidgetStorageFiles {
 
     /// For native coordinators already holding the owner's lock, or a migration
     /// registry lock while this owner remains inaccessible pending review.
-    func commitNamespace(ownerID: String, values: ScriptWidgetStorageFileMap) throws {
+    func commitNamespace(ownerID: String, values: ScriptWidgetStorageFileMap, isActive: () -> Bool = { true }) throws {
         try Self.uuid(ownerID)
         guard values.count <= ScriptWidgetStorageNamespaces.maximumNamespaceKeys else { throw ScriptWidgetStorageFileError.limitExceeded }
         var data = Self.recordMagic; data.append(contentsOf: ownerID.utf8); Self.append(values.count, bytes: 4, to: &data)
@@ -269,7 +269,7 @@ final class ScriptWidgetStorageFiles {
             data.append(name); data.append(raw)
         }
         guard data.count <= Self.maximumRecordFileBytes else { throw ScriptWidgetStorageFileError.limitExceeded }
-        try bucket("records") { try Self.write(data, directory: $0, name: ownerID + ".bin") }
+        try bucket("records") { try Self.write(data, directory: $0, name: ownerID + ".bin", isActive: isActive) }
     }
 
     func transaction(ownerID: String, _ operation: (inout ScriptWidgetStorageFileMap) throws -> Bool) throws -> Bool {
@@ -484,7 +484,7 @@ final class ScriptWidgetStorageFiles {
     }()
     #endif
 
-    private static func write(_ data: Data, directory: Int32, name: String) throws {
+    private static func write(_ data: Data, directory: Int32, name: String, isActive: () -> Bool = { true }) throws {
         try exact(directory, name)
         var existing = stat()
         if fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -506,7 +506,10 @@ final class ScriptWidgetStorageFiles {
                 offset += count
             }
         }
-        guard fsync(fd) == 0, renameat(directory, temporary, directory, name) == 0 else { throw ScriptWidgetStorageFileError.unavailable }
+        guard fsync(fd) == 0 else { throw ScriptWidgetStorageFileError.unavailable }
+        // Recheck the execution's live authority after durable staging,
+        // immediately before the atomic publication.
+        guard isActive(), renameat(directory, temporary, directory, name) == 0 else { throw ScriptWidgetStorageFileError.unavailable }
         _ = fsync(directory)
     }
 }
@@ -614,10 +617,14 @@ extension ScriptWidgetFileStorageBackend {
     /// identity lookups delegate to metadata without acquiring a second owner
     /// lock. No shared mutable transaction state is kept on the backend.
     func mutateValues(in namespace: String, operation: (any ScriptWidgetStorageBackend) throws -> Bool) throws -> Bool {
+        try mutateValuesGuarded(in: namespace, isActive: { true }, operation: operation)
+    }
+
+    func mutateValuesGuarded(in namespace: String, isActive: () -> Bool, operation: (any ScriptWidgetStorageBackend) throws -> Bool) throws -> Bool {
         let owner = try owner(namespace)
         let staged = Transaction(parent: self, namespace: namespace, map: try files.readNamespace(ownerID: owner))
         guard try operation(staged) else { return false }
-        try files.commitNamespace(ownerID: owner, values: staged.map)
+        try files.commitNamespace(ownerID: owner, values: staged.map, isActive: isActive)
         return true
     }
 
