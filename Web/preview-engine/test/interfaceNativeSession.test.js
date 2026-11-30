@@ -212,3 +212,26 @@ test("system and device snapshots preserve synchronous Widget getters without in
   await session.close();denied=false;try{g.$system.platform()}catch(e){denied=e.message.includes("closed")}
   if(!denied)throw Error("closed snapshot available");
 });
+
+test("native driver rejects detached startup RPC and cancels its late continuation",async()=>{
+  let release;const frames=[];
+  const evaluate=(code,globals)=>new (Object.getPrototypeOf(async function(){}).constructor)(...Object.keys(globals),code)(...Object.values(globals));
+  const driver=createNativeInterfaceDriver({evaluate,publish:j=>frames.push(JSON.parse(j)),methods:["http.request"],invoke:()=>new Promise(r=>release=r)});
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:'async function $main(){fetch("https://example.com").then(()=>{$render("late")},()=>{});$render("initial")}'};
+  const result=await new Promise(resolve=>driver.start(JSON.stringify(prepared),"{}",(ok,detail)=>resolve({ok,detail})));
+  if(result.ok||!result.detail.includes("detached_rpc"))throw Error("startup detached work accepted");
+  release?.('{"ok":true,"value":"late"}');await Promise.resolve();await Promise.resolve();
+  if(frames.length!==1)throw Error("late frame delivered");
+});
+test("native driver rejects detached action RPC instead of granting the next turn",async()=>{
+  let release;const frames=[];
+  const evaluate=(code,globals)=>new (Object.getPrototypeOf(async function(){}).constructor)(...Object.keys(globals),code)(...Object.values(globals));
+  const driver=createNativeInterfaceDriver({evaluate,publish:j=>frames.push(JSON.parse(j)),methods:["calendar.events"],invoke:()=>new Promise(r=>release=r)});
+  const prepared={ok:true,interface:{entry:"app.jsx"},code:'async function $main(){$render($element.createElement("button",{onClick:()=>{$calendar.events().then(()=>{$render("late")},()=>{})}},[]))}'};
+  if(!await new Promise(r=>driver.start(JSON.stringify(prepared),"{}",r)))throw Error("startup");
+  const event={revision:1,id:frames[0].tree.events.onClick,kind:"onClick"};
+  const result=await new Promise(resolve=>driver.dispatch(JSON.stringify(event),(ok,detail)=>resolve({ok,detail})));
+  if(result.ok||!result.detail.includes("detached_rpc"))throw Error("detached event accepted");
+  release?.('{"ok":true,"value":{}}');await Promise.resolve();
+  if(await new Promise(r=>driver.dispatch(JSON.stringify(event),r))||frames.length!==1)throw Error("closed driver accepted event");
+});

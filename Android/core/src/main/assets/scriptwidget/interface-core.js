@@ -546,6 +546,9 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
       if(generation!==epoch){session.close();session=null}
       handle.ready.then(()=>{
         if(generation!==epoch){finish(complete,false,"[interface:cancelled]");return}
+        if(!session?.isQuiescent()){
+          close();finish(complete,false,"[interface:detached_rpc]");return;
+        }
         phase="ready";finish(complete,true)
       },e=>{const current=generation===epoch;if(current)close();finish(complete,false,current?message(e):"[interface:cancelled]")});
     }catch(e){close();finish(complete,false,message(e))}
@@ -557,6 +560,9 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
       boundedUTF8Length(eventJSON,64*1024);
       const event=copyJSON(JSON.parse(eventJSON));
       session.dispatch(event).then(accepted=>{
+        if(generation===epoch&&phase==="ready"&&!session?.isQuiescent()){
+          close();finish(complete,false,"[interface:detached_rpc]");return;
+        }
         busy=false;finish(complete,generation===epoch&&phase==="ready"&&accepted===true);
       },e=>{busy=false;finish(complete,false,message(e));error(e)});
     }catch(e){busy=false;finish(complete,false,message(e))}
@@ -568,6 +574,9 @@ function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,met
     const epoch=generation;phase=during;busy=true;
     Promise.resolve().then(()=>{if(generation!==epoch)throw Error("[interface:cancelled]");return session[action]()}).then(()=>{
       if(generation!==epoch){finish(complete,false,"[interface:cancelled]");return}
+      if(!session?.isQuiescent()){
+        close();finish(complete,false,"[interface:detached_rpc]");return;
+      }
       busy=false;phase=to;finish(complete,true);
     },e=>{if(generation===epoch){close();onError(message(e))}finish(complete,false,message(e))});
   }

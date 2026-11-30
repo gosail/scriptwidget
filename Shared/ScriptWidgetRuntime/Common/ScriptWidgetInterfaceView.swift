@@ -335,14 +335,14 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         // window snapshot; don't substitute fake defaults.
         let hostInfo: [String: Any] = [
             "system": [
-                "appInfo": ScriptWidgetRuntimeSystem.appInfo() as Any,
+                "appInfo": ScriptWidgetRuntimeSystem.appInfo() ?? [:],
                 "locale": ScriptWidgetRuntimeSystem.locale(),
                 "preferredLanguages": ScriptWidgetRuntimeSystem.preferredLanguages(),
-                "timeZone": ScriptWidgetRuntimeSystem.timeZone() as Any,
+                "timeZone": ScriptWidgetRuntimeSystem.timeZone() ?? [:],
                 "is24HourClock": ScriptWidgetRuntimeSystem.is24HourClock(),
-                "calendarInfo": ScriptWidgetRuntimeSystem.calendarInfo() as Any,
+                "calendarInfo": ScriptWidgetRuntimeSystem.calendarInfo() ?? [:],
                 "systemUptime": ScriptWidgetRuntimeSystem.systemUptime(),
-                "memory": ScriptWidgetRuntimeSystem.memory() as Any,
+                "memory": ScriptWidgetRuntimeSystem.memory() ?? [:],
                 "thermalState": ScriptWidgetRuntimeSystem.thermalState(),
                 "lowPowerMode": ScriptWidgetRuntimeSystem.lowPowerMode(),
                 "platform": ScriptWidgetRuntimeSystem.platform(),
@@ -499,8 +499,9 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
             do { try validateOwner() }
             catch { fail(error.localizedDescription); complete(false); return }
             let token = budget(5)
-            let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, _ in
+            let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, error in
                 guard let self, self.finish(token), self.state.executionSession.isActive else { return }
+                if !ok && !error.isEmpty { self.fail(error) }
                 complete(ok)
             }
             guard let callback = JSValue(object: done, in: context) else { finish(token); complete(false); return }
