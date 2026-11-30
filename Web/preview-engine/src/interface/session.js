@@ -96,16 +96,25 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
   function dispatch(event) {
     // Accept queued events only for the same continuously mounted identity.
     // A removed/replaced target receives a new token and cannot be replayed.
-    if (closed || !active || pending >= 64 || !Number.isSafeInteger(event?.revision) || event.revision < 1 || event.revision > revision || typeof event.id !== "string") return Promise.resolve(false);
-    const generation=epoch, handler=handlers.get(event.id);
-    if(!handler || event.revision<handler.first || handler.kind!==event.kind)return Promise.resolve(false);
-    let value;try{value=copyJSON(event.value ?? null);boundedUTF8Length(JSON.stringify(value),64*1024)}catch{return Promise.resolve(false)}
+    if (closed || !active || pending >= 64) return Promise.resolve(false);
+    // Capture the full event before enqueue. A host must not be able to
+    // retarget an admitted event by mutating its object while it waits.
+    let captured;
+    try {
+      captured=copyJSON(event);
+      boundedUTF8Length(JSON.stringify(captured),64*1024);
+    } catch { return Promise.resolve(false); }
+    const {revision:eventRevision,id,kind,inputSequence,value=null}=captured??{};
+    if(!Number.isSafeInteger(eventRevision)||eventRevision<1||eventRevision>revision||typeof id!=="string")return Promise.resolve(false);
+    const generation=epoch, handler=handlers.get(id);
+    if(!handler || eventRevision<handler.first || handler.kind!==kind)return Promise.resolve(false);
+    const ack=Number.isSafeInteger(inputSequence)&&inputSequence>0?{id,sequence:inputSequence}:null;
     pending++;
     return enqueue(async () => {
       if(closed || !active || generation!==epoch)return false;
-      const current=handlers.get(event.id);
-      if(!current || event.revision<current.first || current.kind!==event.kind)return false;
-      inputAck=Number.isSafeInteger(event.inputSequence)&&event.inputSequence>0?{id:event.id,sequence:event.inputSequence}:null;
+      const current=handlers.get(id);
+      if(!current || eventRevision<current.first || current.kind!==kind)return false;
+      inputAck=ack;
       try {await current.fn(value);return !closed && active && generation===epoch;}
       catch(error){if(!closed && active && generation===epoch)onError(error);return false;}
       finally {inputAck=null}

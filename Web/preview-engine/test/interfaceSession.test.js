@@ -112,3 +112,25 @@ test("shared event value budget rejects oversized UTF-8 payloads",async()=>{
   if(!await s.dispatch({...event,value:"日本語"})||calls!==1)throw Error("valid event denied");
   await s.close();
 });
+
+test("queued dispatch snapshots token, revision, acknowledgement and payload",async()=>{
+  const frames=[],calls=[];let release;
+  const s=createInterfaceSession({publish:f=>frames.push(f),invoke:async()=>null});
+  const {$element,$render}=s.globals;
+  const draw=()=>$render([
+    $element.createElement("button",{key:"wait",onClick:()=>new Promise(r=>release=r)},[]),
+    $element.createElement("textfield",{key:"a",onInput:v=>{calls.push(["a",v]);draw()}},[]),
+    $element.createElement("textfield",{key:"b",onInput:v=>{calls.push(["b",v]);draw()}},[])
+  ]);
+  draw();const tree=frames[0].tree;
+  const blocked=s.dispatch({revision:1,id:tree[0].events.onClick,kind:"onClick"});
+  await Promise.resolve();
+  const event={revision:1,id:tree[1].events.onInput,kind:"onInput",inputSequence:4,value:{text:"original"}};
+  const queued=s.dispatch(event);
+  event.id=tree[2].events.onInput;event.revision=999;event.inputSequence=999;event.value.text="mutated";
+  release();if(!await blocked||!await queued)throw Error("admitted event lost");
+  if(calls.length!==1||calls[0][0]!=="a"||calls[0][1].text!=="original")throw Error("queued event was retargeted");
+  const ack=frames.at(-1).inputAck;
+  if(ack.id!==tree[1].events.onInput||ack.sequence!==4)throw Error("acknowledgement changed");
+  await s.close();
+});
