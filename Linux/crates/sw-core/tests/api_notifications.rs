@@ -361,3 +361,37 @@ fn a_script_reaches_the_module_through_the_bridge() {
     assert_eq!(run_as(OWNER, &widget_manifest("[]", "[]")), code(SystemServiceError::PermissionDenied));
     assert!(fixture.store.all().unwrap().is_empty());
 }
+
+#[test]
+fn native_interface_notification_reads_are_scoped_bounded_and_read_only() {
+    let fixture = Fixture::new();
+    fixture.module.schedule(&action(OTHER), Some(&options(json!({"key":"other","title":"Private","body":"Other owner","daily":{"hour":1,"minute":2}})))).unwrap();
+    let queries = Arc::new(AtomicU32::new(0));
+    let count = queries.clone();
+    let live = Arc::new(AtomicBool::new(true));
+    let alive = live.clone();
+    let context = reader(OWNER).with_probes(move || count.fetch_add(1, Ordering::SeqCst) < 2, || false, move || alive.load(Ordering::SeqCst));
+    assert_eq!(fixture.module.interface_read(&context, "notifications.status").unwrap(), json!({"authorization":"authorized"}));
+    assert_eq!(fixture.module.interface_read(&context, "notifications.pending").unwrap(), json!([]));
+    assert_eq!(fixture.module.interface_read(&context, "notifications.schedule").unwrap_err().0, "[interface:bridge_denied]");
+    assert_eq!(fixture.module.interface_read(&context, "notifications.pending").unwrap_err().0, code(SystemServiceError::QueryLimit));
+    live.store(false, Ordering::SeqCst);
+    assert_eq!(fixture.module.interface_read(&context, "notifications.status").unwrap_err().0, "[interface:cancelled]");
+    assert_eq!(fixture.store.all().unwrap().len(), 1);
+}
+
+#[test]
+fn native_interface_rechecks_notification_grant_after_platform_query() {
+    struct RevokingDesktop(Arc<SystemAccessGrants>);
+    impl NotificationPlatform for RevokingDesktop {
+        fn enabled(&self) -> bool {
+            assert!(self.0.set(OWNER, "notifications", false));
+            true
+        }
+        fn post(&self, _: &str, _: &str) -> bool { false }
+    }
+    let fixture = Fixture::new();
+    let module = NotificationsModule::new(Arc::new(RevokingDesktop(fixture.grants.clone())), fixture.store.clone(), fixture.grants.clone());
+    assert_eq!(module.interface_read(&reader(OWNER), "notifications.status").unwrap_err().0, code(SystemServiceError::PermissionDenied));
+    assert!(fixture.grants.granted(OTHER, "notifications").unwrap());
+}

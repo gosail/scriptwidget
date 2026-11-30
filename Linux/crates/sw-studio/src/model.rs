@@ -248,7 +248,7 @@ impl InstalledInterfaceRpc {
     // Only read operations are exposed. Scheduling/cancelling requires a
     // separately verified native action lease, not a script-supplied flag.
     fn start_notification_read(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
-        use sw_core::api::support::{CallContext, system_gate};
+        use sw_core::api::support::CallContext;
         if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
         let files = self.package.files();
         let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
@@ -267,18 +267,9 @@ impl InstalledInterfaceRpc {
         );
         let system = self.studio.runtime.system();
         let module = sw_core::api::notifications::NotificationsModule::new(system.notification_platform.clone(), system.notifications.clone(), system.grants.clone());
-        let grants = system.grants.clone();
-        let status = method == "notifications.status";
+        let method = method.to_owned();
         sw_core::api::support::run_detached(move || {
-            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
-            let result = if status { module.status(&context) } else { module.pending(&context) };
-            // Recheck the grant even for status, which queries the desktop
-            // service and can outlive a permission change.
-            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
-            if let Err(error) = system_gate::validate_granted(&context, "notifications", false, Some(&grants)) {
-                done(Err(error.0)); return;
-            }
-            done(result.map_err(|error| error.0));
+            done(module.interface_read(&context, &method).map_err(|error| error.0));
         });
     }
 

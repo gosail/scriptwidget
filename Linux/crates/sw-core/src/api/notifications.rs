@@ -332,6 +332,22 @@ impl NotificationsModule {
         Ok(Value::Array(rows))
     }
 
+    /// Interface reads have a live owner/session probe and no mutation lease.
+    /// Check both liveness and the current native grant before delivering data,
+    /// even if the platform query finished after the grant was revoked.
+    pub fn interface_read(&self, context: &CallContext, method: &str) -> Result<Value, SystemReject> {
+        let cancelled = || SystemReject("[interface:cancelled]".into());
+        if !context.is_active() { return Err(cancelled()); }
+        let result = match method {
+            "notifications.status" => self.status(context),
+            "notifications.pending" => self.pending(context),
+            _ => return Err(SystemReject("[interface:bridge_denied]".into())),
+        };
+        if !context.is_active() { return Err(cancelled()); }
+        self.validate(context, false)?;
+        result
+    }
+
     /// After the system gate (an action, the native grant, the query budget):
     /// strict options, a notification service (`permission_denied`), capacity
     /// (`limit_exceeded`). The same key replaces the installation's slot.
