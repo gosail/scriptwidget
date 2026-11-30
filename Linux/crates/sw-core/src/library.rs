@@ -190,6 +190,12 @@ impl Library {
         Ok(())
     }
 
+    pub fn configure_interface(&self, name: &str, owner: &str, expected: &str, enabled: bool) -> Result<(), PackageError> {
+        self.store.configure_interface(name, expected, enabled, |directory| installation(directory) == owner)?;
+        self.clear_build(name);
+        Ok(())
+    }
+
     /// Removes one file of an installed package; a file that is already gone is not an error.
     pub fn delete_file(&self, name: &str, path: &str) -> Result<(), PackageError> {
         self.store.delete_file(name, path)?;

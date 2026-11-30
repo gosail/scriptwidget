@@ -609,24 +609,8 @@ impl Studio {
         if package.installation != installation { return Err(StudioError("Installation changed.".into())); }
         let files = package.files();
         let raw = files.read_text("widget.json").ok_or_else(|| StudioError("A valid widget.json is required.".into()))?;
-        let mut manifest: serde_json::Value = serde_json::from_str(&raw).map_err(|error| StudioError(error.to_string()))?;
-        let object = manifest.as_object_mut().ok_or_else(|| StudioError("Invalid manifest.".into()))?;
         let enable = !package.has_interface();
-        if enable {
-            let aliases: Vec<_> = files.paths().into_iter().filter(|path| path.eq_ignore_ascii_case("app.jsx")).collect();
-            if aliases.len() > 1 || aliases.iter().any(|path| path != "app.jsx") {
-                return Err(StudioError("Resolve ambiguous app.jsx filenames first.".into()));
-            }
-            if object.contains_key("interface") { return Err(StudioError("Repair the existing interface configuration first.".into())); }
-            if aliases.is_empty() { self.library.write_file(name, "app.jsx", b"$render(<vstack><text>Interface</text></vstack>);")?; }
-            object.insert("interface".into(), serde_json::json!({"entry":"app.jsx"}));
-        } else { object.remove("interface"); }
-        let latest = self.installed(name)?;
-        if latest.installation != installation || latest.files().read_text("widget.json").as_deref() != Some(raw.as_str()) {
-            return Err(StudioError("Manifest changed; reopen the editor.".into()));
-        }
-        let encoded = serde_json::to_vec_pretty(&manifest).map_err(|error| StudioError(error.to_string()))?;
-        self.library.write_file(name, "widget.json", &encoded)?;
+        self.library.configure_interface(name, installation, &raw, enable)?;
         Ok(enable)
     }
 

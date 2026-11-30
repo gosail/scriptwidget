@@ -292,6 +292,42 @@ impl PackageStore {
         file_writer::write(&directory, relative_path, bytes)
     }
 
+    /// Manifest is the activation commit point. A newly created starter is
+    /// durable before publishing the manifest. If publication fails, the
+    /// inactive starter is intentionally retained for retry, never deleted.
+    /// Serializes with this store's ordinary writes; external editors are
+    /// detected by checking the manifest again immediately before commit.
+    pub fn configure_interface(&self, name: &str, expected: &str, enabled: bool, verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
+        let _guard = self.lock();
+        let directory = self.existing(name)?;
+        let files = DiskPackageFiles::new(&directory);
+        let conflict = || PackageError::new(codes::STORAGE_UNAVAILABLE, "Installation or manifest changed; reopen the editor.");
+        if !verify_owner(&directory) || files.read_text("widget.json").as_deref() != Some(expected) { return Err(conflict()); }
+        let mut manifest = manifests::parse(Some(expected)).ok_or_else(|| PackageError::new(codes::INVALID_MANIFEST, "A valid widget.json is required."))?;
+        let entry = manifests::string_value(&manifest, "entry").ok_or_else(|| PackageError::new(codes::INVALID_ENTRY, "Missing widget entry."))?;
+        if entry.eq_ignore_ascii_case("app.jsx") || !files.exists(&entry) { return Err(PackageError::new(codes::INVALID_ENTRY, "Widget entry must remain independent of app.jsx.")); }
+        if let Some(config) = manifest.get("interface") {
+            let valid = config.as_object().is_some_and(|obj| obj.get("entry").and_then(Value::as_str) == Some("app.jsx") &&
+                obj.keys().all(|key| key == "entry" || key == "presentation") &&
+                obj.get("presentation").is_none_or(|v| matches!(v.as_str(), Some("auto" | "fullscreen" | "window"))));
+            if !valid { return Err(PackageError::new(codes::INVALID_MANIFEST, "Repair the existing interface configuration first.")); }
+        }
+        if enabled {
+            let names = safe_files::names(&directory).ok_or_else(conflict)?;
+            let aliases: Vec<_> = names.names.iter().filter(|file| file.eq_ignore_ascii_case("app.jsx")).collect();
+            if aliases.iter().any(|file| file.as_str() != "app.jsx") || aliases.len() > 1 { return Err(PackageError::new(codes::UNSAFE_FILE, "Ambiguous app.jsx filename.")); }
+            if aliases.is_empty() {
+                if files.list()?.len() >= self.limits.maximum_file_count { return Err(PackageError::new(codes::TOO_MANY_ENTRIES, "Package contains too many entries.")); }
+                file_writer::create_new(&directory, "app.jsx", b"$render(<vstack><text>Interface</text></vstack>);")?;
+            }
+            if files.read_text("app.jsx").is_none() { return Err(PackageError::new(codes::UNSAFE_FILE, "Existing app.jsx cannot be read.")); }
+            manifest.entry("interface".to_owned()).or_insert_with(|| serde_json::json!({"entry":"app.jsx"}));
+        } else { manifest.remove("interface"); }
+        let encoded = manifests::encode(&manifest);
+        if !verify_owner(&directory) || files.read_text("widget.json").as_deref() != Some(expected) { return Err(conflict()); }
+        file_writer::write(&directory, "widget.json", &encoded)
+    }
+
     /// Removes one file of an installed package, under the path and link
     /// rules of the package file writer. A file that is already gone is not an error.
     pub fn delete_file(&self, name: &str, relative_path: &str) -> Result<(), PackageError> {

@@ -599,3 +599,34 @@ fn read_file_reports_missing_and_unsafe_paths() {
     assert_code("invalid_path", store.read_file("Widget", "a\\b"));
     assert_code("package_not_found", store.read_file("Missing", "main.jsx"));
 }
+
+#[test]
+fn interface_commit_preserves_source_and_recovers_after_manifest_conflict() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let raw = fixture.read_text("Test", "widget.json");
+    let checks = std::cell::Cell::new(0);
+    // Revoke after the starter has become durable but before activation.
+    assert!(fixture.store.configure_interface("Test", &raw, true, |_| { checks.set(checks.get()+1); checks.get()==1 }).is_err());
+    assert_eq!(fixture.read_text("Test", "widget.json"), raw);
+    assert!(fixture.read_text("Test", "app.jsx").contains("Interface"));
+    fixture.store.write_file("Test","app.jsx",b"custom source").unwrap();
+    fixture.store.configure_interface("Test", &raw, true, |_| true).unwrap();
+    assert_eq!(fixture.read_text("Test", "app.jsx"), "custom source");
+    let enabled = fixture.read_text("Test","widget.json");
+    assert!(enabled.contains("interface"));
+    assert!(fixture.store.configure_interface("Test", &raw, false, |_| true).is_err());
+    fixture.store.configure_interface("Test", &enabled, false, |_| true).unwrap();
+    assert!(!fixture.read_text("Test","widget.json").contains("interface"));
+    assert_eq!(fixture.read_text("Test","app.jsx"), "custom source");
+}
+#[test]
+fn interface_refuses_case_alias_or_link_without_enabling() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let raw = fixture.read_text("Test","widget.json");
+    fixture.store.write_file("Test","APP.JSX",b"custom").unwrap();
+    assert!(fixture.store.configure_interface("Test",&raw,true, |_| true).is_err());
+    assert_eq!(fixture.read_text("Test","widget.json"), raw);
+    assert_eq!(fixture.read_text("Test","APP.JSX"), "custom");
+}
