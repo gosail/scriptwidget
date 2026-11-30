@@ -9,7 +9,7 @@ pub const INTERFACE_STORAGE_METHODS: &[&str] = &[
     "storage.compareAndSetString", "storage.compareAndSetJSON", "storage.remove", "storage.keys", "storage.clear",
 ];
 
-pub fn invoke_interface_storage(storage: &StorageModule, request: &ExecutionRequest<'_>, method: &str, arguments: Value, owner_is_current: impl FnOnce() -> bool) -> Result<Value, String> {
+pub fn invoke_interface_storage(storage: &StorageModule, request: &ExecutionRequest<'_>, method: &str, arguments: Value, owner_is_current: impl Fn() -> bool) -> Result<Value, String> {
     let invalid = || "[interface:invalid_arguments]".to_owned();
     let args = arguments.as_array().ok_or_else(invalid)?;
     let name = method.strip_prefix("storage.").ok_or_else(invalid)?;

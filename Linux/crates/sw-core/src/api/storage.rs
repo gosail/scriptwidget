@@ -108,10 +108,17 @@ impl StorageModule {
     }
 
     fn write(&self, file: &Path, store: &Object) -> bool {
+        self.write_guarded(file, store, || true).unwrap_or(false)
+    }
+
+    // Revalidate after the temporary file is durable, while the cross-process
+    // transaction lock is still held, immediately before publishing it.
+    fn write_guarded(&self, file: &Path, store: &Object, owner_is_current: impl FnOnce() -> bool) -> Result<bool, String> {
         let text = stringify_object(store);
         if text.len() > MAXIMUM_TOTAL_BYTES {
-            return false;
+            return Ok(false);
         }
+        let mut revoked = false;
         let temporary = file.with_extension("json.tmp");
         let written = (|| -> std::io::Result<()> {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.directory)?;
@@ -120,12 +127,17 @@ impl StorageModule {
             let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
             output.write_all(text.as_bytes())?;
             output.sync_all()?;
+            if !owner_is_current() {
+                revoked = true;
+                return Err(std::io::Error::other("Storage owner revoked"));
+            }
             std::fs::rename(&temporary, file)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        written.is_ok()
+        if revoked { return Err("[storage:cancelled]".into()); }
+        Ok(written.is_ok())
     }
 }
 
@@ -140,7 +152,7 @@ impl NativeModule for StorageModule {
 }
 
 impl StorageModule {
-    pub fn call_guarded(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>, owner_is_current: impl FnOnce() -> bool) -> HostResult {
+    pub fn call_guarded(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>, owner_is_current: impl Fn() -> bool) -> HostResult {
         let arguments = match payload {
             Some(payload) => parse_object(payload)?,
             None => Object::new(),
@@ -152,7 +164,8 @@ impl StorageModule {
         }
         let flag = |value: bool| Ok(Some(if value { "true" } else { "false" }.to_owned()));
         self.locked(&request.package_id, |file| {
-            if request.session.finished() || !owner_is_current() { return Err("[storage:cancelled]".into()); }
+            let current = || !request.session.finished() && owner_is_current();
+            if !current() { return Err("[storage:cancelled]".into()); }
             match operation {
             "storage.get" => Ok(Some(match read(file).opt_object(&key) {
                 Some(entry) if valid_key(&key) => stringify_object(entry),
@@ -174,7 +187,7 @@ impl StorageModule {
                     return flag(false);
                 }
                 store.insert(key.clone(), json!({ "t": kind, "v": value }));
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
             "storage.cas" => {
                 let value = arguments.opt_string("v");
@@ -193,7 +206,7 @@ impl StorageModule {
                     return flag(false);
                 }
                 store.insert(key.clone(), json!({ "t": kind, "v": value }));
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
             "storage.remove" => {
                 if !valid_key(&key) {
@@ -201,12 +214,15 @@ impl StorageModule {
                 }
                 let mut store = read(file);
                 store.shift_remove(&key);
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
-            "storage.clear" => flag(match std::fs::remove_file(file) {
-                Ok(()) => true,
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            }),
+            "storage.clear" => {
+                if !current() { return Err("[storage:cancelled]".into()); }
+                flag(match std::fs::remove_file(file) {
+                    Ok(()) => true,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                })
+            },
             _ => Err(format!("Unsupported operation {operation}")),
             }
         }).map_err(|_| "[storage:busy]".to_owned())?
@@ -280,6 +296,15 @@ mod storage_lock_tests {
         let data = r#"{"key":"count","t":"s","expected":"1","v":"2"}"#;
         assert!(storage.call_guarded(&request, "storage.cas", Some(data), || false).is_err());
         assert_eq!(storage.get_string("a", "count"), "1");
+        // The first check passes, but authority is revoked before publication.
+        let checks = std::cell::Cell::new(0);
+        let revoked = storage.call_guarded(&request, "storage.cas", Some(data), || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert_eq!(revoked.unwrap_err(), "[storage:cancelled]");
+        assert_eq!(storage.get_string("a", "count"), "1");
+        assert!(!storage.file_for("a").with_extension("json.tmp").exists());
         assert_eq!(storage.call_guarded(&request, "storage.cas", Some(data), || true).unwrap().as_deref(), Some("true"));
         assert_eq!(storage.get_string("a", "count"), "2");
         assert_eq!(storage.get_string("b", "count"), "");

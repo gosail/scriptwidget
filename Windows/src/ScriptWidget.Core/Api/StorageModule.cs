@@ -69,7 +69,11 @@ public sealed class StorageModule(string directory) : INativeModule
         var file = FileFor(request.PackageID);
         using var lease = TryLock(file);
         if (lease is null) throw new IOException("[storage:busy]");
-        if (request.Session.Finished || ownerIsCurrent?.Invoke() == false) throw new InvalidOperationException("[storage:cancelled]");
+        void ValidateOwner()
+        {
+            if (request.Session.Finished || ownerIsCurrent?.Invoke() == false) throw new InvalidOperationException("[storage:cancelled]");
+        }
+        ValidateOwner();
         {
             switch (operation)
             {
@@ -85,7 +89,7 @@ public sealed class StorageModule(string directory) : INativeModule
                     var store = Read(file);
                     if (!store.Has(key) && store.Count >= MaximumKeys) return "false";
                     store[key] = new JsonObject { ["t"] = type, ["v"] = value };
-                    return Write(file, store) ? "true" : "false";
+                    return Write(file, store, ValidateOwner) ? "true" : "false";
                 }
                 case "storage.cas":
                 {
@@ -100,16 +104,17 @@ public sealed class StorageModule(string directory) : INativeModule
                     if (!matches) return "false";
                     if (current is null && store.Count >= MaximumKeys) return "false";
                     store[key] = new JsonObject { ["t"] = type, ["v"] = value };
-                    return Write(file, store) ? "true" : "false";
+                    return Write(file, store, ValidateOwner) ? "true" : "false";
                 }
                 case "storage.remove":
                 {
                     if (!ValidKey(key)) return "false";
                     var store = Read(file);
                     store.Remove(key);
-                    return Write(file, store) ? "true" : "false";
+                    return Write(file, store, ValidateOwner) ? "true" : "false";
                 }
                 case "storage.clear":
+                    ValidateOwner();
                     try { File.Delete(file); } catch (IOException) { return "false"; } catch (UnauthorizedAccessException) { return "false"; }
                     return "true";
                 default: throw new ArgumentException($"Unsupported operation {operation}");
@@ -179,7 +184,7 @@ public sealed class StorageModule(string directory) : INativeModule
         catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException) { return new JsonObject(); }
     }
 
-    private bool Write(string file, JsonObject store)
+    private bool Write(string file, JsonObject store, Action? validateOwner = null)
     {
         var text = Json.Stringify(store);
         if (Encoding.UTF8.GetByteCount(text) > MaximumTotalBytes) return false;
@@ -187,14 +192,22 @@ public sealed class StorageModule(string directory) : INativeModule
         try
         {
             Directory.CreateDirectory(directory);
-            File.WriteAllText(temporary, text, new UTF8Encoding(false));
+            using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                output.Write(Encoding.UTF8.GetBytes(text));
+                output.Flush(flushToDisk: true);
+            }
+            validateOwner?.Invoke();
             File.Move(temporary, file, overwrite: true);
             return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             return false;
+        }
+        finally
+        {
+            try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
 }

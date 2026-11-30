@@ -38,8 +38,7 @@ class StorageModule(private val directory: File) : NativeModule {
                     val store = read(file)
                     if (!store.has(key) && store.length() >= MAXIMUM_KEYS) return "false"
                     store.put(key, JSONObject().put("t", type).put("v", value))
-                    validateOwner()
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
                 "storage.cas" -> {
                     val value = arguments.optString("v")
@@ -54,15 +53,13 @@ class StorageModule(private val directory: File) : NativeModule {
                     if (!matches) return "false"
                     if (current == null && store.length() >= MAXIMUM_KEYS) return "false"
                     store.put(key, JSONObject().put("t", type).put("v", value))
-                    validateOwner()
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
                 "storage.remove" -> {
                     if (!validKey(key)) return "false"
                     val store = read(file)
                     store.remove(key)
-                    validateOwner()
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
                 "storage.clear" -> { validateOwner(); (!file.exists() || file.delete()).toString() }
                 else -> throw IllegalArgumentException("Unsupported operation $operation")
@@ -107,15 +104,26 @@ class StorageModule(private val directory: File) : NativeModule {
 
     private fun read(file: File): JSONObject = if (!file.isFile || file.length() > MAXIMUM_TOTAL_BYTES) JSONObject() else runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
 
-    private fun write(file: File, store: JSONObject): Boolean {
+    private fun write(file: File, store: JSONObject, validateOwner: (() -> Unit)? = null): Boolean {
         val text = store.toString()
         if (text.toByteArray().size > MAXIMUM_TOTAL_BYTES) return false
         directory.mkdirs()
         val temporary = File(directory, file.name + ".tmp")
-        return runCatching {
-            temporary.writeText(text)
-            if (!temporary.renameTo(file)) { temporary.delete(); false } else true
-        }.getOrDefault(false)
+        try {
+            val ready = runCatching {
+                temporary.outputStream().use { output ->
+                    output.write(text.toByteArray(Charsets.UTF_8))
+                    output.fd.sync()
+                }
+            }.isSuccess
+            if (!ready) return false
+            // Keep the identity check outside runCatching so revocation is
+            // not misreported as an ordinary storage failure.
+            validateOwner?.invoke()
+            return temporary.renameTo(file)
+        } finally {
+            temporary.delete()
+        }
     }
 
     companion object {
