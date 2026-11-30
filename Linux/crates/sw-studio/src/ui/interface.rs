@@ -134,7 +134,7 @@ impl NativeInterfaceView {
                 let ack = if frame.ack_id.as_deref() == Some(field.handler.as_str()) { frame.ack_sequence } else { 0 };
                 if field.pending > 0 && (ack >= field.pending || self.completed >= field.pending) { field.pending = 0; }
                 let focused = field.state.read(cx).focus_handle(cx).is_focused(window);
-                if field.pending == 0 && !focused && field.state.read(cx).value().as_ref() != value.as_str() {
+                if field.pending == 0 && !focused && field.state.read(cx).value().to_string() != value {
                     field.state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
                 }
             } else {
@@ -144,7 +144,7 @@ impl NativeInterfaceView {
                     if this.updating || !matches!(event, InputEvent::Change) { return; }
                     let text = field.read(cx).value().to_string();
                     // Never let a delayed event from a removed entity address a replacement.
-                    if this.fields.get(&identity).is_none_or(|current| current.state != field) { return; }
+                    if this.fields.get(&identity).is_none_or(|current| current.state.entity_id() != field.entity_id()) { return; }
                     let Some(node) = this.node(&identity).cloned() else { return; };
                     let kind = if node.handler("onInput").is_some() { "onInput" } else { "onChange" };
                     let sequence = this.send(&identity, kind, json!(text), true, window, cx);
