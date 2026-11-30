@@ -127,7 +127,7 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
             "remove", "keys", "clear" -> method
             else -> error("[interface:bridge_denied]")
         }
-        val answer = AppServices.runtime.storage.call(request, "storage.$operation", payload.toString()) ?: "null"
+        val answer = AppServices.runtime.storage.callGuarded(request, "storage.$operation", payload.toString()) { source.isCurrent() } ?: "null"
         val decoded = JSONTokener(answer).nextValue()
         return if (operation == "get") {
             val stored = (decoded as? JSONObject)?.takeIf { it.optString("t") == type }?.optString("v")
