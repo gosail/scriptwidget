@@ -3,7 +3,7 @@
 // All cross-engine payloads are JSON strings; callbacks and JS handles remain
 // within the engine. This adapter never uses DOM or browser services.
 import { beginInterface } from "./launch.js";
-import { copyJSON } from "./payload.js";
+import { copyJSON, boundedUTF8Length } from "./payload.js";
 
 export function createNativeInterfaceDriver({evaluate,evaluateImport,publish,invoke,methods=[],onError=()=>{}}) {
   if([evaluate,publish,invoke,onError].some(fn=>typeof fn!=="function"))throw TypeError("Missing native interface adapter");
@@ -21,12 +21,16 @@ export function createNativeInterfaceDriver({evaluate,evaluateImport,publish,inv
     if(phase!=="idle"){finish(complete,false,"[interface:already_started]");return}
     phase="starting";const epoch=++generation;
     try{
+      boundedUTF8Length(preparedJSON,32*1024*1024);
+      boundedUTF8Length(routeJSON,8192);
       const prepared=JSON.parse(preparedJSON),route=JSON.parse(routeJSON);
       const handle=beginInterface({prepared,route,evaluate,evaluateImport,methods:granted,
-        publish:frame=>{if(generation===epoch&&(phase==="starting"||phase==="ready"))publish(JSON.stringify(frame))},
+        publish:frame=>{if(generation===epoch&&["starting","ready","resuming"].includes(phase))publish(JSON.stringify(frame))},
         invoke:async(method,args)=>{
-          if(generation!==epoch||!["starting","ready"].includes(phase))throw Error("[interface:cancelled]");
-          const result=JSON.parse(await invoke(method,JSON.stringify(copyJSON(args))));
+          if(generation!==epoch||!["starting","ready","resuming"].includes(phase))throw Error("[interface:cancelled]");
+          const response=await invoke(method,JSON.stringify(copyJSON(args)));
+          boundedUTF8Length(response,512*1024);
+          const result=JSON.parse(response);
           if(result?.ok!==true)throw Error(message(result?.error??"[interface:bridge_denied]"));
           return copyJSON(result.value??null);
         },onError:error});
@@ -43,13 +47,24 @@ export function createNativeInterfaceDriver({evaluate,evaluateImport,publish,inv
     if(phase!=="ready"||busy||!session){finish(complete,false);return}
     const epoch=generation;busy=true;
     try{
+      boundedUTF8Length(eventJSON,64*1024);
       const event=copyJSON(JSON.parse(eventJSON));
       session.dispatch(event).then(accepted=>{
         busy=false;finish(complete,generation===epoch&&phase==="ready"&&accepted===true);
       },e=>{busy=false;finish(complete,false,message(e));error(e)});
     }catch(e){busy=false;finish(complete,false,message(e))}
   }
-  // Native hosts may close and rebuild instead of pausing while an operation
-  // is in flight. No stale native events are allowed to cross that boundary.
-  return Object.freeze({start,dispatch,close});
+  // Only an idle session can be retained safely. Hosts must terminate an
+  // in-flight realm instead of granting a new turn to stale continuations.
+  function transition(from,during,to,action,complete){
+    if(phase!==from||busy||!session||!session.isQuiescent()){finish(complete,false,"[interface:busy]");return}
+    const epoch=generation;phase=during;busy=true;
+    Promise.resolve().then(()=>{if(generation!==epoch)throw Error("[interface:cancelled]");return session[action]()}).then(()=>{
+      if(generation!==epoch){finish(complete,false,"[interface:cancelled]");return}
+      busy=false;phase=to;finish(complete,true);
+    },e=>{if(generation===epoch){close();onError(message(e))}finish(complete,false,message(e))});
+  }
+  function pause(complete){transition("ready","pausing","paused","pause",complete)}
+  function resume(complete){transition("paused","resuming","ready","resume",complete)}
+  return Object.freeze({start,dispatch,pause,resume,close});
 }
