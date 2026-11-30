@@ -412,7 +412,39 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
   });
   const storageNames=["getString","setString","getJSON","setJSON","compareAndSetString","compareAndSetJSON","remove","keys","clear"];
   const $storage=Object.freeze(Object.fromEntries(storageNames.map(name=>[name,(...args)=>session.globals.$ui.request("storage."+name,args)])));
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  // Match Widget fetch's text/base64 and metadata result shapes. The host
+  // still owns every network permission, redirect and transport decision.
+  const httpRequest=async(method,url,params,metadata=false)=>{
+    if(typeof url!=="string"||!url||url.length>8192)throw Error("[interface:invalid_arguments]");
+    const options=copyJSON(params??{});
+    if(!options||typeof options!=="object"||Array.isArray(options))throw Error("[interface:invalid_arguments]");
+    const job={url,method,metadata,base64:options.responseType==="base64"};
+    if(options.headers!==undefined){
+      if(!options.headers||typeof options.headers!=="object"||Array.isArray(options.headers)||Object.keys(options.headers).length>64||
+        Object.entries(options.headers).some(([name,value])=>!name||name.length>128||typeof value!=="string"||value.length>8192))throw Error("[interface:invalid_arguments]");
+      job.headers=options.headers;
+    }
+    if(options.timeout!==undefined){
+      if(typeof options.timeout!=="number"||!Number.isFinite(options.timeout)||options.timeout<=0)throw Error("[interface:invalid_arguments]");
+      job.timeout=options.timeout;
+    }
+    if(options.body!==undefined){
+      if(typeof options.body==="string")job.body=options.body;
+      else{job.body=JSON.stringify(options.body);job.jsonBody=true}
+    }
+    return session.globals.$ui.request("http.request",job);
+  };
+  const $http=Object.freeze({
+    isAvailable:()=>session.globals.$ui.isAvailable("http.request"),
+    get:(url,params)=>httpRequest("GET",url,params),
+    getResponse:(url,params)=>httpRequest("GET",url,params,true),
+    post:(url,params)=>httpRequest("POST",url,params),
+    put:(url,params)=>httpRequest("PUT",url,params),
+    patch:(url,params)=>httpRequest("PATCH",url,params),
+    delete:(url,params)=>httpRequest("DELETE",url,params)
+  });
+  const fetch=$http.get;
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");

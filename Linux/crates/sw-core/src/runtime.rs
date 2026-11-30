@@ -184,6 +184,9 @@ impl WidgetRuntime {
         &self.timeline
     }
 
+    /// The existing bounded network service, also used by native interfaces.
+    pub fn fetch_module(&self) -> &FetchModule { &self.fetch }
+
     pub fn storage(&self) -> &StorageModule {
         &self.storage
     }

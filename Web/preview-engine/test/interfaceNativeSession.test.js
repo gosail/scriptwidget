@@ -154,3 +154,27 @@ test("file directory API exposes only captured public resources and follows life
     let denied=false;try{operation()}catch(e){denied=e.message.includes("closed")}if(!denied)throw Error("post-close file access");
   }
 });
+
+test("interface HTTP wrappers use only granted native RPC and preserve Widget response shapes",async()=>{
+  let g;const calls=[];
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},methods:["http.request"],invoke:async(m,job)=>{calls.push([m,job]);return job.metadata?{status:200,body:"ok",headers:{"content-type":"text/plain"}}:"ok"}});
+  await ready;
+  if(!g.$http.isAvailable()||await g.fetch("https://example.com")!=="ok"||await g.$fetch("https://example.com")!=="ok")throw Error("fetch contract");
+  const response=await g.$http.getResponse("https://example.com",{responseType:"base64",timeout:2});
+  if(response.status!==200||response.body!=="ok"||calls[2][1].base64!==true)throw Error("metadata contract");
+  await g.$http.post("https://example.com",{body:{n:1},headers:{"X-Test":"a"}});
+  if(calls[3][0]!=="http.request"||calls[3][1].method!=="POST"||calls[3][1].body!=='{"n":1}'||!calls[3][1].jsonBody)throw Error("post contract");
+  let denied=false;try{await g.$http.get("https://example.com",{headers:{bad:1}})}catch{denied=true}
+  if(!denied||calls.length!==4)throw Error("invalid headers forwarded");
+  await session.pause();if(g.$http.isAvailable())throw Error("paused grant");
+  denied=false;try{await g.fetch("https://example.com")}catch{denied=true}
+  if(!denied||calls.length!==4)throw Error("paused network access");
+  await session.close();
+});
+test("no network capability means no HTTP host call",async()=>{
+  let g,called=0;
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},invoke:async()=>{called++}});
+  await ready;let denied=false;try{await g.fetch("https://example.com")}catch{denied=true}
+  if(g.$http.isAvailable()||!denied||called)throw Error("ungranted HTTP");
+  await session.close();
+});

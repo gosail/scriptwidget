@@ -189,14 +189,24 @@ struct InstalledInterfaceRpc {
     prepared: sw_core::PreparedPackage,
     owner: Arc<dyn Fn() -> bool + Send + Sync>,
     close_requested: Arc<AtomicBool>,
+    network_requests: std::sync::atomic::AtomicU32,
 }
 impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
     fn methods(&self) -> Vec<String> {
-        sw_core::interface_storage::INTERFACE_STORAGE_METHODS.iter().copied()
-            .chain(["ui.close", "ui.reloadWidget"]).map(str::to_owned).collect()
+        let mut methods: Vec<String> = sw_core::interface_storage::INTERFACE_STORAGE_METHODS.iter().copied()
+            .chain(["ui.close", "ui.reloadWidget"]).map(str::to_owned).collect();
+        if self.prepared.manifest.as_ref().and_then(|manifest| manifest.opt_array("permissions"))
+            .is_some_and(|permissions| permissions.iter().any(|value| value.as_str() == Some("network"))) {
+            methods.push("http.request".into());
+        }
+        methods
     }
     fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
+        if method == "http.request" {
+            self.start_http(args, cancelled, done);
+            return;
+        }
         let result = if method == "ui.close" && args.is_null() {
             self.close_requested.store(true, Ordering::Release);
             Ok(serde_json::Value::Bool(true))
@@ -218,6 +228,50 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         } else { Err("[interface:bridge_denied]".into()) };
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); }
         else { done(result); }
+    }
+}
+
+impl InstalledInterfaceRpc {
+    fn start_http(&self, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        let Some(job) = args.as_object() else { done(Err("[interface:invalid_arguments]".into())); return; };
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        if !sw_core::api::policy::has_permission(&request, "network") ||
+            self.network_requests.fetch_add(1, Ordering::AcqRel) >= sw_core::api::fetch::MAXIMUM_REQUESTS {
+            done(Err("[interface:bridge_denied]".into())); return;
+        }
+        let session = request.session.clone();
+        let (completion, answers) = sw_core::executor::Completion::detached(session.clone());
+        // Reuse Widget's native fetch module, including declared domains,
+        // vetted addresses, redirect checks and bounded worker pool.
+        sw_core::NativeModule::start(self.studio.runtime.fetch_module(), &request, "http.request", Some(job), completion);
+        let owner = self.owner.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let result = loop {
+                if cancelled.load(Ordering::Acquire) || !owner() {
+                    break Err("[interface:cancelled]".into());
+                }
+                if std::time::Instant::now() >= deadline {
+                    break Err("[interface:bridge_timeout]".into());
+                }
+                match answers.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok((_, ok, value)) => {
+                        if cancelled.load(Ordering::Acquire) || !owner() {
+                            break Err("[interface:cancelled]".into());
+                        }
+                        if !ok { break Err("[interface:http_failed]".into()); }
+                        break serde_json::from_str(value.as_deref().unwrap_or("null"))
+                            .map_err(|_| "[interface:invalid_response]".to_owned());
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break Err("[interface:http_failed]".into()),
+                }
+            };
+            session.finish();
+            done(result);
+        });
     }
 }
 
@@ -261,7 +315,7 @@ impl Studio {
         if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
         let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
         let close_requested = Arc::new(AtomicBool::new(false));
-        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone() });
+        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0) });
         let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, rpc)?);
         let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|error| StudioError(format!("Interface startup failed: {error}")))?;
