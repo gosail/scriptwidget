@@ -10,7 +10,6 @@ on:
       - 'site/**'
       - 'Editor/editorfe/src/**'
       - 'Shared/ScriptWidgetRuntime/Resource/Script.bundle/template/**'
-      - 'Shared/ScriptWidgetRuntime/Resource/interface-host.html'
       - 'Shared/ScriptWidgetRuntime/Resource/interface-core.js'
       - 'Shared/ScriptWidgetRuntime/Widget/Resource/support.bundle/**'
       - 'Scripts/build-web-site.mjs'
@@ -21,7 +20,6 @@ on:
       - 'site/**'
       - 'Editor/editorfe/src/**'
       - 'Shared/ScriptWidgetRuntime/Resource/Script.bundle/template/**'
-      - 'Shared/ScriptWidgetRuntime/Resource/interface-host.html'
       - 'Shared/ScriptWidgetRuntime/Resource/interface-core.js'
       - 'Shared/ScriptWidgetRuntime/Widget/Resource/support.bundle/**'
       - 'Scripts/build-web-site.mjs'
@@ -63,8 +61,6 @@ jobs:
           npm run build --prefix Web/studio
       - name: Verify engine-neutral native JSX core
         run: node Web/preview-engine/scripts/build-native-session.mjs --check
-      - name: Verify transitional interface host
-        run: node Web/preview-engine/scripts/build-native-interface.mjs --check
       - name: Engine unit and parity tests
         working-directory: Web/preview-engine
         run: npm test

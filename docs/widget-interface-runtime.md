@@ -11,7 +11,7 @@ The final native app.jsx execution and presentation must not depend on WKWebView
 - Manifest opt-in, installation-owner routes, explicit action priority, browser preview, shared storage semantics, payload limits, stable event identities, bounded dispatch and cancellation.
 - Shared engine-neutral beginInterface() and generated interface-core.js: a persistent session handle and readiness promise, with host-owned evaluator, native renderer, invocation and lifecycle adapter. No browser dependency. The browser launchInterface() wrapper remains compatible.
 - JSX-only contract and renderer reject embedded page tags and remove web-message callbacks. packageWebView.js has been deleted.
-- Transitional native launchers still exist to preserve current experimental app.jsx entry paths during migration. They are NOT the final architecture or platform acceptance.
+- Native launch paths are connected at source level. The obsolete transitional HTML host and its generator are removed; platform acceptance still requires native builds and device tests.
 
 ## Native implementation contract
 
@@ -31,10 +31,10 @@ The final native app.jsx execution and presentation must not depend on WKWebView
 
 ## Acceptance
 
-See [native migration checklist](widget-interface-p0-tracker.md). Build and verify the standalone core with `npm run build:interface-core` / `npm run check:interface-core`. The existing generated interface-host.html remains transitional and must be removed with all native launch references once replacement paths are ready. Do not delete unrelated pre-existing editor web technology.
+See [native migration checklist](widget-interface-p0-tracker.md). Build and verify the standalone core with `npm run build:interface-core` / `npm run check:interface-core`. The obsolete transitional HTML host, generator and build check have been removed. The browser-only integration tests remain in place. Do not delete unrelated pre-existing editor web technology.
 
 Keep PR draft until native renderer/engine integration, package lifecycle, security, original Widget regression, real-browser preview and native build/device tests pass.
 
 ## Apple migration checkpoint
 
-Apple app.jsx launch now uses the source-level NativeInterfaceEngine and SwiftUI control adapter in ScriptWidgetInterfaceView.swift. The app target bundles interface-core.js; the old WKWebView implementation and Apple HTML resource references are removed. The native driver provides JSON-only frames/events and per-turn execution permission. Current native service support is intentionally restricted to the existing storage API, local file snapshot, and ui route/close/reload operations. Other existing system APIs require persistent-lifetime integration. Backgrounding cancels the realm, foregrounding rebuilds it; state-preserving suspend/resume is pending. No Xcode build or actual Apple engine/device acceptance has been performed. Android and Windows still use the transitional hosts; Linux native UI integration is pending.
+Apple app.jsx launch now uses the source-level NativeInterfaceEngine and SwiftUI control adapter in ScriptWidgetInterfaceView.swift. The app target bundles interface-core.js; the old WKWebView implementation and Apple HTML resource references are removed. The native driver provides JSON-only frames/events and per-turn execution permission. Current native service support is intentionally restricted to the existing storage API, local file snapshot, and ui route/close/reload operations. Other existing system APIs require persistent-lifetime integration. Backgrounding cancels the realm, foregrounding rebuilds it; state-preserving suspend/resume is pending. No Xcode build or actual Apple engine/device acceptance has been performed. Android, Windows and Linux have source-level native UI integrations; full builds and device acceptance remain pending.

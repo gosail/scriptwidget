@@ -1,6 +1,5 @@
 // Actual browser integration: bundled Babel -> opaque iframe -> persistent
 // Worker -> host RPC -> DOM reconciliation. No device APIs are granted.
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, firefox, webkit, type BrowserType } from "playwright";
@@ -9,10 +8,8 @@ import { serveDirectory } from "../../preview-engine/scripts/lib/chrome.mjs";
 const engine=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../preview-engine");
 const browsers:Record<string,BrowserType>={chromium,firefox,webkit};
 const requested=process.argv.slice(2).length?process.argv.slice(2):Object.keys(browsers);
-const nativeHTML=fs.readFileSync(path.resolve(engine,"../../Shared/ScriptWidgetRuntime/Resource/interface-host.html"));
 const server=await serveDirectory(engine,{
- "/__interface-test.html":{type:"text/html",body:Buffer.from("<!doctype html><html><body><main id='test'></main></body></html>")},
- "/__interface-native.html":{type:"text/html",body:nativeHTML}
+ "/__interface-test.html":{type:"text/html",body:Buffer.from("<!doctype html><html><body><main id='test'></main></body></html>")}
 });
 let failed=false;
 try {
@@ -54,15 +51,6 @@ try {
     return {calls,passed:true};
    });
    if(!result.passed)throw Error("Interface check failed");
-   // The app-only host uses the same generated page and real Babel.
-   await page.goto(server.origin+"/__interface-native.html");
-   const nativeReady=await page.evaluate(async()=>{
-    const manifestPath="/src/package/manifest.js";
-    // The generated host intentionally has connect-src none. Its compiler
-    // and package data are passed in by a native host, not fetched here.
-    return typeof (window as any).__swLaunchInterface==="function";
-   });
-   if(!nativeReady)throw Error("Generated native host did not initialize");
    if(requests.length)throw Error("Unexpected external request: "+requests[0]);
    console.log(name+": app.jsx integration passed");
   }catch(error){failed=true;console.error(name,error)}

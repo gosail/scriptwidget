@@ -11,7 +11,7 @@ Direction changed after f85fb0a. Prior WebView feature/host milestones are super
 | P0 | Android existing JS runtime + Compose interface adapter | Pending |
 | P0 | Windows existing JS runtime + native WinUI interface adapter | Pending |
 | P0 | Linux existing runtime/native UI adapter | Pending; inspect implementation |
-| P0 | Remove transitional native WebView launch paths, generated HTML and PR-only dependencies | Apple app.jsx WKWebView and HTML resource references removed; Android/Windows transition and shared HTML cleanup pending; release blocker |
+| P0 | Remove transitional native WebView launch paths, generated HTML and PR-only dependencies | Source migration and transitional HTML cleanup implemented; native build/device and dependency acceptance pending |
 | P0 | Unified typed native component tree, stable keys, event tokens, input state and native UI-thread separation | Apple JSON frame decoder, queue, input acknowledgments connected; direct Foundation decoder checks pass; SwiftUI device verification pending |
 | P0 | Owner identity, revocation, permission enforcement, package snapshots and data isolation | Partial; native persistent enforcement pending |
 | P0 | Existing storage/file/network/calendar/reminders/device/system services, shared Widget storage/refresh | Partial; native integration pending |
@@ -26,10 +26,10 @@ Direction changed after f85fb0a. Prior WebView feature/host milestones are super
 | P0 | Native builds and devices, malicious scripts and owner isolation tests | Pending |
 | P1 | API catalog, AI skills, examples (counter/todo/calendar), documentation | Pending |
 
-The current native WebView-backed app.jsx launchers are temporary migration code, not accepted deliverables. No embedded webpage or new WebView work is in scope. Browser-only preview and unrelated existing editor technology are retained.
+Native app.jsx launch paths now use native adapters at source level. The transitional HTML host and generator have been removed; native builds and device acceptance remain pending. Browser-only preview and unrelated existing editor technology are retained.
 
 ## Apple migration validation
 
-NativeInterfaceEngine uses a captured managed execution snapshot, the existing guarded Babel compiler/cache and execution callback queue, a JSON-only native driver, per-start/action budgets, and the storage/ui subset. The SwiftUI host includes basic native layouts and controls. Backgrounding closes the realm and foregrounding restarts it; full pause/resume state preservation and native service integration are not accepted yet. Apple Xcode project resources now point to interface-core.js instead of interface-host.html. The old HTML remains required by Android/Windows until migrated.
+NativeInterfaceEngine uses a captured managed execution snapshot, the existing guarded Babel compiler/cache and execution callback queue, a JSON-only native driver, per-start/action budgets, and the storage/ui subset. The SwiftUI host includes basic native layouts and controls. Backgrounding closes the realm and foregrounding restarts it; full pause/resume state preservation and native service integration are not accepted yet. Apple Xcode project resources now point to interface-core.js instead of interface-host.html. The transitional HTML and its generator are removed from the source tree; Android and Windows native builds remain unverified.
 
 Canonical interface-core.js generation matched byte-for-byte in a direct evaluator. Four native-driver/session adapter tests and twelve shared-session tests passed. The Foundation-only native frame decoder was also run in Linux Swift (key identity, input acknowledgement, duplicate key and web-tag rejection). Xcode, JSContext execution, SwiftUI, platform builds, full browser/Node suite and device testing have not run.
