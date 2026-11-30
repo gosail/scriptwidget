@@ -416,10 +416,12 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                 context["__nativeHTTP"] = ScriptWidgetRuntimeHttp.self
                 context["__nativeCalendar"] = ScriptWidgetRuntimeCalendar.self
                 context["__nativeReminders"] = ScriptWidgetRuntimeReminders.self
+                context["__nativePhotos"] = ScriptWidgetRuntimePhotos.self
+                context["__nativeMusic"] = ScriptWidgetRuntimeMusic.self
                 // Capture the trusted evaluator before installing the existing
                 // guarded dynamic-code wrappers. Only host-compiled source enters it.
                 let evaluator = context.evaluateScript(#"""
-                    (function(AsyncFunction, nativeEval, http, calendar, reminders) {
+                    (function(AsyncFunction, nativeEval, http, calendar, reminders, photos, music) {
                         const parse = JSON.parse, stringify = JSON.stringify;
                         const methods = Object.freeze({
                             "calendar.authorizationStatus": () => calendar.authorizationStatus(),
@@ -443,6 +445,10 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 if (reminders.authorizationStatus() !== "authorized") throw Error("[interface:authorization_required] Use the native interface access controls.");
                                 return true;
                             },
+                            "photos.authorizationStatus": () => photos.authorizationStatus(),
+                            "photos.items": args => photos.items(args),
+                            "music.authorizationStatus": () => music.authorizationStatus(),
+                            "music.current": args => { if (args !== null) throw Error("[interface:invalid_arguments]"); return music.current(); },
                             "http.request": job => {
                                 if (!job || typeof job.url !== "string") throw Error("[interface:invalid_arguments]");
                                 const params = {};
@@ -478,7 +484,7 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 if (!token) throw Error("[interface:bridge_denied]");
                                 const args = parse(json);
                                 if (method.endsWith(".authorizationStatus") && args !== null) throw Error("[interface:invalid_arguments]");
-                                if ((method === "calendar.events" || method === "reminders.items") &&
+                                if ((["calendar.events","reminders.items","photos.items"].includes(method)) &&
                                     args !== null && (typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
                                 if (["calendar.create","calendar.update","reminders.create","reminders.update","reminders.setCompleted"].includes(method) &&
                                     (!args || typeof args !== "object" || Array.isArray(args))) throw Error("[interface:invalid_arguments]");
@@ -496,10 +502,10 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
                                 publish, invoke: request, methods: grants, onError: fail
                             });
                         };
-                    })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders)
+                    })(Object.getPrototypeOf(async function(){}).constructor, eval, __nativeHTTP, __nativeCalendar, __nativeReminders, __nativePhotos, __nativeMusic)
                     """#)
-                context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders;")
-                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders"].allSatisfy({
+                context.evaluateScript("delete globalThis.__nativeStorage; delete globalThis.__nativeHTTP; delete globalThis.__nativeCalendar; delete globalThis.__nativeReminders; delete globalThis.__nativePhotos; delete globalThis.__nativeMusic;")
+                guard ["__nativeStorage", "__nativeHTTP", "__nativeCalendar", "__nativeReminders", "__nativePhotos", "__nativeMusic"].allSatisfy({
                     context.objectForKeyedSubscript($0)?.isUndefined == true
                 }) else { throw bridgeError("[interface:bridge_exposed]") }
                 ScriptWidgetExecutionGuard.install(on: context, session: state.executionSession,
@@ -589,6 +595,10 @@ private final class NativeInterfaceEngine: @unchecked Sendable {
         var methods = ["ui.close", "ui.url", "ui.reloadWidget"] + Self.storageMethods.sorted().map { "storage." + $0 }
         if let manifest = package.readManifest() {
             if manifest.permissions.contains(.network) { methods.append("http.request") }
+            if manifest.permissions.contains(.photos) { methods += ["photos.authorizationStatus", "photos.items"] }
+#if os(iOS)
+            if manifest.permissions.contains(.music) { methods += ["music.authorizationStatus", "music.current"] }
+#endif
             if manifest.permissions.contains(.calendar) {
                 methods += ["calendar.authorizationStatus", "calendar.calendars", "calendar.events", "calendar.requestAuthorization"]
                 if manifest.permissions.contains(.calendarWrite) { methods += ["calendar.create", "calendar.update"] }
@@ -936,7 +946,10 @@ struct ScriptWidgetInterfaceView: View {
     @State private var showingPackageAccess = false
     private var calendarDeclared: Bool { package.readManifest()?.permissions.contains(.calendar) == true }
     private var remindersDeclared: Bool { package.readManifest()?.permissions.contains(.reminders) == true }
-    private var hasAccessControls: Bool { calendarDeclared || remindersDeclared || ScriptWidgetSystemAccessView.supports(package) }
+    private var photosDeclared: Bool { package.readManifest()?.permissions.contains(.photos) == true }
+    private var musicDeclared: Bool { package.readManifest()?.permissions.contains(.music) == true }
+    private var hasDataAccess: Bool { calendarDeclared || remindersDeclared || photosDeclared || musicDeclared }
+    private var hasAccessControls: Bool { hasDataAccess || ScriptWidgetSystemAccessView.supports(package) }
     private var managingAccess: Bool { showingAccess || showingPackageAccess }
 
     var body: some View {
@@ -945,7 +958,7 @@ struct ScriptWidgetInterfaceView: View {
                 if hasAccessControls {
                     HStack {
                         Spacer()
-                        if calendarDeclared || remindersDeclared {
+                        if hasDataAccess {
                             Button { model.stop(); showingAccess = true } label: { Label("Data Access", systemImage: "lock.shield") }
                         }
                         if ScriptWidgetSystemAccessView.supports(package) {
@@ -982,6 +995,8 @@ struct ScriptWidgetInterfaceView: View {
                 Form {
                     if calendarDeclared { Section("Calendar") { CalendarAccessSettingsView() } }
                     if remindersDeclared { Section("Reminders") { RemindersAccessSettingsView() } }
+                    if photosDeclared { Section("Photos") { PhotosAccessSettingsView() } }
+                    if musicDeclared { Section("Music") { ScriptWidgetMusicAccessSettingsView() } }
                 }.navigationTitle("Data Access")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingAccess = false } } }
             }

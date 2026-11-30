@@ -80,7 +80,8 @@ private fun prepare(context: Context, installation: String): InterfacePackage {
  * implementation. No generic operation names, file paths or owner IDs are
  * accepted from the script. */
 private class AndroidInterfaceSession(context: Context, private val source: InterfacePackage) : AutoCloseable {
-    private val calendar = SystemModules.stores(context).calendar
+    private val stores = SystemModules.stores(context)
+    private val calendar = stores.calendar
     private fun currentActionLease(): String? = executor.currentActionLease()
     private val request = ExecutionRequest(
         prepared = PreparedPackage(source.prepared.getString("code"), emptyMap(),
@@ -95,10 +96,14 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         override val methods = arity.keys.map { "storage.$it" }.toSet() + setOf("ui.close", "ui.reloadWidget") +
             (if (RuntimePolicy.hasPermission(request, "network")) setOf("http.request") else emptySet()) +
             (if (RuntimePolicy.hasPermission(request, "calendar")) setOf("calendar.authorizationStatus", "calendar.requestAuthorization", "calendar.calendars", "calendar.events") +
-                (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update") else emptySet()) else emptySet())
+                (if (RuntimePolicy.hasPermission(request, "calendarWrite")) setOf("calendar.create", "calendar.update") else emptySet()) else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "photos")) setOf("photos.authorizationStatus", "photos.items") else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "music")) setOf("music.authorizationStatus", "music.current") else emptySet()) +
+            (if (RuntimePolicy.hasPermission(request, "location")) setOf("location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates") else emptySet())
         override fun invoke(method: String, arguments: Any?): CompletableFuture<String> {
             if (method == "http.request") return fetch(arguments)
             if (method.startsWith("calendar.")) return calendarCall(method, arguments)
+            if (method in setOf("photos.authorizationStatus", "photos.items", "music.authorizationStatus", "music.current", "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates")) return dataRead(method, arguments)
             val result = try {
                 check(source.isCurrent()) { "[interface:identity_changed]" }
                 val value = when (method) {
@@ -125,6 +130,33 @@ private class AndroidInterfaceSession(context: Context, private val source: Inte
         }
     }
     val executor: NativeInterfaceExecutor = NativeInterfaceExecutor(AppServices.runtime.scripts, source::isCurrent, api)
+
+    private fun dataRead(method: String, arguments: Any?): CompletableFuture<String> {
+        val result = CompletableFuture<String>()
+        fun fail(message: String) { result.complete(JSONObject().put("ok", false).put("error", message.take(512)).toString()) }
+        result.whenComplete { _, _ -> if (result.isCancelled) request.session.finished = true }
+        try {
+            check(!request.session.finished && source.isCurrent() && method in api.methods) { "[interface:bridge_denied]" }
+            val module = when (method) {
+                "photos.authorizationStatus", "photos.items" -> stores.photos
+                "music.authorizationStatus", "music.current" -> stores.music
+                "location.authorizationStatus", "location.current", "location.isAuthorizedForWidgetUpdates" -> stores.location
+                else -> error("[interface:bridge_denied]")
+            }
+            val options = method in setOf("photos.items", "location.current")
+            check(arguments == null || arguments == JSONObject.NULL || (options && arguments is JSONObject)) { "[interface:invalid_arguments]" }
+            fun deliver(ok: Boolean, json: String?) {
+                try {
+                    if (request.session.finished || !source.isCurrent()) fail("[interface:identity_changed]")
+                    else if (!ok) fail(runCatching { JSONTokener(json ?: "null").nextValue().toString() }.getOrDefault("[interface:data_failed]"))
+                    else result.complete(JSONObject().put("ok", true).put("value", JSONTokener(json ?: "null").nextValue()).toString())
+                } catch (_: Exception) { fail("[interface:invalid_response]") }
+            }
+            if (method.endsWith(".authorizationStatus") || method == "location.isAuthorizedForWidgetUpdates") deliver(true, module.call(request, method, null))
+            else module.start(request, method, JSONObject().apply { if (arguments is JSONObject) put("options", arguments) }, ::deliver)
+        } catch (error: Exception) { fail(error.message ?: "[interface:bridge_denied]") }
+        return result
+    }
 
     private fun calendarCall(method: String, arguments: Any?): CompletableFuture<String> {
         val result = CompletableFuture<String>()
@@ -406,7 +438,7 @@ internal fun InterfaceScreen(navigation: NavController, installation: String) {
                     TextButton(onClick = { navigation.popBackStack() }) { Text("Back to Widgets") }
                 }
                 current != null && ready -> Column(Modifier.fillMaxSize().padding(8.dp)) {
-                    if (AppServices.library.findByInstallation(installation)?.permissions?.contains("calendar") == true) {
+                    if (AppServices.library.findByInstallation(installation)?.permissions?.any { it in setOf("calendar", "photos", "music", "location") } == true) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { stop(); navigation.navigate("system-access") }) { Text("Data Access") }
                         }

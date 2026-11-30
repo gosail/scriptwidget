@@ -235,3 +235,19 @@ test("native driver rejects detached action RPC instead of granting the next tur
   release?.('{"ok":true,"value":{}}');await Promise.resolve();
   if(await new Promise(r=>driver.dispatch(JSON.stringify(event),r))||frames.length!==1)throw Error("closed driver accepted event");
 });
+
+test("native data facades use explicit read grants and preserve unavailable platforms",async()=>{
+  let g;const calls=[];
+  const {session,ready}=beginInterface({prepared:{ok:true,interface:{entry:"app.jsx"},code:""},evaluate:(_code,globals)=>{g=globals;g.$render("ready")},publish:()=>{},
+    methods:["photos.authorizationStatus","photos.items","music.authorizationStatus","music.current"],invoke:async(m,args)=>{calls.push([m,args]);return m.endsWith("authorizationStatus")?"authorized":{items:[]}}});
+  await ready;
+  if(!g.$photos.isAvailable()||!g.$music.isAvailable()||g.$location.isAvailable())throw Error("wrong capabilities");
+  await g.$photos.items({limit:2});await g.$music.current();
+  if(calls[0][0]!=="photos.items"||calls[0][1].limit!==2||calls[1][0]!=="music.current"||calls[1][1]!==null)throw Error("read mapping");
+  for(const request of [()=>g.$location.current(),()=>g.$photos.requestAuthorization(),()=>g.$ui.request("photos.delete",{})]){
+    let denied=false;try{await request()}catch{denied=true}if(!denied)throw Error("unexpected native grant");
+  }
+  if(calls.length!==2)throw Error("ungranted calls reached host");
+  await session.pause();if(g.$photos.isAvailable()||await g.$music.authorizationStatus()!=="unavailable")throw Error("paused authority");
+  await session.close();
+});

@@ -120,6 +120,9 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
   };
   const $calendar=dataService("calendar",["calendars","events"],["create","update"]);
   const $reminders=dataService("reminders",["lists","items"],["create","update","setCompleted"]);
+  const $photos=dataService("photos",["items"],[]);
+  const $music=dataService("music",["current"],[]);
+  const $location=dataService("location",["current","isAuthorizedForWidgetUpdates"],[]);
   const infoService=group=>Object.freeze({
     isAvailable:()=>session.isActive()&&Object.keys(info[group]).length>0,
     ...Object.fromEntries(infoFields[group].map(field=>[field,()=>{
@@ -130,7 +133,7 @@ export function beginInterface({prepared, route, evaluate, evaluateImport, publi
     }]))
   });
   const $system=infoService("system"),$device=infoService("device");
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$photos,$music,$location,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");
