@@ -73,7 +73,8 @@ fun EditorScreen(navigation: NavController, name: String) {
     val context = LocalContext.current
     val installed = remember { AppServices.library.find(name) }
     if (installed == null) { Text("This widget is no longer installed.", Modifier.padding(32.dp)); return }
-    val paths = remember { installed.files.paths().filter { PackageCompiler.isTextFile(it) }.sortedBy { if (it == "main.jsx") "" else it } }
+    var paths by remember { mutableStateOf(installed.files.paths().filter { PackageCompiler.isTextFile(it) }.sortedBy { if (it == "main.jsx") "" else it }) }
+    var interfaceEnabled by remember { mutableStateOf(installed.hasInterface()) }
     var path by remember { mutableStateOf(paths.firstOrNull() ?: "main.jsx") }
     var saved by remember { mutableStateOf(installed.files.readText(path).orEmpty()) }
     var text by remember { mutableStateOf(TextFieldValue(saved)) }
@@ -86,6 +87,9 @@ fun EditorScreen(navigation: NavController, name: String) {
 
     fun write(content: String): Boolean = runCatching {
         if (content.toByteArray().size > 512 * 1024) error("Source exceeds the 512 KiB limit")
+        val latest = AppServices.library.find(installed.name)
+        check(latest?.installation == installed.installation) { "Widget installation changed" }
+        check(latest?.files?.readText(path).orEmpty() == saved) { "Source changed on disk; reopen the editor before saving." }
         if (content == saved) return@runCatching
         AppServices.library.writeFile(installed.name, path, content.toByteArray())
         saved = content
@@ -102,10 +106,39 @@ fun EditorScreen(navigation: NavController, name: String) {
     /** Saves whatever the active editor holds, then runs [then]. */
     fun saveThen(then: () -> Unit) {
         if (plain) { if (write(text.text)) then() }
-        else studio.content { content ->
+        else {
+            val expectedPath = path
+            studio.content { content ->
+            if (expectedPath != path) return@content
             if (content == null) Toast.makeText(context, "Editor content is unavailable; try again.", Toast.LENGTH_SHORT).show()
             else if (write(content)) then()
+            }
         }
+    }
+
+    fun setInterface(enabled: Boolean) = saveThen {
+        runCatching {
+            val latest = AppServices.library.find(installed.name) ?: error("Widget is no longer installed.")
+            check(latest.installation == installed.installation && !latest.manifestUnreadable) { "Widget installation changed or manifest is invalid." }
+            val manifest = org.json.JSONObject(latest.manifest?.toString() ?: error("A valid widget.json is required."))
+            if (enabled) {
+                val aliases = latest.files.paths().filter { it.equals("app.jsx", ignoreCase = true) }
+                check(aliases.isEmpty() || aliases == listOf("app.jsx")) { "Resolve ambiguous app.jsx filenames first." }
+                if (manifest.has("interface")) check(manifest.optJSONObject("interface")?.optString("entry") == "app.jsx") { "Repair the existing interface configuration first." }
+                if (aliases.isEmpty()) AppServices.library.writeFile(latest.name, "app.jsx", "\$render(<vstack spacing={8}><text>Interface</text></vstack>);\n".toByteArray())
+                if (!manifest.has("interface")) manifest.put("interface", org.json.JSONObject().put("entry", "app.jsx"))
+            } else manifest.remove("interface")
+            AppServices.library.writeFile(latest.name, "widget.json", manifest.toString(2).toByteArray())
+            val refreshed = AppServices.library.find(latest.name) ?: error("Widget is no longer installed.")
+            paths = refreshed.files.paths().filter { PackageCompiler.isTextFile(it) }.sortedBy { if (it == "main.jsx") "" else it }
+            interfaceEnabled = refreshed.hasInterface()
+            if (enabled) path = "app.jsx"
+            saved = refreshed.files.readText(path).orEmpty()
+            text = TextFieldValue(saved)
+            if (!plain) studio.open("${installed.installation}/$path", saved)
+            revision += 1
+            WidgetScheduler.refreshPackage(context, installed.installation)
+        }.onFailure { Toast.makeText(context, it.message ?: "Could not change interface", Toast.LENGTH_LONG).show() }
     }
 
     // Coming back from the AI conversation, which may have applied a version: show what the file holds now.
@@ -143,13 +176,16 @@ fun EditorScreen(navigation: NavController, name: String) {
         Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Widget preview", style = MaterialTheme.typography.titleSmall)
-                if (installed.hasInterface() || path == "widget.json") TextButton(onClick = {
+                if (interfaceEnabled || path == "widget.json") TextButton(onClick = {
                     saveThen {
                         val latest = AppServices.library.find(installed.name)
                         if (latest?.installation == installed.installation && latest.hasInterface()) navigation.navigate(latest.interfaceDestination())
                         else Toast.makeText(context, "Enable app.jsx in widget.json first.", Toast.LENGTH_SHORT).show()
                     }
                 }) { Text("Save & open interface") }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (installed.manifest != null) TextButton(onClick = { setInterface(!interfaceEnabled) }) { Text(if (interfaceEnabled) "Disable interface (keep source)" else "Enable / create app.jsx") }
             }
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
                 WidgetPreview(installed.files, installed.installation, family, dark, Modifier.height(140.dp), buildDirectory = installed.buildDirectory, revision = revision) { result = it }

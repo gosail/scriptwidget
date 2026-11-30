@@ -197,7 +197,7 @@ fun SystemAccessScreen(navigation: NavController) {
                 value = withContext(Dispatchers.IO) { if (calendarStatus == "authorized") runCatching { stores.calendarPlatform.sources() }.getOrDefault(emptyList()) else emptyList() }
             }
             ListItem(headlineContent = { Text(when (calendarStatus) { "authorized" -> if (canWrite) "Calendar access allowed" else "Calendar read access allowed"; "writeOnly" -> "Only adding events is allowed"; "denied" -> "Calendar access denied"; else -> "Calendar access not requested" }) },
-                supportingContent = { Text("Widgets read titles and times of events in the calendars you select below. Notes, guests and locations are never shared. A widget can only change events it created itself.") })
+                supportingContent = { Text("Widgets read titles and times of events in the calendars you select below. Notes, guests and locations are never shared. A widget can only change or delete events it created itself.") })
             OutlinedButton(modifier = Modifier.padding(horizontal = 16.dp), onClick = {
                 if (calendarStatus == "denied") openAppSettings() else calendarRequest.launch(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR))
             }) { Text(if (calendarStatus == "authorized" && canWrite) "Review calendar permission" else "Allow calendar access") }
@@ -346,7 +346,7 @@ fun SystemAccessScreen(navigation: NavController) {
                 val granted = stores.grants.capabilities(item.installation)
                 ListItem(headlineContent = { Text(item.displayName) }, supportingContent = { Text("Access you give here stays on this device and is not copied when the widget is exported or duplicated.") })
                 if ("notifications" in item.permissions) GrantRow("Schedule reminders", "notifications" in granted) { stores.grants.set(item.installation, "notifications", it); SystemLog.call("access.grant.notifications", "granted=$it"); revision += 1 }
-                if ("calendarWrite" in item.permissions) GrantRow("Add and update its own calendar events", "calendarWrite" in granted) { stores.grants.set(item.installation, "calendarWrite", it); SystemLog.call("access.grant.calendarWrite", "granted=$it"); revision += 1 }
+                if ("calendarWrite" in item.permissions) GrantRow("Add, update and delete its own calendar events", "calendarWrite" in granted) { stores.grants.set(item.installation, "calendarWrite", it); SystemLog.call("access.grant.calendarWrite", "granted=$it"); revision += 1 }
                 if ("services" in item.permissions) GrantRow(if (account == null) "Read GitHub profile (connect GitHub first)" else "Read GitHub profile", account?.grants?.contains(item.installation) == true, enabled = account != null) {
                     runCatching { stores.serviceConnections.setGrant(item.installation, it) }; SystemLog.call("access.grant.services", "granted=$it"); revision += 1
                 }

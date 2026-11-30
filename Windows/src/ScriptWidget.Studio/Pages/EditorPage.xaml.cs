@@ -138,8 +138,13 @@ public sealed partial class EditorPage : Page
         try
         {
             await SaveAsync();
+            if (current != saved || package is null) return;
             var installed = package;
-            await Task.Run(() => AppServices.Library.WriteFile(installed.Name, name.Replace('\\', '/'), []));
+            var requested = PackagePaths.Normalize(name.Replace('\\', '/'));
+            if (string.Equals(requested, "widget.json", StringComparison.OrdinalIgnoreCase) || installed.Files.Paths().Any(file => string.Equals(file, requested, StringComparison.OrdinalIgnoreCase))) {
+                MainWindow.Current.Notify("A file with this name already exists or is reserved."); return;
+            }
+            await Task.Run(() => AppServices.Library.WriteFile(installed.Name, requested, []));
             LoadFiles(PackagePaths.Normalize(name.Replace('\\', '/')));
         }
         catch (Exception error) when (error is PackageException or IOException or UnauthorizedAccessException)
@@ -285,7 +290,7 @@ public sealed partial class EditorPage : Page
     private async void OnBack(object sender, RoutedEventArgs arguments)
     {
         await SaveAsync();
-        MainWindow.Current.ShowLibrary();
+        if (current == saved) MainWindow.Current.ShowLibrary();
     }
 
     // MARK: - Preview
