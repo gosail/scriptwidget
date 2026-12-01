@@ -750,6 +750,10 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
     isAvailable:()=>session.globals.$ui.isAvailable("contacts.selected"),
     selected:()=>session.globals.$ui.request("contacts.selected")
   });
+  const $weather=Object.freeze({
+    isAvailable:()=>session.globals.$ui.isAvailable("weather.forecast"),
+    forecast:options=>session.globals.$ui.request("weather.forecast",options)
+  });
   const $notifications=Object.freeze({
     isAvailable:()=>session.globals.$ui.isAvailable("notifications.status"),
     status:()=>session.globals.$ui.request("notifications.status"),
@@ -767,7 +771,7 @@ function beginInterface({prepared, route, evaluate, evaluateImport, publish, inv
     }]))
   });
   const $system=infoService("system"),$device=infoService("device");
-  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$photos,$music,$location,$health,$contacts,$notifications,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
+  const globals=Object.freeze({...session.globals,$file,$storage,$import,$http,fetch,$fetch:fetch,$calendar,$reminders,$photos,$music,$location,$health,$contacts,$notifications,$weather,$system,$device,$error:message=>{launchError=String(message).slice(0,512);throw Error("[interface:script_error] "+launchError)}});
   const evaluation=(async()=>{
     await evaluate(prepared.code+"\n;return await $main();",globals);
     if(!session.isOpen())throw Error("[interface:closed]");

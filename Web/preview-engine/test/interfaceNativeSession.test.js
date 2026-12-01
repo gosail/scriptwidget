@@ -329,3 +329,20 @@ test("preview CAS refuses a different existing storage type while allowing missi
  if(!await g.$storage.compareAndSetString("missing","","new"))throw Error("removed key not treated as missing");
  await session.close();
 });
+
+test("weather facade exposes only the host's explicit forecast grant and denies isolated preview",async()=>{
+ let globals, calls=[];
+ const prepared={ok:true,interface:{entry:"app.jsx"},code:"",manifest:{permissions:["weather","network"],networkDomains:["api.met.no"],minimumRuntimeVersion:"1.6"}};
+ const options={latitude:42.85,longitude:140.65,hours:24};
+ const launch=methods=>beginInterface({prepared,methods,publish:()=>{},evaluate:(_,g)=>{globals=g;g.$render("ready")},invoke:async(method,args)=>{calls.push([method,args]);return {provider:"test"}}});
+ const allowed=launch(["weather.forecast"]);await allowed.ready;
+ if(!globals.$weather.isAvailable()||(await globals.$weather.forecast(options)).provider!=="test"||calls.length!==1||calls[0][0]!=="weather.forecast"||calls[0][1].latitude!==42.85)throw Error("weather grant not routed");
+ await allowed.session.close();
+ for(const methods of [[],["preview.local","weather.forecast"]]){
+  const denied=launch(methods);await denied.ready;
+  if(globals.$weather.isAvailable())throw Error("weather granted by manifest or preview");
+  let rejected=false;try{await globals.$weather.forecast(options)}catch{rejected=true}
+  if(!rejected||calls.length!==1)throw Error("weather bridge escaped");
+  await denied.session.close();
+ }
+});

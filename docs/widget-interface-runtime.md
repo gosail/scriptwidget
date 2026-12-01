@@ -42,3 +42,7 @@ Apple app.jsx launch now uses the source-level NativeInterfaceEngine and SwiftUI
 ## Interface meter components
 
 `<gauge value={0.6} style="linear" current="60" min="0" max="100" />` and `<ring value={0.68} frame="72" thickness="10" color="#22c55e" trackColor="#e2e8f0" />` use the existing Widget 0–1 fraction convention; gauge min/max are labels, not numeric bounds. The shared session validates values, dimensions and six-digit hex colors and lowers to a portable progress presentation. Apple, Android and Windows have source-level circular renderers; Linux and browser currently fall back to linear progress. Original Widget components are unchanged. Native builds are required before marking support verified.
+
+## Native Interface weather
+
+Windows and Linux native hosts expose `$weather.isAvailable()` and `await $weather.forecast({latitude, longitude, hours: 24})` when an installed package declares `weather`, `network`, the `api.met.no` network domain and minimum runtime version 1.6 or later. The existing Widget weather implementation supplies the same result fields and attribution. Interface calls share session query/network budgets and recheck owner liveness before cache publication or result delivery. Isolated previews do not receive the weather capability, and no device location is read. Other native hosts currently do not grant this interface method. Native build verification remains outstanding.
