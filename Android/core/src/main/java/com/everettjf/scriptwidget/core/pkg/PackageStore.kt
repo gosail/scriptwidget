@@ -14,6 +14,8 @@ import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -50,6 +52,21 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
     private val library: Path = libraryRoot.toPath().toAbsolutePath().normalize()
     private val staging: Path = stagingRoot.toPath().toAbsolutePath().normalize()
     private fun <T> withLibraryLock(block: () -> T): T {
+        // POSIX file locks can be released by closing another channel for
+        // the same file in this process. Serialize before opening channels.
+        val local = processLocks.computeIfAbsent(library) { ReentrantLock() }
+        try {
+            if (!local.tryLock(2, TimeUnit.SECONDS))
+                throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library is busy.")
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library lock was interrupted.", error)
+        }
+        try { return withFileLease(block) }
+        finally { local.unlock() }
+    }
+
+    private fun <T> withFileLease(block: () -> T): T {
         val parent = library.parent ?: throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library has no parent.")
         val digest = MessageDigest.getInstance("SHA-256").digest(library.toString().toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
@@ -387,6 +404,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
     }
 
     private companion object {
+        val processLocks = ConcurrentHashMap<Path, ReentrantLock>()
         val entryFile = Regex("\\.(js|jsx)$", RegexOption.IGNORE_CASE)
     }
 }
