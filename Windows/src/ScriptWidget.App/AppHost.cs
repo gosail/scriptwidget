@@ -515,7 +515,12 @@ internal sealed unsafe class AppHost : NativeWindow
     private void OnClick(WidgetController controller, int pixelX, int pixelY)
     {
         if (Log.Verbose) Log.Write($"click at {pixelX},{pixelY}: {controller.HitRegions.Count} regions, scale {controller.RenderedScale}");
-        if (HitTest(controller, pixelX, pixelY) is not { } region) return;
+        if (HitTest(controller, pixelX, pixelY) is not { } region)
+        {
+            var package = library.FindByInstallation(controller.Placement.Package);
+            if (package?.HasInterface == true) Studio.OpenInterface(package.Installation);
+            return;
+        }
         var interaction = region.Interaction;
         Log.Write($"click: {interaction.OptString("type")}");
         string? Text(string name) => interaction.IsNull(name) ? null : interaction.OptString(name) is { Length: > 0 } value ? value : null;

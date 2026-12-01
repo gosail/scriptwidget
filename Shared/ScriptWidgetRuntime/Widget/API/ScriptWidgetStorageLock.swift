@@ -70,7 +70,20 @@ enum ScriptWidgetAtomicPreferences {
     static func mutate(container: URL?, defaults: any ScriptWidgetStorageBackend, namespace: String, isActive: () -> Bool = { true }, operation: (any ScriptWidgetStorageBackend) throws -> Bool) -> Bool {
         func perform() -> Bool {
             guard isActive(), defaults.synchronize(), isActive() else { return false }
-            guard (try? defaults.mutateValues(in: namespace, operation: operation)) == true else { return false }
+            let saved: Bool?
+            if let files = defaults as? ScriptWidgetFileStorageBackend {
+                saved = try? files.mutateValuesGuarded(in: namespace, isActive: isActive, operation: operation)
+            } else if defaults is ScriptWidgetPreviewStorageBackend {
+                saved = try? defaults.mutateValues(in: namespace) { staged in
+                    guard try operation(staged) else { return false }
+                    return isActive()
+                }
+            } else {
+                // Legacy UserDefaults and adapters retain their original
+                // semantics; they cannot undo already-published writes.
+                saved = try? defaults.mutateValues(in: namespace, operation: operation)
+            }
+            guard saved == true else { return false }
             _ = defaults.synchronize()
             return true
         }

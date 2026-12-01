@@ -6,7 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Package-scoped key-value storage behind `$storage`. Each package has its
@@ -17,13 +16,18 @@ import java.util.concurrent.ConcurrentHashMap
 class StorageModule(private val directory: File) : NativeModule {
     override fun handles(operation: String): Boolean = operation.startsWith("storage.")
 
-    override fun call(request: ExecutionRequest, operation: String, payload: String?): String? {
+    override fun call(request: ExecutionRequest, operation: String, payload: String?): String? =
+        callGuarded(request, operation, payload) { true }
+
+    fun callGuarded(request: ExecutionRequest, operation: String, payload: String?, ownerIsCurrent: () -> Boolean): String? {
         val arguments = if (payload == null) JSONObject() else JSONObject(payload)
         val key = arguments.optString("key")
         val writes = operation in setOf("storage.set", "storage.cas", "storage.remove", "storage.clear")
         if (writes && RuntimePolicy.isTimelineProjection(request)) return "false"
         val file = fileFor(request.packageID)
-        synchronized(lockFor(file.path)) {
+        StorageFileLock.withLock(file) {
+            fun validateOwner() { check(!request.session.finished && ownerIsCurrent()) { "[storage:cancelled]" } }
+            validateOwner()
             return when (operation) {
                 "storage.get" -> if (!validKey(key)) "null" else read(file).optJSONObject(key)?.toString() ?: "null"
                 "storage.keys" -> JSONArray(read(file).keys().asSequence().sorted().toList()).toString()
@@ -34,7 +38,7 @@ class StorageModule(private val directory: File) : NativeModule {
                     val store = read(file)
                     if (!store.has(key) && store.length() >= MAXIMUM_KEYS) return "false"
                     store.put(key, JSONObject().put("t", type).put("v", value))
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
                 "storage.cas" -> {
                     val value = arguments.optString("v")
@@ -49,22 +53,22 @@ class StorageModule(private val directory: File) : NativeModule {
                     if (!matches) return "false"
                     if (current == null && store.length() >= MAXIMUM_KEYS) return "false"
                     store.put(key, JSONObject().put("t", type).put("v", value))
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
                 "storage.remove" -> {
                     if (!validKey(key)) return "false"
                     val store = read(file)
                     store.remove(key)
-                    write(file, store).toString()
+                    write(file, store, ::validateOwner).toString()
                 }
-                "storage.clear" -> { if (file.exists()) file.delete(); "true" }
+                "storage.clear" -> { validateOwner(); (!file.exists() || file.delete()).toString() }
                 else -> throw IllegalArgumentException("Unsupported operation $operation")
             }
         }
     }
 
     /** Reads a string value for native features such as toggle state; empty when missing. */
-    fun getString(packageID: String, key: String): String = synchronized(lockFor(fileFor(packageID).path)) {
+    fun getString(packageID: String, key: String): String = StorageFileLock.withLock(fileFor(packageID)) {
         read(fileFor(packageID)).optJSONObject(key)?.takeIf { it.optString("t") == "s" }?.optString("v").orEmpty()
     }
 
@@ -72,7 +76,7 @@ class StorageModule(private val directory: File) : NativeModule {
     fun setString(packageID: String, key: String, value: String): Boolean {
         if (!validKey(key) || !validValue("s", value)) return false
         val file = fileFor(packageID)
-        synchronized(lockFor(file.path)) {
+        StorageFileLock.withLock(file) {
             val store = read(file)
             if (!store.has(key) && store.length() >= MAXIMUM_KEYS) return false
             store.put(key, JSONObject().put("t", "s").put("v", value))
@@ -81,9 +85,9 @@ class StorageModule(private val directory: File) : NativeModule {
     }
 
     /** All stored entries of a package, for the records screen and tests. */
-    fun snapshot(packageID: String): JSONObject = synchronized(lockFor(fileFor(packageID).path)) { read(fileFor(packageID)) }
+    fun snapshot(packageID: String): JSONObject = StorageFileLock.withLock(fileFor(packageID)) { read(fileFor(packageID)) }
 
-    fun clear(packageID: String) { synchronized(lockFor(fileFor(packageID).path)) { fileFor(packageID).delete() } }
+    fun clear(packageID: String) { StorageFileLock.withLock(fileFor(packageID)) { fileFor(packageID).delete() } }
 
     private fun validKey(key: String): Boolean = key.isNotEmpty() && key.toByteArray().size <= 256
 
@@ -98,24 +102,33 @@ class StorageModule(private val directory: File) : NativeModule {
         return File(directory, "$digest.json")
     }
 
-    private fun read(file: File): JSONObject = if (!file.isFile) JSONObject() else runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
+    private fun read(file: File): JSONObject = if (!file.isFile || file.length() > MAXIMUM_TOTAL_BYTES) JSONObject() else runCatching { JSONObject(file.readText()) }.getOrElse { JSONObject() }
 
-    private fun write(file: File, store: JSONObject): Boolean {
+    private fun write(file: File, store: JSONObject, validateOwner: (() -> Unit)? = null): Boolean {
         val text = store.toString()
         if (text.toByteArray().size > MAXIMUM_TOTAL_BYTES) return false
         directory.mkdirs()
         val temporary = File(directory, file.name + ".tmp")
-        return runCatching {
-            temporary.writeText(text)
-            if (!temporary.renameTo(file)) { temporary.delete(); false } else true
-        }.getOrDefault(false)
+        try {
+            val ready = runCatching {
+                temporary.outputStream().use { output ->
+                    output.write(text.toByteArray(Charsets.UTF_8))
+                    output.fd.sync()
+                }
+            }.isSuccess
+            if (!ready) return false
+            // Keep the identity check outside runCatching so revocation is
+            // not misreported as an ordinary storage failure.
+            validateOwner?.invoke()
+            return temporary.renameTo(file)
+        } finally {
+            temporary.delete()
+        }
     }
 
     companion object {
         const val MAXIMUM_VALUE_BYTES = 256 * 1024
         const val MAXIMUM_KEYS = 1024
         const val MAXIMUM_TOTAL_BYTES = 8 * 1024 * 1024
-        private val locks = ConcurrentHashMap<String, Any>()
-        private fun lockFor(path: String): Any = locks.getOrPut(path) { Any() }
     }
 }

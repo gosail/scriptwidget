@@ -41,14 +41,16 @@ function findEsbuild() {
 export async function buildSharedJS({ output, banner, compilerFingerprint, hostFiles, bundleDirectory, corpusOutput }) {
   const { scriptWidgetKernel } = await load("src/kernel.js");
   const { runtimeContract, errorCategories } = await load("src/contract.js");
+  const { buildNativeSessionSource } = await load("scripts/build-native-session.mjs");
 
   fs.mkdirSync(output, { recursive: true });
+  fs.writeFileSync(path.join(output, "interface-core.js"), buildNativeSessionSource());
   fs.writeFileSync(path.join(output, "kernel.js"), `${banner}globalThis.__swKernel = ${scriptWidgetKernel.toString()};\n`);
 
-  const prepareModules = ["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js"];
+  const prepareModules = ["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js", "interface/contract.js", "interface/prepare.js"];
   fs.writeFileSync(path.join(output, "prepare.js"),
     `${banner}globalThis.__swPrepareBundle = (function () {\n${prepareModules.map(moduleBody).join("\n")}\n` +
-    "return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath };\n})();\n");
+    "return { createCompiler, preparePackage, buildTimelinePlan, decodeManifest, validateManifest, normalizePackagePath, prepareInterface };\n})();\n");
 
   // A QuickJS host is a native host: it implements the native API version.
   const contract = { ...runtimeContract, apiVersion: runtimeContract.nativeAPIVersion, compilerFingerprint };

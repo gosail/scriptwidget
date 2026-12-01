@@ -61,6 +61,7 @@ public sealed class WidgetRuntime : IDisposable
     public TimelinePlanner Timeline { get; }
     public StorageModule Storage { get; }
     public FetchModule Fetch { get; }
+    public WeatherModule Weather { get; }
     public PluginStore Plugins { get; }
 
     public WidgetRuntime(DataPaths paths, IEnumerable<INativeModule>? extraModules = null, string? assetsDirectory = null)
@@ -74,8 +75,8 @@ public sealed class WidgetRuntime : IDisposable
         Fetch = new FetchModule();
         Plugins = new PluginStore(paths.Plugins);
         var version = typeof(WidgetRuntime).Assembly.GetName().Version;
-        var weather = new WeatherModule(new FetchWeatherTransport(Fetch), Path.Combine(paths.Cache, "weather"), WeatherModule.UserAgent(version is null ? "" : $"{version.Major}.{version.Minor}.{version.Build}"));
-        modules = [Storage, Fetch, new DataSourceModule(Plugins), weather, .. extraModules ?? []];
+        Weather = new WeatherModule(new FetchWeatherTransport(Fetch), Path.Combine(paths.Cache, "weather"), WeatherModule.UserAgent(version is null ? "" : $"{version.Major}.{version.Minor}.{version.Build}"));
+        modules = [Storage, Fetch, new DataSourceModule(Plugins), Weather, .. extraModules ?? []];
         imageCache = Path.Combine(paths.Cache, "remote-images");
     }
 

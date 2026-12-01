@@ -7,11 +7,11 @@
 //! writes, so app and widget updates do not lose records. Files are readable
 //! by the user only.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,11 +30,30 @@ pub struct StorageModule {
     directory: PathBuf,
 }
 
-/// One lock per storage file, shared by every module instance of the process.
-fn lock_for(file: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(file.to_owned()).or_default().clone()
+/// A stable sidecar inode coordinates the Studio and widget service as well as
+/// threads. Never lock the JSON inode itself: atomic rename replaces that inode.
+/// Closing the descriptor releases the lock even after a process crash.
+fn lock_for(file: &Path) -> std::io::Result<std::fs::File> {
+    let lock_path = file.with_extension("json.lock");
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(lock_path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("Invalid storage lock"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: the live file descriptor belongs to this scope, and flock
+        // does not take a pointer to user memory.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(lock);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+            return Err(error);
+        }
+        if Instant::now() >= deadline { return Err(std::io::Error::other("[storage:busy]")); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl StorageModule {
@@ -47,7 +66,7 @@ impl StorageModule {
         self.locked(package_id, |file| match read(file).opt_object(key) {
             Some(entry) if entry.opt_string("t") == "s" => entry.opt_string("v"),
             _ => String::new(),
-        })
+        }).unwrap_or_default()
     }
 
     /// Writes a string value on behalf of a native feature. Returns false when a limit rejects it.
@@ -62,18 +81,18 @@ impl StorageModule {
             }
             store.insert(key.to_owned(), json!({ "t": "s", "v": value }));
             self.write(file, &store)
-        })
+        }).unwrap_or(false)
     }
 
     /// All stored entries of a package, for the records screen and tests.
     pub fn snapshot(&self, package_id: &str) -> Object {
-        self.locked(package_id, read)
+        self.locked(package_id, read).unwrap_or_default()
     }
 
     pub fn clear(&self, package_id: &str) {
-        self.locked(package_id, |file| {
+        let _ = self.locked(package_id, |file| {
             let _ = std::fs::remove_file(file);
-        })
+        });
     }
 
     fn file_for(&self, package_id: &str) -> PathBuf {
@@ -81,18 +100,25 @@ impl StorageModule {
         self.directory.join(format!("{name}.json"))
     }
 
-    fn locked<T>(&self, package_id: &str, work: impl FnOnce(&Path) -> T) -> T {
+    fn locked<T>(&self, package_id: &str, work: impl FnOnce(&Path) -> T) -> std::io::Result<T> {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.directory)?;
         let file = self.file_for(package_id);
-        let lock = lock_for(&file);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        work(&file)
+        let _guard = lock_for(&file)?;
+        Ok(work(&file))
     }
 
     fn write(&self, file: &Path, store: &Object) -> bool {
+        self.write_guarded(file, store, || true).unwrap_or(false)
+    }
+
+    // Revalidate after the temporary file is durable, while the cross-process
+    // transaction lock is still held, immediately before publishing it.
+    fn write_guarded(&self, file: &Path, store: &Object, owner_is_current: impl FnOnce() -> bool) -> Result<bool, String> {
         let text = stringify_object(store);
         if text.len() > MAXIMUM_TOTAL_BYTES {
-            return false;
+            return Ok(false);
         }
+        let mut revoked = false;
         let temporary = file.with_extension("json.tmp");
         let written = (|| -> std::io::Result<()> {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.directory)?;
@@ -101,12 +127,17 @@ impl StorageModule {
             let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
             output.write_all(text.as_bytes())?;
             output.sync_all()?;
+            if !owner_is_current() {
+                revoked = true;
+                return Err(std::io::Error::other("Storage owner revoked"));
+            }
             std::fs::rename(&temporary, file)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        written.is_ok()
+        if revoked { return Err("[storage:cancelled]".into()); }
+        Ok(written.is_ok())
     }
 }
 
@@ -116,6 +147,12 @@ impl NativeModule for StorageModule {
     }
 
     fn call(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>) -> HostResult {
+        self.call_guarded(request, operation, payload, || true)
+    }
+}
+
+impl StorageModule {
+    pub fn call_guarded(&self, request: &ExecutionRequest<'_>, operation: &str, payload: Option<&str>, owner_is_current: impl Fn() -> bool) -> HostResult {
         let arguments = match payload {
             Some(payload) => parse_object(payload)?,
             None => Object::new(),
@@ -126,7 +163,10 @@ impl NativeModule for StorageModule {
             return Ok(Some("false".into()));
         }
         let flag = |value: bool| Ok(Some(if value { "true" } else { "false" }.to_owned()));
-        self.locked(&request.package_id, |file| match operation {
+        self.locked(&request.package_id, |file| {
+            let current = || !request.session.finished() && owner_is_current();
+            if !current() { return Err("[storage:cancelled]".into()); }
+            match operation {
             "storage.get" => Ok(Some(match read(file).opt_object(&key) {
                 Some(entry) if valid_key(&key) => stringify_object(entry),
                 _ => "null".into(),
@@ -147,7 +187,7 @@ impl NativeModule for StorageModule {
                     return flag(false);
                 }
                 store.insert(key.clone(), json!({ "t": kind, "v": value }));
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
             "storage.cas" => {
                 let value = arguments.opt_string("v");
@@ -166,7 +206,7 @@ impl NativeModule for StorageModule {
                     return flag(false);
                 }
                 store.insert(key.clone(), json!({ "t": kind, "v": value }));
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
             "storage.remove" => {
                 if !valid_key(&key) {
@@ -174,14 +214,18 @@ impl NativeModule for StorageModule {
                 }
                 let mut store = read(file);
                 store.shift_remove(&key);
-                flag(self.write(file, &store))
+                flag(self.write_guarded(file, &store, current)?)
             }
-            "storage.clear" => flag(match std::fs::remove_file(file) {
-                Ok(()) => true,
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            }),
+            "storage.clear" => {
+                if !current() { return Err("[storage:cancelled]".into()); }
+                flag(match std::fs::remove_file(file) {
+                    Ok(()) => true,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                })
+            },
             _ => Err(format!("Unsupported operation {operation}")),
-        })
+            }
+        }).map_err(|_| "[storage:busy]".to_owned())?
     }
 }
 
@@ -207,4 +251,63 @@ fn read(file: &Path) -> Object {
         _ => return Object::new(),
     }
     std::fs::read_to_string(file).ok().and_then(|text| parse_object(&text).ok()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod storage_lock_tests {
+    use super::*;
+    use crate::{MemoryPackageFiles, PreparedPackage};
+
+    #[test]
+    fn independent_process_cannot_enter_held_storage_transaction() {
+        const CHILD: &str = "SW_TEST_STORAGE_LOCK_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(path);
+            assert!(lock_for(&path).is_err(), "another process bypassed the storage lock");
+            return;
+        }
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random test directory");
+        let directory = std::env::temp_dir().join(format!("sw-storage-lock-{}-{}", std::process::id(), u64::from_ne_bytes(random)));
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("record.json");
+        let lock = lock_for(&file).expect("parent lock");
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "api::storage::storage_lock_tests::independent_process_cannot_enter_held_storage_transaction", "--nocapture"])
+            .env(CHILD, &file).output().unwrap();
+        assert!(outcome.status.success(), "{}", String::from_utf8_lossy(&outcome.stdout));
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"), "child test did not execute");
+        drop(lock);
+        assert!(lock_for(&file).is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn revoked_owner_cannot_mutate_storage_and_lock_is_released() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random test directory");
+        let directory = std::env::temp_dir().join(format!("sw-storage-owner-{}-{}", std::process::id(), u64::from_ne_bytes(random)));
+        let storage = StorageModule::new(&directory);
+        let prepared = PreparedPackage::default();
+        let files = MemoryPackageFiles::default();
+        let mut request = ExecutionRequest::new(&prepared, &files);
+        request.package_id = "a".into();
+        assert!(storage.set_string("a", "count", "1"));
+        let data = r#"{"key":"count","t":"s","expected":"1","v":"2"}"#;
+        assert!(storage.call_guarded(&request, "storage.cas", Some(data), || false).is_err());
+        assert_eq!(storage.get_string("a", "count"), "1");
+        // The first check passes, but authority is revoked before publication.
+        let checks = std::cell::Cell::new(0);
+        let revoked = storage.call_guarded(&request, "storage.cas", Some(data), || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert_eq!(revoked.unwrap_err(), "[storage:cancelled]");
+        assert_eq!(storage.get_string("a", "count"), "1");
+        assert!(!storage.file_for("a").with_extension("json.tmp").exists());
+        assert_eq!(storage.call_guarded(&request, "storage.cas", Some(data), || true).unwrap().as_deref(), Some("true"));
+        assert_eq!(storage.get_string("a", "count"), "2");
+        assert_eq!(storage.get_string("b", "count"), "");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

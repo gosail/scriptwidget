@@ -139,7 +139,7 @@ public sealed partial class CallContext(
 
     public static bool IsOwner(string value) => Owner().IsMatch(value);
 
-    public static CallContext From(ExecutionRequest request)
+    public static CallContext From(ExecutionRequest request, Func<bool>? live = null, CancellationToken? cancellation = null)
     {
         var manifest = request.Prepared.Manifest;
         List<string> Strings(string key) => manifest.OptArray(key)?.Select(item => item?.AsText() ?? "").ToList() ?? [];
@@ -156,8 +156,8 @@ public sealed partial class CallContext(
             isLiveActivity: RuntimePolicy.IsLiveActivity(request),
             dataQuery: () => request.Session.AddDataQuery() <= MaximumDataQueries,
             networkRequest: () => request.Session.AddNetworkRequest() <= MaximumNetworkRequests,
-            active: () => !request.Session.Finished,
-            cancellation: request.Session.Cancellation.Token);
+            active: () => !request.Session.Finished && (live?.Invoke() ?? true) && !(cancellation?.IsCancellationRequested ?? false),
+            cancellation: cancellation ?? request.Session.Cancellation.Token);
     }
 }
 
@@ -298,22 +298,32 @@ public sealed class PrivateFile(string path, int maximumBytes)
     }
 
     /// <summary>Writes the text through a temporary file and an atomic rename. False when it exceeds the bound or the disk refuses it.</summary>
-    public bool Write(string text)
+    public bool Write(string text) => WriteGuarded(text, () => true);
+
+    public bool WriteGuarded(string text, Func<bool> current)
     {
         var bytes = Encoding.UTF8.GetBytes(text);
         if (bytes.Length > maximumBytes) return false;
-        var temporary = Path + ".tmp";
+        var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             if (System.IO.Path.GetDirectoryName(Path) is { Length: > 0 } parent) Directory.CreateDirectory(parent);
-            File.WriteAllBytes(temporary, bytes);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            if (!current()) return false;
             File.Move(temporary, Path, overwrite: true);
             return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            try { File.Delete(temporary); } catch (Exception inner) when (inner is IOException or UnauthorizedAccessException) { }
             return false;
+        }
+        finally
+        {
+            try { File.Delete(temporary); } catch (Exception inner) when (inner is IOException or UnauthorizedAccessException) { }
         }
     }
 

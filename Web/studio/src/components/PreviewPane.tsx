@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { InterfacePreview } from "@/components/InterfacePreview";
 import { deviceProfiles } from "../../../preview-engine/src/render/profiles.js";
 import type { RenderingMode, WidgetSize } from "../../../preview-engine/src/types.js";
 import { Badge } from "@/components/ui/badge";
@@ -19,6 +20,7 @@ export type DetailTab = "problems" | "console" | "package" | "fixtures";
 
 interface PreviewPaneProps {
   project: Project;
+  interfaceSelected?: boolean;
   settings: PreviewSettings;
   families: WidgetSize[];
   onSettings(change: PreviewSettingsChange): void;
@@ -137,7 +139,7 @@ function PackageSummary({ report }: { report: PackageReport }) {
   );
 }
 
-export function PreviewPane({ project, settings, families, onSettings, appearancePreference, onAppearancePreference, preview, report, fixtures, onFixtures, tab, onTab, guide, className }: PreviewPaneProps) {
+export function PreviewPane({ project, interfaceSelected = false, settings, families, onSettings, appearancePreference, onAppearancePreference, preview, report, fixtures, onFixtures, tab, onTab, guide, className }: PreviewPaneProps) {
   let transitionDates: string[] = [];
   try { transitionDates = timelinePreview(report.manifest, settings.timelineDate).plan.entries.slice(1).map((entry) => entry.date); } catch { /* Package problems explain invalid schedules. */ }
   const errors = preview.problems.filter((item) => item.severity === "error").length;
@@ -180,9 +182,11 @@ export function PreviewPane({ project, settings, families, onSettings, appearanc
   return (
     <section className={cn("flex min-h-0 min-w-0 flex-col overflow-auto bg-sidebar", className)} aria-label="Preview">
       {guide}
-      {!guide && controls}
-      <Stage output={preview.output} guided={!!guide} />
-      <p id="preview-status" className="border-b px-3 py-2 text-xs text-muted-foreground">{statusText(preview.output)}</p>
+      {!guide && !interfaceSelected && controls}
+      {interfaceSelected ? <InterfacePreview key={project.id} project={project} /> : <>
+        <Stage output={preview.output} guided={!!guide} />
+        <p id="preview-status" className="border-b px-3 py-2 text-xs text-muted-foreground">{statusText(preview.output)}</p>
+      </>}
       {guide && <details className="shrink-0 border-b">
         <summary className="cursor-pointer px-3 py-2 text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px]">Preview settings</summary>
         {controls}

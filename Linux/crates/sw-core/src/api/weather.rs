@@ -252,6 +252,8 @@ impl WeatherModule {
     }
 
     pub fn forecast(&self, context: &CallContext, options: Option<&Object>) -> Result<Object, SystemReject> {
+        let require_live = || if context.is_active() { Ok(()) } else { Err(SystemServiceError::ScopeChanged.reject()) };
+        require_live()?;
         system_gate::check(context, Self::PERMISSION, false)?;
         let query = WeatherOptions::parse(options.unwrap_or(&Object::new()))?;
         if !context.allows_host(WeatherOptions::HOST) {
@@ -264,6 +266,7 @@ impl WeatherModule {
             let stored = cache.read().ok().flatten();
             weather_rules::from_cache(stored.as_deref(), &query, (self.clock)())
         };
+        require_live()?;
         if let Some(fresh) = cached.as_ref().filter(|cached| !cached.opt_bool("isStale", false)) {
             return Ok(fresh.clone());
         }
@@ -275,6 +278,7 @@ impl WeatherModule {
             let headers = [("User-Agent".to_owned(), self.user_agent.clone())];
             let allow_redirect = |target: &Url| context.is_active() && context.allows_host(target.host_str().unwrap_or(""));
             let response = self.transport.get(&query.url(), &headers, Self::TIMEOUT_MILLISECONDS, &allow_redirect, None).map_err(|_| unavailable())?;
+            require_live()?;
             system_gate::validate(context, Self::PERMISSION, false)?;
             if !context.allows_host(WeatherOptions::HOST) || response.status != 200 {
                 return Err(unavailable());
@@ -286,13 +290,15 @@ impl WeatherModule {
             }
             let written = {
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                cache.write(&encoded)
+                cache.write_guarded(&encoded, || context.is_active())
             };
+            require_live()?;
             if !written {
                 return Err(unavailable());
             }
             Ok(normalized)
         })();
+        require_live()?;
         match (fetched, cached) {
             (Err(_), Some(stale)) => Ok(stale),
             (outcome, _) => outcome,

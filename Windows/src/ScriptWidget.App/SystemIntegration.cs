@@ -59,13 +59,17 @@ internal static class Studio
     }
 
     /// <summary>Opens the management window, optionally on a package.</summary>
-    public static void Open(string? packageName = null)
+    public static void Open(string? packageName = null) => Start("--open", packageName);
+
+    public static void OpenInterface(string installation) => Start("--interface", installation);
+
+    private static void Start(string argument, string? packageName)
     {
         if (Path() is not { } executable) { Log.Write("management window program not found"); return; }
         try
         {
             var start = new ProcessStartInfo(executable) { UseShellExecute = false };
-            if (packageName is not null) { start.ArgumentList.Add("--open"); start.ArgumentList.Add(packageName); }
+            if (packageName is not null) { start.ArgumentList.Add(argument); start.ArgumentList.Add(packageName); }
             Process.Start(start)?.Dispose();
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException) { Log.Write($"management window: {error.Message}"); }

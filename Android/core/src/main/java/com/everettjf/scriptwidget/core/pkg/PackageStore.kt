@@ -6,7 +6,16 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -36,12 +45,64 @@ data class PackageInfo(
  * it. Package names follow [PackageNames.isValid], and a name is usable only when no other
  * library entry has the same identity after case folding and NFC normalization.
  *
- * Mutations are serialized per store instance; use one instance per library.
+ * Transactions are serialized across cooperating processes by a persistent
+ * library-specific file lock outside both the inventory and staging.
  */
 class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: ArchiveLimits = ArchiveLimits()) {
     private val library: Path = libraryRoot.toPath().toAbsolutePath().normalize()
     private val staging: Path = stagingRoot.toPath().toAbsolutePath().normalize()
-    private val lock = Any()
+    private fun <T> withLibraryLock(block: () -> T): T {
+        // POSIX file locks can be released by closing another channel for
+        // the same file in this process. Serialize before opening channels.
+        val local = processLocks.computeIfAbsent(library) { ReentrantLock() }
+        try {
+            if (!local.tryLock(2, TimeUnit.SECONDS))
+                throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library is busy.")
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library lock was interrupted.", error)
+        }
+        try { return withFileLease(block) }
+        finally { local.unlock() }
+    }
+
+    private fun <T> withFileLease(block: () -> T): T {
+        val parent = library.parent ?: throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library has no parent.")
+        val digest = MessageDigest.getInstance("SHA-256").digest(library.toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
+        val path = parent.resolve(".scriptwidget-package-$digest.lock")
+        val channel = try {
+            Files.createDirectories(parent)
+            if (SafeFiles.realDirectory(parent) == null) throw IOException("Invalid library parent")
+            // A stable lock inode must never be unlinked by normal cleanup.
+            try { Files.createFile(path) } catch (_: FileAlreadyExistsException) { }
+            if (SafeFiles.attributes(path)?.isRegularFile != true) throw IOException("Invalid library lock")
+            FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        } catch (error: IOException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library could not be locked.", error)
+        } catch (error: SecurityException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library could not be locked.", error)
+        }
+        return channel.use { opened ->
+            val started = System.nanoTime()
+            while (true) {
+                val lease = try { opened.tryLock() }
+                    catch (_: OverlappingFileLockException) { null }
+                    catch (error: IOException) {
+                        throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library could not be locked.", error)
+                    }
+                if (lease != null) return@use lease.use { block() }
+                if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(2))
+                    throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library is busy.")
+                try { Thread.sleep(10) } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget library lock was interrupted.", error)
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw IllegalStateException("Unreachable")
+        }
+    }
 
     /** Installed packages sorted by name. Entries that are links, files, invalid or ambiguous names are not packages. */
     fun list(): List<PackageInfo> {
@@ -61,7 +122,9 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      *
      * @throws PackageException `invalid_name` when [recommended] is invalid or no name is free.
      */
-    fun uniqueName(recommended: String): String = synchronized(lock) {
+    fun uniqueName(recommended: String): String = withLibraryLock { uniqueNameLocked(recommended) }
+
+    private fun uniqueNameLocked(recommended: String): String {
         requireValid(recommended)
         val identities = libraryNames().mapTo(HashSet(), PackageNames::identity)
         fun available(name: String) = PackageNames.isValid(name) && PackageNames.identity(name) !in identities
@@ -105,7 +168,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
             PackageFileWriter.write(prepared, entry, source)
             PackageFileWriter.write(prepared, PackageManifests.FILE_NAME, manifestBytes)
             PackageTree.validate(prepared, limits)
-            synchronized(lock) {
+            withLibraryLock {
                 if (!free(name)) throw PackageException(PackageErrors.PACKAGE_EXISTS, "A package with this name already exists.")
                 SafeFiles.publish(prepared, library.resolve(name))
             }
@@ -151,8 +214,8 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
             }
             requireValid(name)
             validate?.invoke(files)
-            synchronized(lock) {
-                val installed = uniqueName(name)
+            withLibraryLock {
+                val installed = uniqueNameLocked(name)
                 extracted.moveTo(library.resolve(installed).toFile())
                 info(installed, library.resolve(installed))
             }
@@ -164,7 +227,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      * with a generated `widget.json` (the installed package is not modified); a package whose
      * present manifest is unreadable is not exported.
      */
-    fun exportArchive(name: String, output: OutputStream) {
+    fun exportArchive(name: String, output: OutputStream) = withLibraryLock {
         val directory = existing(name)
         val files = DiskPackageFiles(directory.toFile())
         val extras = HashMap<String, ByteArray>()
@@ -183,18 +246,18 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      * dot-files are not copied. A Package 2.0 copy gets a fresh `id` and its new name; a legacy
      * package stays legacy (`ScriptManager.duplicateScript`).
      */
-    fun duplicate(name: String): PackageInfo {
+    fun duplicate(name: String): PackageInfo = withLibraryLock {
         val source = existing(name)
         PackageTree.validate(source, limits)
         val files = DiskPackageFiles(source.toFile())
         val manifest = if (manifestPresent(source)) readManifest(files) else null
-        return staged("duplicate") { prepared ->
+        staged("duplicate") { prepared ->
             for (path in files.paths()) {
                 val bytes = files.readBytes(path, limits.maximumFileBytes) ?: throw PackageException(PackageErrors.UNSAFE_FILE, "Package file could not be verified.")
                 PackageFileWriter.write(prepared, path, bytes)
             }
-            synchronized(lock) {
-                val copy = uniqueName(PackageNames.withSuffix(name, " Remix"))
+            run {
+                val copy = uniqueNameLocked(PackageNames.withSuffix(name, " Remix"))
                 if (manifest != null) {
                     manifest.put("id", PackageManifests.freshId()).put("name", copy)
                     PackageFileWriter.write(prepared, PackageManifests.FILE_NAME, PackageManifests.encode(manifest))
@@ -210,7 +273,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      * Renames a package directory atomically. The manifest is left unchanged, as in Swift.
      * [newName] must be valid and free; a change of case only is refused as ambiguous.
      */
-    fun rename(name: String, newName: String): PackageInfo = synchronized(lock) {
+    fun rename(name: String, newName: String): PackageInfo = withLibraryLock {
         val source = existing(name)
         requireValid(newName)
         if (name != newName) {
@@ -224,7 +287,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      * Deletes a package. The directory first leaves the library with one atomic rename into
      * staging, so it disappears at once; its contents are then removed without following links.
      */
-    fun delete(name: String) = synchronized(lock) {
+    fun delete(name: String) = withLibraryLock {
         val directory = existing(name)
         try {
             val work = SafeFiles.newWorkDirectory(staging, "delete")
@@ -233,10 +296,10 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
             } finally {
                 SafeFiles.deleteTree(work)
             }
-        } catch (_: IOException) {
-            SafeFiles.deleteTree(directory)
-        } catch (_: PackageException) {
-            SafeFiles.deleteTree(directory)
+        } catch (error: IOException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error)
+        } catch (error: PackageException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error)
         }
         if (SafeFiles.occupied(directory)) throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be deleted.")
     }
@@ -245,7 +308,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
      * Atomically writes one file of an installed package. See [PackageFileWriter.write] for the
      * path, link and size rules. A new file is refused once the package holds 500 files.
      */
-    fun writeFile(name: String, relativePath: String, bytes: ByteArray) = synchronized(lock) {
+    fun writeFile(name: String, relativePath: String, bytes: ByteArray) = withLibraryLock {
         val directory = existing(name)
         val files = DiskPackageFiles(directory.toFile())
         if (!files.exists(relativePath) && files.paths().size >= limits.maximumFileCount) {
@@ -341,6 +404,7 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
     }
 
     private companion object {
+        val processLocks = ConcurrentHashMap<Path, ReentrantLock>()
         val entryFile = Regex("\\.(js|jsx)$", RegexOption.IGNORE_CASE)
     }
 }

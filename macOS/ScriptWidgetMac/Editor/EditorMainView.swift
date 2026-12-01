@@ -13,6 +13,8 @@ struct EditorMainView: View {
     @State private var editorID = UUID()
     @State private var selectedFilePath = "main.jsx"
     @State private var widgetConfiguration = StudioWidgetConfiguration()
+    @State private var interfaceDraft: ScriptWidgetInterfaceDraft?
+    @State private var interfaceError: String?
     
     let scriptModel: ScriptModel
     
@@ -29,6 +31,8 @@ struct EditorMainView: View {
         content
             .focusedSceneValue(\.studioEditorTarget, documentID.map { StudioEditorTarget(editorID: editorID, documentID: $0) })
             .navigationTitle(scriptModel.name)
+            .sheet(item: $interfaceDraft) { draft in ScriptWidgetInterfaceView(package: scriptModel.package, draft: draft).frame(minWidth: 720, minHeight: 500) }
+            .alert("Interface", isPresented: Binding(get: { interfaceError != nil }, set: { if !$0 { interfaceError = nil } })) { Button("OK", role: .cancel) { interfaceError = nil } } message: { Text(interfaceError ?? "") }
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Button(action: {
@@ -42,6 +46,34 @@ struct EditorMainView: View {
                     .help(panelLayoutModeVertical ? "Place preview below editor" : "Place preview beside editor")
                 }
                 
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Button("Enable / disable app.jsx") {
+                            guard let documentID else { return }
+                            EditorService.save(target: StudioEditorTarget(editorID: editorID, documentID: documentID)) { ok in
+                                guard ok else { interfaceError = "Save failed."; return }
+                                let result = ScriptWidgetInterfacePackage.toggle(scriptModel.package)
+                                if !result.0 { interfaceError = result.1 }
+                                else { selectedFilePath = scriptModel.package.readManifest()?.entry ?? "main.jsx"; NotificationCenter.default.post(name: ImageDataObject.refreshNotification, object: nil) }
+                            }
+                        }
+                        Button("Preview draft") {
+                            guard let documentID else { return }
+                            let path = selectedFilePath
+                            EditorService.requestSnapshot(target: StudioEditorTarget(editorID: editorID, documentID: documentID)) { snapshot in
+                                guard let snapshot, selectedFilePath == path else { interfaceError = "Editor content unavailable."; return }
+                                interfaceDraft = ScriptWidgetInterfaceDraft(path: path, content: snapshot.content)
+                            }
+                        }
+                        Button("Save & open Interface") {
+                            guard let documentID else { return }
+                            EditorService.save(target: StudioEditorTarget(editorID: editorID, documentID: documentID)) { ok in
+                                guard ok, ScriptWidgetInterfacePackage.isEnabled(scriptModel.package) else { interfaceError = "Save failed or Interface is disabled."; return }
+                                ScriptWidgetInterfaceWindow.open(scriptModel.package)
+                            }
+                        }
+                    } label: { Label("Interface", systemImage: "rectangle.on.rectangle") }
+                }
                 ToolbarItem(placement: .automatic) {
                     ButtonOfficalSite()
                 }

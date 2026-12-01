@@ -423,6 +423,41 @@ class PackageStoreTest {
     }
 
     @Test
+    fun independentStoreCannotPublishWhileLibraryFileLockIsHeld() {
+        store.create("Widget", source)
+        val lock = temporary.root.listFiles()!!.single {
+            it.name.startsWith(".scriptwidget-package-") && it.name.endsWith(".lock")
+        }
+        val other = PackageStore(library, staging)
+        java.nio.channels.FileChannel.open(lock.toPath(), java.nio.file.StandardOpenOption.WRITE).use { channel ->
+            channel.lock().use {
+                assertCode(PackageErrors.STORAGE_UNAVAILABLE) {
+                    other.writeFile("Widget", "main.jsx", "changed".toByteArray())
+                }
+                assertEquals(source, File(library, "Widget/main.jsx").readText())
+            }
+        }
+        other.writeFile("Widget", "main.jsx", "changed".toByteArray())
+        assertEquals("changed", File(library, "Widget/main.jsx").readText())
+        assertTrue(lock.isFile)
+        assertTrue(stagingTree().isEmpty())
+    }
+
+    @Test
+    fun failedDeleteStagingPreservesInstalledPackage() {
+        store.create("Widget", source)
+        store.writeFile("Widget", "notes.txt", "keep".toByteArray())
+        val manifest = File(library, "Widget/widget.json").readText()
+        assertTrue(staging.delete())
+        staging.writeText("not a directory")
+        assertCode(PackageErrors.STORAGE_UNAVAILABLE) { store.delete("Widget") }
+        assertEquals(source, File(library, "Widget/main.jsx").readText())
+        assertEquals(manifest, File(library, "Widget/widget.json").readText())
+        assertEquals("keep", File(library, "Widget/notes.txt").readText())
+        assertEquals(listOf("Widget"), names())
+    }
+
+    @Test
     fun deleteRemovesThePackageWithoutFollowingLinks() {
         store.create("Widget", source)
         val keep = temporary.newFolder("keep")

@@ -132,6 +132,40 @@ public sealed partial class PackageCompiler : IDisposable
         return PreparedPackage.FromJson(prepared);
     }
 
+    /// <summary>Prepare an explicitly enabled app.jsx using the existing compiler lane and cache.</summary>
+    public JsonObject PrepareInterface(IPackageFiles files)
+    {
+        var paths = files.Paths().Take(4097).ToArray();
+        if (paths.Length > 4096) throw new RuntimeError("resourceLimit", "Too many interface files");
+        var text = new JsonObject();
+        var binaries = new JsonArray();
+        long total = 0;
+        foreach (var path in paths)
+        {
+            if (path.Split('/').Any(part => part.StartsWith('.') || part.Equals("__build", StringComparison.OrdinalIgnoreCase) || part.Equals("__compiled", StringComparison.OrdinalIgnoreCase))) continue;
+            var content = IsTextFile(path) ? files.ReadText(path) : null;
+            if (content is null) binaries.Append(path);
+            else
+            {
+                var size = System.Text.Encoding.UTF8.GetByteCount(content);
+                total += size;
+                if (size > 2 * 1024 * 1024 || total > 8 * 1024 * 1024) throw new RuntimeError("resourceLimit", "Interface files exceed the resource budget");
+                text[path] = content;
+            }
+        }
+        var job = Json.Stringify(new JsonObject { ["files"] = text, ["binaries"] = binaries });
+        string? output;
+        try { output = OnCompilerThread(current => { current.SetDeadline(CompileTimeoutMilliseconds); return current.Call("__swPrepareInterface", job); }); }
+        catch (JsException error) { throw new RuntimeError(error.Interrupted ? "resourceLimit" : "internalError", error.Message); }
+        var result = Json.ParseObject(output ?? throw new RuntimeError("internalError", "Compiler returned nothing"));
+        if (!result.OptBoolean("ok"))
+        {
+            var error = result.OptObject("error");
+            throw new RuntimeError(error?.OptStringOrNull("kind") ?? "internalError", error?.OptStringOrNull("message") ?? "Interface could not be prepared");
+        }
+        return result;
+    }
+
     /// <summary>Returns {ok, manifest?, error?, issues[]} from the shared manifest validator.</summary>
     public JsonObject ValidateManifest(string manifestText, IEnumerable<string> paths)
     {

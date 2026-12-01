@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 use sw_core::compiler::is_text_file;
 use sw_core::json::ObjectExt;
@@ -69,6 +69,7 @@ pub struct WidgetCard {
     /// False when `widget.json` is present but cannot be read: such a package is listed and can be removed, nothing else.
     pub readable: bool,
     pub installation: String,
+    pub has_interface: bool,
 }
 
 impl WidgetCard {
@@ -170,9 +171,359 @@ pub struct Studio {
     skills: sw_core::skills::SkillStore,
     /// One run at a time: previews are asked for from several threads.
     engine: Mutex<()>,
+    /// Shared by all interface windows; reopening a window does not reset throttling.
+    interface_refreshes: Mutex<HashMap<String, std::time::Instant>>,
+}
+
+
+/// App-only state. Native grants are scoped to one resolved installation;
+/// the QuickJS realm is never used for a Widget render.
+pub(crate) struct InterfaceSession {
+    pub executor: Arc<sw_core::NativeInterfaceExecutor>,
+    pub title: String,
+    pub close_requested: Arc<AtomicBool>,
+    pub image_reader: Option<Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>>,
+}
+struct InstalledInterfaceRpc {
+    studio: Arc<Studio>,
+    package: InstalledPackage,
+    prepared: sw_core::PreparedPackage,
+    owner: Arc<dyn Fn() -> bool + Send + Sync>,
+    close_requested: Arc<AtomicBool>,
+    network_requests: Arc<std::sync::atomic::AtomicU32>,
+    data_queries: Arc<std::sync::atomic::AtomicU32>,
+}
+impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
+    fn methods(&self) -> Vec<String> {
+        let mut methods: Vec<String> = sw_core::interface_storage::INTERFACE_STORAGE_METHODS.iter().copied()
+            .chain(["ui.close", "ui.reloadWidget"]).map(str::to_owned).collect();
+        if self.prepared.manifest.as_ref().and_then(|manifest| manifest.opt_array("permissions"))
+            .is_some_and(|permissions| permissions.iter().any(|value| value.as_str() == Some("network"))) {
+            methods.push("http.request".into());
+        }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let context = sw_core::api::support::CallContext::from_request(&request);
+        if sw_core::api::support::system_gate::validate(&context, "notifications", false).is_ok() {
+            methods.extend(["notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel"].map(str::to_owned));
+        }
+        if sw_core::api::support::system_gate::validate(&context, "weather", false).is_ok()
+            && context.allows_host(sw_core::api::weather::WeatherOptions::HOST) {
+            methods.push("weather.forecast".into());
+        }
+        if sw_core::api::music::MusicModule::permitted(&context) {
+            methods.extend(["music.authorizationStatus", "music.current"].map(str::to_owned));
+        }
+        methods
+    }
+    fn invoke(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        self.invoke_with_action(method, args, cancelled, None, done);
+    }
+    fn invoke_with_action(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, action: Option<sw_core::interface::InterfaceActionLease>, done: sw_core::RpcCompletion) {
+        if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
+        if method == "http.request" {
+            self.start_http(args, cancelled, done);
+            return;
+        }
+        if method == "weather.forecast" {
+            self.start_weather(args, cancelled, done);
+            return;
+        }
+        if matches!(method, "music.authorizationStatus" | "music.current") {
+            self.start_music(method, args, cancelled, done);
+            return;
+        }
+        if matches!(method, "notifications.status" | "notifications.pending" | "notifications.schedule" | "notifications.cancel") {
+            self.start_notification(method, args, cancelled, action, done);
+            return;
+        }
+        let result = if method == "ui.close" && args.is_null() {
+            self.close_requested.store(true, Ordering::Release);
+            Ok(serde_json::Value::Bool(true))
+        } else if method == "ui.reloadWidget" && args.is_null() {
+            let allowed = self.studio.reserve_interface_refresh(&self.package.installation);
+            if !allowed {
+                Ok(serde_json::Value::Bool(false))
+            } else if cancelled.load(Ordering::Acquire) || !(self.owner)() {
+                Err("[interface:identity_changed]".into())
+            } else {
+                let cli = crate::service::command_line(|name| std::env::var_os(name), std::env::current_exe().ok().as_deref());
+                Ok(serde_json::Value::Bool(crate::service::refresh_installation(&cli, &self.package.installation, std::time::Duration::from_secs(2))))
+            }
+        } else if sw_core::interface_storage::INTERFACE_STORAGE_METHODS.contains(&method) {
+            let files = self.package.files();
+            let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+            request.package_id = self.package.installation.clone();
+            sw_core::interface_storage::invoke_interface_storage(self.studio.runtime.storage(), &request, method, args, || !cancelled.load(Ordering::Acquire) && (self.owner)())
+        } else { Err("[interface:bridge_denied]".into()) };
+        if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); }
+        else { done(result); }
+    }
+}
+
+impl InstalledInterfaceRpc {
+    fn start_weather(&self, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::CallContext;
+        if !args.is_object() { done(Err("[invalid_options]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let network = self.network_requests.clone();
+        let context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            move || network.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_NETWORK_REQUESTS).then_some(count + 1)).is_ok(),
+            move || !cancelled.load(Ordering::Acquire) && owner(),
+        );
+        let module = self.studio.runtime.weather_module();
+        sw_core::api::support::run_detached(move || {
+            done(module.forecast(&context, args.as_object()).map(serde_json::Value::Object).map_err(|error| error.0));
+        });
+    }
+
+    fn start_music(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::CallContext;
+        if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            || false, move || !cancelled.load(Ordering::Acquire) && owner(),
+        );
+        let module = sw_core::api::music::MusicModule::new(Arc::new(sw_core::api::music::MprisPlatform::new(self.studio.runtime.system().bus.clone())));
+        let method = method.to_owned();
+        let execution = request.session.clone();
+        sw_core::api::support::run_detached(move || {
+            done(module.interface_read(&context, &execution, &method).map_err(|error| error.0));
+        });
+    }
+
+    // Writes require a native action lease, not a script-supplied flag.
+    fn start_notification(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, action: Option<sw_core::interface::InterfaceActionLease>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::CallContext;
+        let writing = matches!(method, "notifications.schedule" | "notifications.cancel");
+        if writing && !action.as_ref().is_some_and(|lease| lease.is_active()) {
+            done(Err("[interface:user_action_required]".into())); return;
+        }
+        if !match method {
+            "notifications.schedule" => args.is_object(),
+            "notifications.cancel" => args.is_string(),
+            _ => args.is_null(),
+        } { done(Err("[interface:invalid_arguments]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let alive = {
+            let owner = owner.clone();
+            let cancelled = cancelled.clone();
+            move || !cancelled.load(Ordering::Acquire) && owner() &&
+                (!writing || action.as_ref().is_some_and(|lease| lease.is_active()))
+        };
+        let mut context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            || false, alive,
+        );
+        context.is_action = writing;
+        let system = self.studio.runtime.system();
+        let module = sw_core::api::notifications::NotificationsModule::new(system.notification_platform.clone(), system.notifications.clone(), system.grants.clone());
+        let method = method.to_owned();
+        sw_core::api::support::run_detached(move || {
+            if !context.is_active() { done(Err("[interface:cancelled]".into())); return; }
+            let result = match method.as_str() {
+                "notifications.schedule" => module.schedule(&context, args.as_object()),
+                "notifications.cancel" => module.cancel(&context, Some(&args)),
+                _ => module.interface_read(&context, &method),
+            };
+            done(result.map_err(|error| error.0));
+        });
+    }
+
+    fn start_http(&self, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        let Some(job) = args.as_object() else { done(Err("[interface:invalid_arguments]".into())); return; };
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        if !sw_core::api::policy::has_permission(&request, "network") ||
+            self.network_requests.fetch_add(1, Ordering::AcqRel) >= sw_core::api::fetch::MAXIMUM_REQUESTS {
+            done(Err("[interface:bridge_denied]".into())); return;
+        }
+        let session = request.session.clone();
+        let (completion, answers) = sw_core::executor::Completion::detached(session.clone());
+        // Reuse Widget's native fetch module, including declared domains,
+        // vetted addresses, redirect checks and bounded worker pool.
+        sw_core::NativeModule::start(self.studio.runtime.fetch_module(), &request, "http.request", Some(job), completion);
+        let owner = self.owner.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let result = loop {
+                if cancelled.load(Ordering::Acquire) || !owner() {
+                    break Err("[interface:cancelled]".into());
+                }
+                if std::time::Instant::now() >= deadline {
+                    break Err("[interface:bridge_timeout]".into());
+                }
+                match answers.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok((_, ok, value)) => {
+                        if cancelled.load(Ordering::Acquire) || !owner() {
+                            break Err("[interface:cancelled]".into());
+                        }
+                        if !ok { break Err("[interface:http_failed]".into()); }
+                        break serde_json::from_str(value.as_deref().unwrap_or("null"))
+                            .map_err(|_| "[interface:invalid_response]".to_owned());
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break Err("[interface:http_failed]".into()),
+                }
+            };
+            session.finish();
+            done(result);
+        });
+    }
+}
+
+// Editor previews own a bounded immutable resource snapshot. A missing or
+// over-limit binary remains a manifest path, never a live filesystem handle.
+fn snapshot_interface_preview(files: &DiskPackageFiles, drafts: &[(String, String)], alive: &AtomicBool) -> Result<(MemoryPackageFiles, std::collections::HashSet<String>), StudioError> {
+    const MAX_TEXT: usize = 8 * 1024 * 1024;
+    const MAX_BINARY: usize = 16 * 1024 * 1024;
+    const MAX_ASSET: u64 = 2 * 1024 * 1024;
+    let paths = files.list()?;
+    if paths.len() > 4096 || drafts.len() > 128 {
+        return Err(StudioError("Invalid preview source.".into()));
+    }
+    let mut edits = HashMap::new();
+    let mut draft_bytes = 0usize;
+    for (path, content) in drafts {
+        if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+        draft_bytes = draft_bytes.saturating_add(content.len());
+        if !paths.contains(path) || !is_text_file(path) || content.len() > 512 * 1024 ||
+            draft_bytes > MAX_TEXT || path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) ||
+            edits.insert(path.as_str(), content.as_str()).is_some() {
+            return Err(StudioError("Invalid or duplicate preview source.".into()));
+        }
+    }
+    let mut text = HashMap::new();
+    let mut binary = HashMap::new();
+    let mut image_paths = std::collections::HashSet::new();
+    let (mut total, mut binary_total) = (0usize, 0usize);
+    for path in paths {
+        if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+        if path.split('/').any(|part| part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")) { continue; }
+        let content = if let Some(content) = edits.get(path.as_str()) { Some((*content).to_owned()) } else if is_text_file(&path) { files.read_text(&path) } else { None };
+        if let Some(content) = content {
+            total = total.saturating_add(content.len());
+            if content.len() > MAX_ASSET as usize || total > MAX_TEXT { return Err(StudioError("Preview exceeds resource budget.".into())); }
+            text.insert(path, content);
+        } else {
+            let image = files.read_interface_image(&path);
+            if image.is_some() { image_paths.insert(path.clone()); }
+            let bytes = image.or_else(|| (!is_text_file(&path)).then(|| files.read_bytes_up_to(&path, MAX_ASSET)).flatten()).unwrap_or_default();
+            binary_total = binary_total.saturating_add(bytes.len());
+            if binary_total > MAX_BINARY { return Err(StudioError("Preview binary assets exceed resource budget.".into())); }
+            binary.insert(path, bytes);
+        }
+    }
+    if !text.contains_key("app.jsx") { return Err(StudioError("Create app.jsx first.".into())); }
+    let mut manifest: serde_json::Value = serde_json::from_str(text.get("widget.json").ok_or_else(|| StudioError("Missing widget.json.".into()))?)
+        .map_err(|error| StudioError(error.to_string()))?;
+    let object = manifest.as_object_mut().ok_or_else(|| StudioError("Invalid manifest.".into()))?;
+    if !object.contains_key("interface") { object.insert("interface".into(), serde_json::json!({"entry":"app.jsx"})); }
+    text.insert("widget.json".into(), manifest.to_string());
+    if !alive.load(Ordering::Acquire) { return Err(StudioError("Preview closed.".into())); }
+    Ok((MemoryPackageFiles::new(text, binary), image_paths))
 }
 
 impl Studio {
+    fn reserve_interface_refresh(&self, installation: &str) -> bool {
+        let Ok(mut recent) = self.interface_refreshes.lock() else { return false; };
+        let now = std::time::Instant::now();
+        recent.retain(|_, stamp| now.duration_since(*stamp) < std::time::Duration::from_secs(15));
+        if recent.contains_key(installation) || recent.len() >= 1024 { return false; }
+        recent.insert(installation.to_owned(), now);
+        true
+    }
+
+    /// Compile and launch only the currently installed and enabled app.jsx.
+    /// Call off the GPUI thread, because compilation and disk reads can block.
+    pub(crate) fn open_interface_preview(self: &Arc<Self>, installation: &str, drafts: Vec<(String, String)>, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
+        let item = self.library.find_by_installation(installation).ok_or_else(|| StudioError("Widget is no longer installed.".into()))?;
+        let (snapshot, image_paths) = snapshot_interface_preview(&item.files(), &drafts, &alive)?;
+        let snapshot = Arc::new(snapshot);
+        let prepared = self.runtime.compiler().prepare_interface(snapshot.as_ref()).map_err(|error| StudioError(error.message))?;
+        let preview_alive = alive.clone();
+        let image_reader = Arc::new(move |path: &str| {
+            if !preview_alive.load(Ordering::Acquire) || !image_paths.contains(path) { return None; }
+            let bytes = snapshot.read_bytes(path)?;
+            if preview_alive.load(Ordering::Acquire) { Some(bytes) } else { None }
+        });
+        let owner: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || alive.load(Ordering::Acquire));
+        let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, Arc::new(sw_core::interface::IsolatedInterfaceRpc))?);
+        let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
+            .map_err(|error| StudioError(error.to_string()))?;
+        if !started.accepted { return Err(StudioError(started.error.unwrap_or("The draft did not render.".into()))); }
+        Ok((InterfaceSession { executor, title: "Isolated draft preview — simulated reads and temporary storage".into(), close_requested: Arc::new(AtomicBool::new(false)), image_reader: Some(image_reader) }, started))
+    }
+
+    pub(crate) fn open_interface(self: &Arc<Self>, installation: &str, alive: Arc<AtomicBool>) -> Result<(InterfaceSession, sw_core::InterfaceTurn), StudioError> {
+        let item = self.library.find_by_installation(installation).filter(InstalledPackage::has_interface)
+            .ok_or_else(|| StudioError("The widget interface is disabled or no longer installed.".into()))?;
+        let mut prepared = self.runtime.compiler().prepare_interface(&item.files()).map_err(|error| StudioError(error.message))?;
+        let snapshot = prepared.opt_object("fileSnapshot").cloned().ok_or_else(|| StudioError("Missing interface snapshot".into()))?;
+        let expected = Arc::new(snapshot);
+        let studio = self.clone();
+        let owner_id = item.installation.clone();
+        let directory = item.directory.clone();
+        let owner: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            if !alive.load(Ordering::Acquire) { return false; }
+            let Some(current) = studio.library.find_by_installation(&owner_id) else { return false; };
+            if current.directory != directory || !current.has_interface() { return false; }
+            let files = current.files();
+            let paths = files.paths();
+            if paths.len() > 4096 { return false; }
+            let visible: std::collections::HashSet<_> = paths.into_iter().filter(|path|
+                is_text_file(path) && !path.split('/').any(|part|
+                    part.starts_with('.') || part.eq_ignore_ascii_case("__build") || part.eq_ignore_ascii_case("__compiled")
+                )).collect();
+            if visible.len() != expected.len() || !expected.keys().all(|path| visible.contains(path)) {
+                return false;
+            }
+            expected.iter().all(|(path, value)| files.read_text(path).as_deref() == value.as_str())
+        });
+        if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
+        let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
+        let close_requested = Arc::new(AtomicBool::new(false));
+        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: Arc::new(std::sync::atomic::AtomicU32::new(0)), data_queries: Arc::new(std::sync::atomic::AtomicU32::new(0)) });
+        let image_owner = owner.clone();
+        let image_files = item.files();
+        let image_reader = Arc::new(move |path: &str| {
+            if !image_owner() { return None; }
+            let bytes = image_files.read_interface_image(path)?;
+            if image_owner() { Some(bytes) } else { None }
+        });
+        let executor = Arc::new(sw_core::NativeInterfaceExecutor::new(self.runtime.scripts().clone(), owner, rpc)?);
+        let mut system = sw_core::api::system::system_info();
+        let mut device = sw_core::api::system::device_info(sw_core::api::system::Screen::default());
+        // CLI/Widget fallback values do not describe this GPUI window.
+        for name in ["brightness", "thermalState", "reduceMotionEnabled"] { system.remove(name); }
+        device.remove("screen");
+        prepared.insert("hostInfo".into(), serde_json::json!({"system":system,"device":device}));
+        let started = executor.start(serde_json::Value::Object(prepared), serde_json::json!({})).recv_timeout(std::time::Duration::from_secs(8))
+            .map_err(|error| StudioError(format!("Interface startup failed: {error}")))?;
+        if !started.accepted { return Err(StudioError(started.error.unwrap_or("The interface did not render.".into()))); }
+        Ok((InterfaceSession { executor, title: item.display_name(), close_requested, image_reader: Some(image_reader) }, started))
+    }
+
     /// The installation's runtime files and templates, and the user's data folder (`data`, or the environment's).
     pub fn open(data: Option<&Path>) -> Result<Self, StudioError> {
         let resources = Resources::locate()?;
@@ -189,6 +540,7 @@ impl Studio {
             renderer: WidgetRenderer::new(scripts)?,
             skills: sw_core::skills::SkillStore::new(paths.skills()),
             engine: Mutex::new(()),
+            interface_refreshes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -403,8 +755,23 @@ impl Studio {
     }
 
     /// Saves a file through the package store: written beside the old file and renamed over it.
+    /// Explicit opt-in, without discarding an existing interface source.
+    pub fn toggle_interface(&self, name: &str, installation: &str) -> Result<bool, StudioError> {
+        let package = self.installed(name)?;
+        if package.installation != installation { return Err(StudioError("Installation changed.".into())); }
+        let files = package.files();
+        let raw = files.read_text("widget.json").ok_or_else(|| StudioError("A valid widget.json is required.".into()))?;
+        let enable = !package.has_interface();
+        self.library.configure_interface(name, installation, &raw, enable)?;
+        Ok(enable)
+    }
+
     pub fn save_text(&self, name: &str, path: &str, text: &str) -> Result<(), StudioError> {
         Ok(self.library.write_file(name, path, text.as_bytes())?)
+    }
+
+    pub fn save_text_if_current(&self, name: &str, installation: &str, path: &str, expected: &str, text: &str) -> Result<(), StudioError> {
+        Ok(self.library.write_file_if_current(name, installation, path, expected.as_bytes(), text.as_bytes())?)
     }
 
     fn installed(&self, name: &str) -> Result<InstalledPackage, StudioError> {
@@ -497,6 +864,7 @@ fn card(package: &InstalledPackage) -> WidgetCard {
         families: package.families(),
         readable: !package.manifest_present || package.manifest.is_some(),
         installation: package.installation.clone(),
+        has_interface: package.has_interface(),
     }
 }
 
@@ -562,6 +930,38 @@ pub fn write_atomically(target: &Path, bytes: &[u8], mode: u32) -> std::io::Resu
 mod tests {
     use super::*;
     use crate::testing::{Scratch, studio};
+
+    #[test]
+    fn isolated_interface_preview_snapshots_binary_assets_without_live_disk_access() {
+        let scratch = Scratch::new("interface-preview-assets");
+        let app = scratch.write("package/app.jsx", b"saved app");
+        scratch.write("package/widget.json", br#"{"entry":"main.jsx"}"#);
+        scratch.write("package/main.jsx", b"widget");
+        let image = scratch.write("package/assets/photo.png", b"old image");
+        scratch.write("package/assets/data.bin", b"binary");
+        let secret = scratch.write("secret.png", b"private");
+        std::os::unix::fs::symlink(&secret, app.parent().unwrap().join("linked.png")).unwrap();
+        let files = DiskPackageFiles::new(app.parent().unwrap());
+        let alive = AtomicBool::new(true);
+        let drafts = vec![("app.jsx".to_owned(), "draft app".to_owned()), ("main.jsx".to_owned(), "draft widget".to_owned())];
+        let (snapshot, images) = snapshot_interface_preview(&files, &drafts, &alive).unwrap();
+        assert_eq!(snapshot.read_text("main.jsx").as_deref(), Some("draft widget"));
+        assert_eq!(files.read_text("main.jsx").as_deref(), Some("widget"));
+        let duplicate = vec![drafts[0].clone(), drafts[0].clone()];
+        assert!(snapshot_interface_preview(&files, &duplicate, &alive).is_err());
+        let outside = vec![("../secret.png".to_owned(), "draft".to_owned())];
+        assert!(snapshot_interface_preview(&files, &outside, &alive).is_err());
+        std::fs::write(&image, b"new image").unwrap();
+        assert_eq!(snapshot.read_text("app.jsx").as_deref(), Some("draft app"));
+        assert_eq!(snapshot.read_bytes("assets/photo.png").as_deref(), Some(b"old image".as_slice()));
+        assert_eq!(snapshot.read_bytes("assets/data.bin").as_deref(), Some(b"binary".as_slice()));
+        assert!(images.contains("assets/photo.png"));
+        assert!(!images.contains("assets/data.bin") && !images.contains("linked.png"));
+        assert!(!snapshot.exists("linked.png") && !snapshot.exists("../secret.png"));
+        assert_eq!(std::fs::read(&app).unwrap(), b"saved app");
+        alive.store(false, Ordering::Release);
+        assert!(snapshot_interface_preview(&files, &drafts, &alive).is_err());
+    }
 
     #[test]
     fn the_engine_is_shared_between_threads() {

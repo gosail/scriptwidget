@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
@@ -104,6 +105,12 @@ public sealed partial class EditorPage : Page
     {
         if (switching || package is null || Files.SelectedItem is not string selected || selected == path) return;
         await SaveAsync();
+        if (current != saved) {
+            switching = true;
+            Files.SelectedItem = path;
+            switching = false;
+            return;
+        }
         path = selected;
         var text = PackageCompiler.IsTextFile(selected) ? package.Files.ReadText(selected) : null;
         if (text is null)
@@ -132,8 +139,13 @@ public sealed partial class EditorPage : Page
         try
         {
             await SaveAsync();
+            if (current != saved || package is null) return;
             var installed = package;
-            await Task.Run(() => AppServices.Library.WriteFile(installed.Name, name.Replace('\\', '/'), []));
+            var requested = PackagePaths.Normalize(name.Replace('\\', '/'));
+            if (string.Equals(requested, "widget.json", StringComparison.OrdinalIgnoreCase) || installed.Files.Paths().Any(file => string.Equals(file, requested, StringComparison.OrdinalIgnoreCase))) {
+                MainWindow.Current.Notify("A file with this name already exists or is reserved."); return;
+            }
+            await Task.Run(() => AppServices.Library.WriteFile(installed.Name, requested, []));
             LoadFiles(PackagePaths.Normalize(name.Replace('\\', '/')));
         }
         catch (Exception error) when (error is PackageException or IOException or UnauthorizedAccessException)
@@ -208,6 +220,79 @@ public sealed partial class EditorPage : Page
         if (current == saved) MainWindow.Current.Notify(Loc.T("editor.saved"));
     }
 
+    private async void OnToggleInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || switching) return;
+        if (path is { } selected && editor is not null)
+        {
+            if (await editor.ContentAsync() is not { } content || path != selected || package != installed) {
+                MainWindow.Current.Notify("Editor content is unavailable."); return;
+            }
+            current = content;
+            await SaveTextAsync(content);
+            if (path != selected || current != saved || installed.Files.ReadText(selected) != content) return;
+        }
+        try
+        {
+            var latest = AppServices.Library.FindByInstallation(installed.Installation);
+            if (latest is null || latest.Name != installed.Name) throw new InvalidOperationException("Installation changed.");
+            var raw = latest.Files.ReadText("widget.json");
+            if (raw is null || JsonNode.Parse(raw) is not JsonObject manifest) throw new InvalidOperationException("A valid widget.json is required.");
+            var enabling = !latest.HasInterface;
+            if (enabling)
+            {
+                var aliases = latest.Files.Paths().Where(file => file.Equals("app.jsx", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (aliases.Any(file => file != "app.jsx") || aliases.Length > 1) throw new InvalidOperationException("Resolve ambiguous app.jsx filenames first.");
+                if (manifest.ContainsKey("interface")) throw new InvalidOperationException("Repair the existing interface configuration first.");
+                if (aliases.Length == 0) AppServices.Library.WriteFile(latest.Name, "app.jsx", Encoding.UTF8.GetBytes("$render(<vstack><text>Interface</text></vstack>);"));
+                manifest["interface"] = new JsonObject { ["entry"] = "app.jsx" };
+            }
+            else manifest.Remove("interface");
+            if (AppServices.Library.FindByInstallation(installed.Installation)?.Files.ReadText("widget.json") != raw) throw new InvalidOperationException("Manifest changed; reopen the editor.");
+            AppServices.Library.WriteFile(latest.Name, "widget.json", Encoding.UTF8.GetBytes(manifest.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })));
+            package = AppServices.Library.FindByInstallation(installed.Installation);
+            // Do not write old editor contents over the manifest just changed.
+            path = null; saved = current = "";
+            LoadFiles(enabling ? "app.jsx" : "widget.json");
+            MainWindow.Current.Notify(enabling ? "Interface enabled." : "Interface disabled; app.jsx retained.");
+        }
+        catch (Exception error) { MainWindow.Current.Notify(error.Message, InfoBarSeverity.Error); }
+    }
+
+    private async void OnPreviewInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || path is not { } selected || switching || editor is null) return;
+        if (await editor.ContentAsync() is not { } text || path != selected || package != installed) {
+            MainWindow.Current.Notify("Editor content changed or is unavailable."); return;
+        }
+        InterfaceWindow.OpenPreview(installed.Installation, selected, text);
+    }
+
+    private async void OnOpenInterface(object sender, RoutedEventArgs arguments)
+    {
+        if (package is not { } installed || path is not { } selected || switching) return;
+        // A failed editor read must never launch the last saved version as if
+        // it contained the current edits. Binary resources have no editor text.
+        if (PackageCompiler.IsTextFile(selected))
+        {
+            if (editor is null || await editor.ContentAsync() is not { } text)
+            {
+                MainWindow.Current.Notify("Editor content is unavailable. Try again.");
+                return;
+            }
+            current = text;
+            await SaveTextAsync(text);
+            if (path != selected || current != saved || installed.Files.ReadText(selected) != text) return;
+        }
+        var latest = AppServices.Library.Find(installed.Name);
+        if (latest?.Installation != installed.Installation || latest.HasInterface != true)
+        {
+            MainWindow.Current.Notify("Enable app.jsx in widget.json first.");
+            return;
+        }
+        InterfaceWindow.Open(latest.Installation);
+    }
+
     private void OnFormat(object sender, RoutedEventArgs arguments) => editor?.Format();
 
     private async void OnAi(object sender, RoutedEventArgs arguments)
@@ -254,7 +339,7 @@ public sealed partial class EditorPage : Page
     private async void OnBack(object sender, RoutedEventArgs arguments)
     {
         await SaveAsync();
-        MainWindow.Current.ShowLibrary();
+        if (current == saved) MainWindow.Current.ShowLibrary();
     }
 
     // MARK: - Preview

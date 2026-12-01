@@ -26,14 +26,52 @@ public sealed record PackageInfo(string Name, string Directory, bool HasManifest
 /// only when no other library entry has the same identity after case folding and NFC
 /// normalization.
 ///
-/// Mutations are serialized per store instance; use one instance per library.
+/// Transactions are serialized across cooperating processes in the same Windows session.
 /// </summary>
 public sealed partial class PackageStore(string libraryRoot, string stagingRoot, ArchiveLimits? limits = null)
 {
     private readonly string library = SafeFiles.Root(libraryRoot);
     private readonly string staging = SafeFiles.Root(stagingRoot);
     private readonly ArchiveLimits limits = limits ?? new ArchiveLimits();
-    private readonly Lock gate = new();
+    // A kernel mutex is shared by independent Studio/desktop host stores.
+    // Never put a lock file in the package inventory or disposable staging.
+    private static string LockName(string root) => "Local\\ScriptWidget.PackageStore." +
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
+            SafeFiles.Root(root).ToUpperInvariant())));
+
+    private sealed class LibraryLease(Mutex mutex) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { mutex.ReleaseMutex(); }
+            finally { mutex.Dispose(); }
+        }
+    }
+
+    private LibraryLease AcquireLibrary()
+    {
+        Mutex? mutex = null;
+        try
+        {
+            mutex = new Mutex(false, LockName(library));
+            try
+            {
+                if (!mutex.WaitOne(TimeSpan.FromSeconds(2)))
+                    throw new PackageException(PackageErrors.StorageUnavailable, "The widget library is busy.");
+            }
+            catch (AbandonedMutexException)
+            {
+                // The previous process exited. This thread owns the mutex;
+                // normal package boundary/identity checks still apply.
+            }
+            return new LibraryLease(mutex);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or PackageException or System.Security.SecurityException)
+        {
+            mutex?.Dispose();
+            throw new PackageException(PackageErrors.StorageUnavailable, "The widget library could not be locked.", error);
+        }
+    }
 
     [GeneratedRegex(@"\.(js|jsx)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex EntryFile();
@@ -62,7 +100,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// <exception cref="PackageException"><c>invalid_name</c> when <paramref name="recommended"/> is invalid or no name is free.</exception>
     public string UniqueName(string recommended)
     {
-        lock (gate)
+        using (AcquireLibrary())
         {
             RequireValid(recommended);
             var identities = LibraryNames().Select(PackageNames.Identity).ToHashSet(StringComparer.Ordinal);
@@ -114,7 +152,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
             PackageFileWriter.Write(prepared, entry, source);
             PackageFileWriter.Write(prepared, PackageManifests.FileName, manifestBytes);
             PackageTree.Validate(prepared, limits);
-            lock (gate)
+            using (AcquireLibrary())
             {
                 if (!Free(name)) throw new PackageException(PackageErrors.PackageExists, "A package with this name already exists.");
                 SafeFiles.Publish(prepared, SafeFiles.Child(library, name));
@@ -161,7 +199,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
         }
         RequireValid(name);
         validate?.Invoke(files);
-        lock (gate)
+        using (AcquireLibrary())
         {
             var installed = UniqueName(name);
             extracted.MoveTo(SafeFiles.Child(library, installed));
@@ -183,7 +221,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
         if (!ManifestPresent(extracted.Directory) || PackageManifests.StringValue(ReadManifest(files), "id") != expectedId)
             throw new PackageException(PackageErrors.InvalidManifest, "Replacement package identity does not match.");
         validate(files);
-        lock (gate)
+        using (AcquireLibrary())
         {
             var target = Existing(name);
             if (PackageManifests.StringValue(ReadManifest(new DiskPackageFiles(target)), "id") != expectedId)
@@ -214,6 +252,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// </summary>
     public void ExportArchive(string name, Stream output)
     {
+        using var lease = AcquireLibrary();
         var directory = Existing(name);
         var files = new DiskPackageFiles(directory);
         var extras = new Dictionary<string, byte[]>();
@@ -238,6 +277,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// </summary>
     public PackageInfo Duplicate(string name)
     {
+        using var lease = AcquireLibrary();
         var source = Existing(name);
         PackageTree.Validate(source, limits);
         var files = new DiskPackageFiles(source);
@@ -249,7 +289,6 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
                 var bytes = files.ReadBytes(path, limits.MaximumFileBytes) ?? throw new PackageException(PackageErrors.UnsafeFile, "Package file could not be verified.");
                 PackageFileWriter.Write(prepared, path, bytes);
             }
-            lock (gate)
             {
                 var copy = UniqueName(PackageNames.WithSuffix(name, " Remix"));
                 if (manifest is not null)
@@ -271,7 +310,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// </summary>
     public PackageInfo Rename(string name, string newName)
     {
-        lock (gate)
+        using (AcquireLibrary())
         {
             var source = Existing(name);
             RequireValid(newName);
@@ -290,7 +329,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// </summary>
     public void Delete(string name)
     {
-        lock (gate)
+        using (AcquireLibrary())
         {
             var directory = Existing(name);
             try
@@ -307,7 +346,9 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
             }
             catch (Exception error) when (SafeFiles.IsFileError(error) || error is PackageException)
             {
-                SafeFiles.DeleteTree(directory);
+                // Never recursively remove an installed package when its
+                // atomic move fails. Preserve the entire published tree.
+                throw new PackageException(PackageErrors.StorageUnavailable, "The widget could not be moved to staging.", error);
             }
             if (SafeFiles.Occupied(directory)) throw new PackageException(PackageErrors.StorageUnavailable, "The widget could not be deleted.");
         }
@@ -319,7 +360,7 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
     /// </summary>
     public void WriteFile(string name, string relativePath, byte[] bytes)
     {
-        lock (gate)
+        using (AcquireLibrary())
         {
             var directory = Existing(name);
             var files = new DiskPackageFiles(directory);

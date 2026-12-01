@@ -17,10 +17,12 @@ export function compilerBootstrap(prepare) {
       scope.postMessage({ type: "ready" });
       return;
     }
-    if (message.type === "prepare" && compiler !== null) {
+    if ((message.type === "prepare" || message.type === "prepareInterface") && compiler !== null) {
       let prepared;
       try {
-        prepared = prepare.preparePackage(compiler, { files: message.files, entry: message.entry, prelude: message.prelude ?? "", manifest: message.manifest ?? null, actionID: message.actionID ?? null });
+        prepared = message.type === "prepareInterface"
+          ? prepare.prepareInterface(compiler, message.files)
+          : prepare.preparePackage(compiler, { files: message.files, entry: message.entry, prelude: message.prelude ?? "", manifest: message.manifest ?? null, actionID: message.actionID ?? null });
       } catch (error) {
         prepared = { ok: false, error: { kind: "internalError", message: String(error) } };
       }

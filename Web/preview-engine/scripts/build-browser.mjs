@@ -8,6 +8,7 @@ import { scriptWidgetKernel } from "../src/kernel.js";
 import { executorBootstrap } from "../src/browser/executorBootstrap.js";
 import { compilerBootstrap } from "../src/browser/compilerBootstrap.js";
 import { sandboxFrame } from "../src/browser/sandboxFrame.js";
+import { interfaceWorkerBootstrap } from "../src/interface/workerBootstrap.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const supportDirectory = path.resolve(root, "../../Shared/ScriptWidgetRuntime/Widget/Resource/support.bundle");
@@ -35,12 +36,14 @@ function moduleBody(file) {
 }
 
 export function buildSandboxSources() {
-  const prepareBundle = `const prepare = (function () {\n${["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js"].map(moduleBody).join("\n")}\nreturn { createCompiler, preparePackage };\n})();\n`;
+  const prepareBundle = `const prepare = (function () {\n${["contract.js", "packageFiles.js", "timeZones.js", "timeline.js", "package/manifest.js", "compiler.js", "prepare.js", "interface/contract.js", "interface/prepare.js"].map(moduleBody).join("\n")}\nreturn { createCompiler, preparePackage, prepareInterface };\n})();\n`;
   const compilerWorkerSource = `${prepareBundle}(${compilerBootstrap.toString()})(prepare);\n`;
   const executorWorkerSource = `(${executorBootstrap.toString()})(${scriptWidgetKernel.toString()});\n`;
+  const interfaceBundle = ["packageFiles.js", "interface/contract.js", "interface/payload.js", "interface/session.js", "interface/launch.js"].map(moduleBody).join("\n");
+  const interfaceWorkerSource = `${interfaceBundle}\n(${interfaceWorkerBootstrap.toString()})(launchInterface);\n`;
   const literal = (value) => JSON.stringify(value).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
-  const sandboxDocument = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${sandboxPolicy}"></head><body><script>(${sandboxFrame.toString()})(${literal(compilerWorkerSource)}, ${literal(executorWorkerSource)});</script></body></html>`;
-  return { sandboxDocument, compilerWorkerSource, executorWorkerSource };
+  const sandboxDocument = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${sandboxPolicy}"></head><body><script>(${sandboxFrame.toString()})(${literal(compilerWorkerSource)}, ${literal(executorWorkerSource)}, ${literal(interfaceWorkerSource)});</script></body></html>`;
+  return { sandboxDocument, compilerWorkerSource, executorWorkerSource, interfaceWorkerSource };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

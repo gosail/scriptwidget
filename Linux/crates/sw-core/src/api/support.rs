@@ -628,6 +628,11 @@ impl PrivateFile {
     /// Writes the text through a temporary file and an atomic rename. False
     /// when it exceeds the bound or the disk refuses it.
     pub fn write(&self, text: &str) -> bool {
+        self.write_guarded(text, || true)
+    }
+
+    /// Recheck live authority after staging and before replacing the record.
+    pub fn write_guarded(&self, text: &str, current: impl FnOnce() -> bool) -> bool {
         if text.len() > self.maximum_bytes {
             return false;
         }
@@ -643,6 +648,7 @@ impl PrivateFile {
             let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
             output.write_all(text.as_bytes())?;
             output.sync_all()?;
+            if !current() { return Err(std::io::Error::other("Publication cancelled")); }
             std::fs::rename(&temporary, &self.path)
         })();
         if written.is_err() {

@@ -67,6 +67,8 @@ struct ScriptCodeEditorView: View {
     @State private var showRunnerView = false
     @State private var showResourceCodeView = false
     @State private var showCopilotView = false
+    @State private var interfaceDraft: ScriptWidgetInterfaceDraft?
+    @State private var showInterface = false
     
     @State private var showingAlert = false
     @State private var alertMessage = ""
@@ -137,6 +139,12 @@ struct ScriptCodeEditorView: View {
             } message: {
                 Text(alertMessage)
             }
+            .sheet(item: $interfaceDraft) { draft in
+                ScriptWidgetInterfaceView(package: dataObject.scriptModel.package, draft: draft)
+            }
+            .sheet(isPresented: $showInterface) {
+                ScriptWidgetInterfaceView(package: dataObject.scriptModel.package)
+            }
             .sheet(isPresented: $showCopilotView) {
                 NavigationStack {
                     ScriptCodeCopilotView(scriptModel: dataObject.scriptModel, editorID: dataObject.editorID, documentID: dataObject.filePath.standardizedFileURL.path)
@@ -170,6 +178,33 @@ struct ScriptCodeEditorView: View {
     
     func trailingButtons(showsInlinePanel: Bool) -> some View {
         HStack {
+            if mode == .editor {
+                Menu {
+                    Button("Enable / disable app.jsx") {
+                        saveEditor {
+                            let result = ScriptWidgetInterfacePackage.toggle(dataObject.scriptModel.package)
+                            if !result.0 { showAlert(result.1) }
+                            else { dataObject.filePath = dataObject.scriptModel.package.jsxPath; showAlert("Interface configuration updated. Existing app.jsx retained.") }
+                        }
+                    }
+                    Button("Preview draft") {
+                        let package = dataObject.scriptModel.package
+                        let url = dataObject.filePath.standardizedFileURL
+                        let prefix = package.path.standardizedFileURL.path + "/"
+                        guard url.path.hasPrefix(prefix) else { return }
+                        MirrorEditorService.requestSnapshot(target: StudioEditorTarget(editorID: dataObject.editorID, documentID: url.path)) { snapshot in
+                            guard let snapshot, dataObject.filePath.standardizedFileURL == url else { showAlert("Editor content unavailable."); return }
+                            interfaceDraft = ScriptWidgetInterfaceDraft(path: String(url.path.dropFirst(prefix.count)), content: snapshot.content)
+                        }
+                    }
+                    Button("Save & open Interface") {
+                        saveEditor {
+                            if ScriptWidgetInterfacePackage.isEnabled(dataObject.scriptModel.package) { showInterface = true }
+                            else { showAlert("Enable app.jsx first.") }
+                        }
+                    }
+                } label: { Image(systemName: "rectangle.on.rectangle") }
+            }
             if mode == .editor, #available(iOS 16.2, *) {
                 ScriptCodeEditorNavButtonView(title: "Start Live Activity", systemImage: "lock.rectangle") {
                     saveEditor {

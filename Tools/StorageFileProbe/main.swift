@@ -80,6 +80,20 @@ do {
         guard ScriptWidgetAtomicPreferences.mutate(container: root, defaults: backend, namespace: prefix, operation: { staged in
             try staged.writeValue("0", forKey: prefix + "count"); try staged.writeValue("0", forKey: prefix + "mirror"); return true
         }) else { fail("reset-failed") }
+    } else if mode == "revoked-before-publish" {
+        let prefix = try namespace("Counter")
+        let before = try backend.readValue(forKey: prefix + "count") as? String
+        var staged = false
+        let saved = ScriptWidgetAtomicPreferences.mutate(container: root, defaults: backend, namespace: prefix,
+            isActive: { !staged }) { transaction in
+            try transaction.writeValue("revoked", forKey: prefix + "count")
+            staged = true
+            return true
+        }
+        guard staged, !saved, try backend.readValue(forKey: prefix + "count") as? String == before else {
+            fail("revoked-mutation-published")
+        }
+        try emit(["mode": mode, "passed": true, "staged": true, "committed": false])
     } else if mode == "increment" {
         let prefix = try namespace("Counter")
         let observed = ObservedProbeBackend(backend)

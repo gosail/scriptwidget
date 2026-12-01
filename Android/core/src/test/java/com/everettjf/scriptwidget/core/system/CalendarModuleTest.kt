@@ -23,6 +23,7 @@ class CalendarModuleTest {
         var queries = 0
         var inserts = 0
         var updates = 0
+        var deletes = 0
         var failWrites = false
         override fun canRead() = read
         override fun canWrite() = write
@@ -41,6 +42,11 @@ class CalendarModuleTest {
             updates += 1
             events[index] = CalendarEvent(eventID, events[index].calendarID, title, start, end, allDay)
             return true
+        }
+        override fun delete(eventID: String, calendarID: String): Boolean {
+            val removed = events.removeAll { it.id == eventID && it.calendarID == calendarID && eventID !in recurring }
+            if (removed) deletes++
+            return removed
         }
         override fun event(eventID: String): CalendarEventInfo? = events.firstOrNull { it.id == eventID }?.let { CalendarEventInfo(it.calendarID, eventID in recurring) }
     }
@@ -308,6 +314,22 @@ class CalendarModuleTest {
         platform.failWrites = false
         assertRejects("outcome_unknown") { module.mutate(context(writer, action = true), writeOptions(), false) }
         assertEquals(0, platform.inserts)
+    }
+
+    @Test fun deleteIsOwnedScopedAndReplayedWithoutAnotherProviderWrite() {
+        selections.save(CalendarSelection.ALL)
+        val id = module.mutate(context(writer, action = true), writeOptions(), false).getString("id")
+        val options = JSONObject().put("requestID", REQUEST_B).put("calendarID", "1").put("id", id)
+        assertRejects("read_only") { module.mutate(context(writer), options, false, true) }
+        platform.recurring += id
+        assertRejects("permission_denied") { module.mutate(context(writer, action = true), options, false, true) }
+        platform.recurring.remove(id)
+        grants.set(OTHER_OWNER, "calendarWrite", true)
+        assertRejects("permission_denied") { module.mutate(context(writer, installation = OTHER_OWNER, action = true), options, false, true) }
+        assertFalse(module.mutate(context(writer, action = true), options, false, true).getBoolean("replayed"))
+        assertTrue(module.mutate(context(writer, action = true), options, false, true).getBoolean("replayed"))
+        assertEquals(1, platform.deletes)
+        assertNull(platform.event(id))
     }
 
     @Test fun revokedGrantStopsWrites() {

@@ -81,19 +81,25 @@ import JavaScriptCore
     /// Native actions use the same coordinator, including toggle state writes.
     static func mutate(namespace: String, defaults store: any ScriptWidgetStorageBackend, operation: (any ScriptWidgetStorageBackend) throws -> Bool) -> Bool {
         guard JSContext.current()?.scriptWidgetRunningState?.isTimelineProjection != true else { return false }
-        return mutate(namespace: namespace, defaults: store, container: container) { value in
+        return mutate(namespace: namespace, defaults: store, container: container, isActive: {
+            guard let state = JSContext.current()?.scriptWidgetRunningState,
+                  state.executionSnapshot != nil || state.previewStorage != nil else { return true }
+            return state.executionSession.isActive && canAccess()
+        }) { value in
             if JSContext.current()?.scriptWidgetRunningState?.executionSnapshot != nil && !canAccess() { return false }
             return try operation(value)
         }
     }
 
-    static func mutate(namespace: String, defaults store: any ScriptWidgetStorageBackend, container: URL?, operation: (any ScriptWidgetStorageBackend) throws -> Bool) -> Bool {
+    static func mutate(namespace: String, defaults store: any ScriptWidgetStorageBackend, container: URL?, isActive: () -> Bool = { true }, operation: (any ScriptWidgetStorageBackend) throws -> Bool) -> Bool {
         guard let container else {
             // Preserve ordinary legacy storage when no shared container exists.
-            if store is ScriptWidgetPreviewStorageBackend { return (try? store.mutateValues(in: namespace, operation: operation)) == true }
+            if store is ScriptWidgetPreviewStorageBackend {
+                return ScriptWidgetAtomicPreferences.mutate(container: nil, defaults: store, namespace: namespace, isActive: isActive, operation: operation)
+            }
             return (try? operation(store)) == true
         }
-        return ScriptWidgetAtomicPreferences.mutate(container: container, defaults: store, namespace: namespace, operation: operation)
+        return ScriptWidgetAtomicPreferences.mutate(container: container, defaults: store, namespace: namespace, isActive: isActive, operation: operation)
     }
 
     static func getString(_ key: String) -> String {
@@ -136,13 +142,13 @@ import JavaScriptCore
     static func compareAndSetString(_ key: String, _ expected: String, _ value: String) -> Bool {
         guard namespacedKey(key) != nil,
               let state = JSContext.current()?.scriptWidgetRunningState, state.executionSession.isActive, !state.isTimelineProjection else { return false }
-        return ScriptWidgetAtomicPreferences.compareAndSetString(container: container, defaults: defaults(), namespace: state.storageNamespace, key: key, expected: expected, value: value, isActive: { state.executionSession.isActive }, canStore: { canStore(key, value: $1, store: $0) })
+        return ScriptWidgetAtomicPreferences.compareAndSetString(container: container, defaults: defaults(), namespace: state.storageNamespace, key: key, expected: expected, value: value, isActive: { state.executionSession.isActive && canAccess() }, canStore: { canStore(key, value: $1, store: $0) })
     }
 
     static func compareAndSetJSON(_ key: String, _ expected: [AnyHashable: Any], _ value: [AnyHashable: Any]) -> Bool {
         guard namespacedKey(key) != nil,
               let state = JSContext.current()?.scriptWidgetRunningState, state.executionSession.isActive, !state.isTimelineProjection else { return false }
-        return ScriptWidgetAtomicPreferences.compareAndSetJSON(container: container, defaults: defaults(), namespace: state.storageNamespace, key: key, expected: expected, value: value, isActive: { state.executionSession.isActive }, canStore: { canStore(key, value: $1, store: $0) })
+        return ScriptWidgetAtomicPreferences.compareAndSetJSON(container: container, defaults: defaults(), namespace: state.storageNamespace, key: key, expected: expected, value: value, isActive: { state.executionSession.isActive && canAccess() }, canStore: { canStore(key, value: $1, store: $0) })
     }
 
     static func remove(_ key: String) -> Bool {

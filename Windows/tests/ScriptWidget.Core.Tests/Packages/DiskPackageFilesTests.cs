@@ -76,6 +76,43 @@ public sealed class DiskPackageFilesTests : IDisposable
     }
 
     [Fact]
+    public void InterfaceImagesRejectAliasesTraversalAndOversizedData()
+    {
+        Assert.NotNull(files.ReadInterfaceImage("image/logo.png"));
+        Write("image/large.jpg", Filled(2 * 1024 * 1024 + 1, 'x'));
+        Write("image/raw.gif", "GIF");
+        Write("__compiled/internal.png", "PNG");
+        foreach (var path in new[] { "image/large.jpg", "image/raw.gif", "__compiled/internal.png", "image/../image/logo.png", "https://example.com/a.png", "../outside/a.png" })
+            Assert.Null(files.ReadInterfaceImage(path));
+    }
+
+    [Fact]
+    public void DraftSnapshotCapturesImagesAndMultipleDraftsWithoutLiveDiskReads()
+    {
+        Write("app.jsx", "saved app");
+        Write("image/large.jpg", Filled(2 * 1024 * 1024 + 1, 'x'));
+        Write("assets/data.bin", "binary");
+        Link("image/private.png", Path.Combine(outside, "secret.txt"));
+        var drafts = new Dictionary<string, string> { ["app.jsx"] = "draft app", ["main.jsx"] = "draft widget" };
+        var snapshot = ScriptWidget.Core.Runtime.InterfacePreviewSnapshot.Capture(files, drafts, CancellationToken.None);
+        Write("image/logo.png", "changed");
+        Assert.Equal("PNG".Utf8(), snapshot.ReadImage("image/logo.png"));
+        var copy = snapshot.ReadImage("image/logo.png")!;
+        copy[0] = 0;
+        Assert.Equal("PNG".Utf8(), snapshot.ReadImage("image/logo.png"));
+        Assert.Equal("draft app", snapshot.Files.ReadText("app.jsx"));
+        Assert.Equal("draft widget", snapshot.Files.ReadText("main.jsx"));
+        Assert.Equal("saved app", files.ReadText("app.jsx"));
+        Assert.Equal("binary".Utf8(), snapshot.Files.ReadBytes("assets/data.bin"));
+        Assert.Null(snapshot.ReadImage("image/large.jpg"));
+        Assert.Null(snapshot.ReadImage("image/private.png"));
+        Assert.Null(snapshot.ReadImage("../outside/secret.txt"));
+        Assert.Throws<InvalidOperationException>(() => ScriptWidget.Core.Runtime.InterfacePreviewSnapshot.Capture(files,
+            new Dictionary<string,string> { ["image/logo.png"] = "not text" }, CancellationToken.None));
+        Assert.Throws<OperationCanceledException>(() => ScriptWidget.Core.Runtime.InterfacePreviewSnapshot.Capture(files, drafts, new CancellationToken(true)));
+    }
+
+    [Fact]
     public void RejectsPathsThatAreNotNormalizedPackageRelativePaths()
     {
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(root)!, "sibling.js"), "sibling");

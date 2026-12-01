@@ -28,6 +28,18 @@
     return JSON.stringify(prepared);
   };
 
+  // Same Babel/cache, separate entry contract. Package code is never run here.
+  global.__swPrepareInterface = function (jobText) {
+    try {
+      const job=JSON.parse(jobText);
+      const files=Object.assign(Object.create(null),job.files);
+      for(const path of job.binaries??[])files[path]=new Uint8Array(0);
+      return JSON.stringify(prepare.prepareInterface(compiler,files));
+    }catch(error){
+      return JSON.stringify({ok:false,error:{kind:"internalError",message:String(error).slice(0,512)}});
+    }
+  };
+
   global.__swTimeline = function (scheduleText, nowMilliseconds, systemTimeZone) {
     const plan = prepare.buildTimelinePlan(JSON.parse(scheduleText), new Date(Number(nowMilliseconds)), new Date(Number(nowMilliseconds) + 3600000), systemTimeZone);
     return JSON.stringify(plan);

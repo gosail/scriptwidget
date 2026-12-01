@@ -106,9 +106,18 @@ pub fn widgets(command: &str, arguments: &[String]) -> Result<Report, Failure> {
 }
 
 pub fn refresh(command: &str, arguments: &[String]) -> Result<Report, Failure> {
-    let arguments = Arguments::parse(arguments, &Shape { values: &["package"], flags: &[], minimum_positionals: 0, maximum_positionals: 1, positionals: "at most one widget identifier" })?;
+    let arguments = Arguments::parse(arguments, &Shape { values: &["package", "installation"], flags: &[], minimum_positionals: 0, maximum_positionals: 1, positionals: "at most one widget identifier" })?;
     let id = arguments.positional(0).map(identifier).transpose()?;
-    Ok(report(command, ask(command, Request::Refresh { id, package: arguments.value("package").map(str::to_owned) })?))
+    let package = arguments.value("package").map(str::to_owned);
+    let request = if let Some(installation) = arguments.value("installation") {
+        if id.is_some() || package.is_some() {
+            return Err(Failure::usage("Choose a widget, package or installation, not multiple targets."));
+        }
+        Request::RefreshInstallation { installation: installation.to_owned() }
+    } else {
+        Request::Refresh { id, package }
+    };
+    Ok(report(command, ask(command, request)?))
 }
 
 pub fn switch(command: &str, arguments: &[String]) -> Result<Report, Failure> {

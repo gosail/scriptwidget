@@ -72,13 +72,16 @@ class CallContext(
     val permissions: Set<String>,
     val networkDomains: List<String>,
     val minimumRuntimeVersion: String?,
-    val isAction: Boolean,
+    isAction: Boolean,
     val isTimelineProjection: Boolean,
     val isLiveActivity: Boolean,
     private val dataQuery: () -> Boolean = { true },
     private val networkRequest: () -> Boolean = { true },
     private val active: () -> Boolean = { true },
+    private val actionStillCurrent: () -> Boolean = { true },
 ) {
+    private val initialAction = isAction
+    val isAction: Boolean get() = initialAction && actionStillCurrent()
     /** An installed owner is a canonical lowercase UUID; previews and unmanaged packages are not owners. */
     val isInstalled: Boolean get() = isOwner(installation)
 
@@ -107,6 +110,8 @@ class CallContext(
         fun from(request: ExecutionRequest): CallContext {
             val manifest = request.prepared.manifest
             fun strings(key: String): List<String> = manifest?.optJSONArray(key)?.let { array -> List(array.length()) { array.optString(it) } } ?: emptyList()
+            val leaseProvider = request.interfaceActionLease
+            val lease = leaseProvider?.invoke()
             return CallContext(
                 installation = request.packageID,
                 // A present manifest that could not be read still counts as present: it declares nothing and is never treated as legacy.
@@ -114,12 +119,13 @@ class CallContext(
                 permissions = strings("permissions").toSet(),
                 networkDomains = strings("networkDomains"),
                 minimumRuntimeVersion = manifest?.optString("minimumRuntimeVersion")?.takeIf { it.isNotEmpty() },
-                isAction = RuntimePolicy.isAction(request),
+                isAction = if (leaseProvider == null) RuntimePolicy.isAction(request) else lease != null,
                 isTimelineProjection = RuntimePolicy.isTimelineProjection(request),
                 isLiveActivity = RuntimePolicy.isLiveActivity(request),
                 dataQuery = { request.session.dataQueries.incrementAndGet() <= MAXIMUM_DATA_QUERIES },
                 networkRequest = { request.session.networkRequests.incrementAndGet() <= MAXIMUM_NETWORK_REQUESTS },
-                active = { !request.session.finished },
+                active = { !request.session.finished && request.ownerIsCurrent?.invoke() != false },
+                actionStillCurrent = { leaseProvider == null || (lease != null && leaseProvider() == lease) },
             )
         }
     }
@@ -274,6 +280,14 @@ class SystemAccessGrants(private val file: PrivateFile) {
     /** @throws SystemReject `unavailable` when the grant file is present but invalid. */
     fun granted(installation: String, capability: String): Boolean = synchronized(file.lock) { capability in load()[installation].orEmpty() }
 
+    /** Legacy grants have a deterministic generation until the next settings write. */
+    fun generation(): String = synchronized(file.lock) {
+        load()
+        val raw = file.read() ?: return@synchronized "missing"
+        val root = JSONObject(raw)
+        root.optString("generation").ifEmpty { Canonical.sha256(raw) }
+    }
+
     fun capabilities(installation: String): Set<String> = synchronized(file.lock) { runCatching { load()[installation].orEmpty() }.getOrDefault(emptySet()) }
 
     /** Grants or revokes one capability. A corrupt file is replaced: this is an explicit user action in the app. */
@@ -288,14 +302,16 @@ class SystemAccessGrants(private val file: PrivateFile) {
         if (next.isEmpty()) all.remove(installation) else all[installation] = next
         val grants = JSONObject()
         for ((owner, capabilities) in all.toSortedMap()) grants.put(owner, JSONArray(capabilities.sorted()))
-        return file.write(JSONObject().put("formatVersion", 1).put("grants", grants).toString())
+        return file.write(JSONObject().put("formatVersion", 1).put("grants", grants).put("generation", java.util.UUID.randomUUID().toString()).toString())
     }
 
     private fun load(): Map<String, Set<String>> {
         val text = try { file.read() } catch (error: PrivateFile.Unreadable) { throw SystemServiceError.UNAVAILABLE.reject() } ?: return emptyMap()
         return try {
             val root = JSONObject(text)
-            if (root.keys().asSequence().toSet() != setOf("formatVersion", "grants") || root.get("formatVersion") != 1) throw SystemServiceError.UNAVAILABLE.reject()
+            val fields = root.keys().asSequence().toSet()
+            if (fields !in setOf(setOf("formatVersion", "grants"), setOf("formatVersion", "grants", "generation")) || root.get("formatVersion") != 1 ||
+                (root.has("generation") && !SystemOptions.validRequestID(root.opt("generation") as? String ?: ""))) throw SystemServiceError.UNAVAILABLE.reject()
             val grants = root.getJSONObject("grants")
             if (grants.length() > 512) throw SystemServiceError.UNAVAILABLE.reject()
             grants.keys().asSequence().associateWith { owner ->
@@ -327,7 +343,7 @@ object SystemGate {
     /** Steps 1 to 3 only; repeated before a result is delivered so a revoked grant stops an in-flight call. */
     fun validate(context: CallContext, permission: String, writing: Boolean, grants: SystemAccessGrants?) {
         if (!context.isInstalled || !context.declares(permission) || !supportsRuntime("1.6", context.minimumRuntimeVersion)) throw SystemServiceError.PERMISSION_DENIED.reject()
-        if (context.isTimelineProjection || context.isLiveActivity || (writing && !context.isAction)) throw SystemServiceError.READ_ONLY.reject()
+        if (!context.isActive || context.isTimelineProjection || context.isLiveActivity || (writing && !context.isAction)) throw SystemServiceError.READ_ONLY.reject()
         if (grants != null && !grants.granted(context.installation, permission)) throw SystemServiceError.PERMISSION_DENIED.reject()
     }
 
@@ -386,6 +402,7 @@ class MutationLedger(private val file: PrivateFile, private val clock: SystemClo
                 if (reserved.toByteArray().size > MAXIMUM_BYTES) throw LedgerException(Failure.FULL)
                 if (!file.write(encode(entries, reserveLast = false))) throw LedgerException(Failure.UNCERTAIN)
                 began = true
+                validate()
             }
         } catch (error: Exception) {
             if (began) throw LedgerException(Failure.UNCERTAIN)

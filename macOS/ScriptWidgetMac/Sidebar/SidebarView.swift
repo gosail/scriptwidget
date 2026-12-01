@@ -23,6 +23,7 @@ struct SidebarView: View {
     @State private var widgetGuideShowingSheet = false
     @State private var searchText = ""
     @State private var selectedRecordItem: ScriptModel?
+    @State private var selectedCodeItem: ScriptModel?
     @State private var selectedCloudItem: ScriptModel?
     @State private var selectedSystemItem: ScriptModel?
 
@@ -39,6 +40,9 @@ struct SidebarView: View {
     var body: some View {
         content
             .frame(minWidth: 230, idealWidth: 260, maxWidth: 320)
+            .sheet(item: $selectedCodeItem) { item in
+                EditorMainView(scriptModel: item).frame(minWidth: 800, minHeight: 560)
+            }
             .sheet(item: $selectedSystemItem) { item in ScriptWidgetSystemAccessView(package: item.package) }
             .sheet(item: $selectedCloudItem) { item in ScriptWidgetCloudJSONView(package: item.package) }
             .sheet(item: $selectedRecordItem) { item in ScriptWidgetRecordsView(package: item.package) }
@@ -140,11 +144,21 @@ struct SidebarView: View {
                     .padding(.vertical, StudioDesign.compactSpacing)
                 } else {
                     ForEach(filteredScriptModels) { item in
-                        NavigationLink(destination: EditorMainView(scriptModel: item)) {
-                            WidgetRowView(model: item)
-                                .padding(.vertical, 2)
+                        Group {
+                            if ScriptWidgetInterfacePackage.isEnabled(item.package) {
+                                Button { ScriptWidgetInterfaceWindow.open(item.package) } label: {
+                                    WidgetRowView(model: item).padding(.vertical, 2)
+                                }.buttonStyle(.plain)
+                            } else {
+                                NavigationLink(destination: EditorMainView(scriptModel: item)) {
+                                    WidgetRowView(model: item).padding(.vertical, 2)
+                                }
+                            }
                         }
                         .contextMenu(menuItems: {
+                            if ScriptWidgetInterfacePackage.isEnabled(item.package) {
+                                Button("Edit Code") { selectedCodeItem = item }
+                            }
                             if ScriptWidgetSystemAccessView.supports(item.package) {
                                 Button("System Access", systemImage: "hand.raised") { selectedSystemItem = item }
                             }

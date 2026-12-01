@@ -42,18 +42,24 @@ struct ScriptWidgetElementView: View {
     
     let element: ScriptWidgetRuntimeElement
     let context: ScriptWidgetElementContext
+    let defaultInterfaceURL: URL?
     
-    init(element: ScriptWidgetRuntimeElement, context: ScriptWidgetElementContext) {
+    init(element: ScriptWidgetRuntimeElement, context: ScriptWidgetElementContext, defaultInterfaceURL: URL? = nil) {
         self.element = element
         self.context = context
+        self.defaultInterfaceURL = defaultInterfaceURL
     }
     
     var body: some View {
+        let built = ScriptWidgetElementView.buildView(element: element, context: context)
 #if os(macOS)
-        AnyView(ScriptWidgetElementView.buildView(element: element, context: context))
+        if let defaultInterfaceURL {
+            built.widgetURL(element.getPropString("linkurl") == nil ? defaultInterfaceURL : ScriptWidgetElementTagLink.getDestination("linkurl", element))
+        } else {
+            built
+        }
 #else
-        AnyView(ScriptWidgetElementView.buildView(element: element, context: context))
-                .widgetURL(ScriptWidgetElementTagLink.getDestination("linkurl", element))
+        built.widgetURL(element.getPropString("linkurl") == nil ? (defaultInterfaceURL ?? kDeepLinkDefaultURL) : ScriptWidgetElementTagLink.getDestination("linkurl", element))
 #endif
     }
     

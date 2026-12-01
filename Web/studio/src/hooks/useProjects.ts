@@ -173,6 +173,21 @@ export function useProjects(): ProjectsModel {
       for (const [name, value] of Object.entries(changes)) {
         if (value === null) delete files[name]; else files[name] = value;
       }
+      // Opt in only when the author explicitly creates app.jsx, not when
+      // importing an older package that happens to contain the same name.
+      if (Object.hasOwn(changes, "app.jsx") && !Object.hasOwn(changes, "widget.json") && typeof files["widget.json"] === "string") {
+        try {
+          const manifest = JSON.parse(files["widget.json"]);
+          if (manifest && typeof manifest === "object" && !Array.isArray(manifest)) {
+            if (changes["app.jsx"] === null) {
+              if (manifest.interface !== undefined) { delete manifest.interface; files["widget.json"] = JSON.stringify(manifest, null, 2) + "\n"; }
+            } else if (!Object.hasOwn(current.files, "app.jsx") && manifest.interface === undefined) {
+              manifest.interface = { entry: "app.jsx", presentation: "auto" };
+              files["widget.json"] = JSON.stringify(manifest, null, 2) + "\n";
+            }
+          }
+        } catch { /* keep invalid manifest intact for the author's correction */ }
+      }
       return { ...current, files };
     });
   }, [edit]);

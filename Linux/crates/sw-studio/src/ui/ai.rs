@@ -167,7 +167,7 @@ impl StudioWindow {
     /// Whether the editor holds unsaved changes, and the size and the appearance a turn is run at.
     fn ai_context(&self, cx: &Context<Self>) -> Option<(bool, String, bool)> {
         match self.page {
-            Page::Editor => self.editor.as_ref().map(|session| (session.dirty, session.pane.family.clone(), session.pane.dark)),
+            Page::Editor => self.editor.as_ref().map(|session| (session.has_unsaved(), session.pane.family.clone(), session.pane.dark)),
             Page::Draft => self.draft.as_ref().map(|view| (false, view.panel.conversation.size.family().to_owned(), self.dark(cx))),
             _ => None,
         }
@@ -405,7 +405,7 @@ impl StudioWindow {
     fn apply_ai(&mut self, allow_new_hosts: bool, window: &mut Window, cx: &mut Context<Self>) {
         let service = self.ai.clone();
         let Some(session) = self.editor.as_mut().filter(|_| self.page == Page::Editor) else { return };
-        let (name, dirty) = (session.name.clone(), session.dirty);
+        let (name, dirty) = (session.name.clone(), session.has_unsaved());
         let Some(view) = session.ai.as_mut() else { return };
         if dirty {
             view.error = Some(t("ai.unsaved"));

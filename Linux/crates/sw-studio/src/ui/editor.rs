@@ -1,6 +1,7 @@
 //! The editor: the files of one widget, the code editor of gpui-kit with
 //! completion from the shared API metadata, and the live preview.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,6 +21,10 @@ use crate::strings::{t, tf};
 pub(super) struct EditorSession {
     /// The folder name of the widget.
     pub name: String,
+    installation: String,
+    saved_text: Option<String>,
+    // Other dirty files retain both their original revision and local text.
+    drafts: BTreeMap<String, (String, String)>,
     files: Vec<String>,
     /// The file that is open.
     pub path: String,
@@ -37,12 +42,22 @@ pub(super) struct EditorSession {
 }
 
 impl EditorSession {
-    /// The text of the open file when it differs from what is saved, for the preview to lay over the files on disk.
+    pub fn has_unsaved(&self) -> bool { self.dirty || !self.drafts.is_empty() }
+
+    pub fn unsaved_paths(&self) -> Option<String> {
+        let mut paths: Vec<_> = self.drafts.keys().cloned().collect();
+        if self.dirty { paths.push(self.path.clone()); }
+        paths.sort();
+        if paths.is_empty() { None } else { Some(paths.join(", ")) }
+    }
+
+    /// Overlay all dirty files, including the current editor, without saving.
     pub fn unsaved(&self, cx: &App) -> Vec<(String, String)> {
-        match &self.editor {
-            Some(editor) if self.dirty => vec![(self.path.clone(), editor.read(cx).value().to_string())],
-            _ => Vec::new(),
+        let mut edits: Vec<_> = self.drafts.iter().map(|(path, (_, text))| (path.clone(), text.clone())).collect();
+        if let Some(editor) = self.editor.as_ref().filter(|_| self.dirty) {
+            edits.push((self.path.clone(), editor.read(cx).value().to_string()));
         }
+        edits
     }
 }
 
@@ -93,17 +108,34 @@ fn is_script(path: &str) -> bool {
 impl StudioWindow {
     /// Opens a widget in the editor at `path`, or at its entry.
     pub(super) fn open_editor(&mut self, name: &str, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(card), Ok(files)) = (self.studio.widget(name).filter(|card| card.readable), self.studio.files(name)) else {
-            self.page = Page::Library;
-            self.reload_library(cx);
+        let (Some(card), Ok(mut files)) = (self.studio.widget(name).filter(|card| card.readable), self.studio.files(name)) else {
+            if !self.editor.as_ref().is_some_and(EditorSession::has_unsaved) {
+                self.page = Page::Library;
+                self.reload_library(cx);
+            }
             return self.notify_error(tf("editor.missing", &[name]), window, cx);
         };
+        if self.editor.as_ref().is_some_and(|session| session.has_unsaved() &&
+            (session.name != card.name || session.installation != card.installation)) {
+            return self.notify_error("Installation changed; preserve or discard the old drafts before reopening.".into(), window, cx);
+        }
+        // Keep deleted draft paths visible so the user can recover their text.
+        // Conditional save rejects a missing original instead of recreating it.
+        if let Some(session) = self.editor.as_ref().filter(|session| session.installation == card.installation) {
+            for (draft_path, _) in session.unsaved(cx) {
+                if !files.contains(&draft_path) { files.push(draft_path); }
+            }
+        }
         let path = path.filter(|path| files.contains(path)).unwrap_or_else(|| self.studio.entry(&card.name));
-        // The preview keeps its size and appearance while moving between the files of one widget.
-        // So does the AI conversation; one about another widget ends here.
-        let (pane, ai) = match self.editor.take() {
-            // Opening a file shows its code: "Data access" closes.
-            Some(previous) if previous.name == card.name => (previous.pane, previous.ai),
+        let (pane, ai, mut drafts) = match self.editor.take() {
+            Some(mut previous) if previous.name == card.name && previous.installation == card.installation => {
+                if previous.dirty {
+                    if let (Some(editor), Some(base)) = (&previous.editor, previous.saved_text.take()) {
+                        previous.drafts.insert(previous.path.clone(), (base, editor.read(cx).value().to_string()));
+                    }
+                }
+                (previous.pane, previous.ai, previous.drafts)
+            },
             previous => {
                 if let Some(previous) = previous {
                     if let Some(view) = previous.ai {
@@ -111,10 +143,16 @@ impl StudioWindow {
                     }
                     self.retired.extend(previous.pane.shown);
                 }
-                (PreviewPane::new(card.families.clone(), self.dark(cx)), None)
+                (PreviewPane::new(card.families.clone(), self.dark(cx)), None, BTreeMap::new())
             }
         };
-        let text = self.studio.read_text(&card.name, &path).ok().flatten();
+        let (saved_text, text, dirty) = match drafts.remove(&path) {
+            Some((base, text)) => (Some(base), Some(text), true),
+            None => {
+                let text = self.studio.read_text(&card.name, &path).ok().flatten();
+                (text.clone(), text, false)
+            }
+        };
         let editor = text.map(|text| {
             let api = self.api.clone();
             let script = is_script(&path);
@@ -138,14 +176,15 @@ impl StudioWindow {
             let focus = editor.focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
-        self.editor = Some(EditorSession { name: card.name, files, path, editor, dirty: false, status: None, pane, ai, access: None, _changes: changes });
+        self.editor = Some(EditorSession { name: card.name, installation: card.installation, saved_text, drafts, files, path, editor, dirty, status: None, pane, ai, access: None, _changes: changes });
         self.page = Page::Editor;
         self.request_preview(true, cx);
     }
 
     fn text_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.editor {
-            session.dirty = true;
+            session.dirty = session.editor.as_ref().is_some_and(|editor|
+                session.saved_text.as_deref() != Some(editor.read(cx).value().to_string().as_str()));
             session.status = None;
         }
         self.request_preview(false, cx);
@@ -156,8 +195,10 @@ impl StudioWindow {
         let Some(session) = self.editor.as_mut().filter(|_| self.page == Page::Editor) else { return };
         let Some(editor) = &session.editor else { return };
         let text = editor.read(cx).value().to_string();
-        match self.studio.save_text(&session.name, &session.path, &text) {
+        let Some(expected) = session.saved_text.as_deref() else { return };
+        match self.studio.save_text_if_current(&session.name, &session.installation, &session.path, expected, &text) {
             Ok(()) => {
+                session.saved_text = Some(text);
                 session.dirty = false;
                 session.status = Some((true, t("editor.saved")));
                 let name = session.name.clone();
@@ -183,6 +224,9 @@ impl StudioWindow {
     fn create_file(&mut self, typed: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &mut self.editor else { return };
         let name = session.name.clone();
+        if !self.studio.widget(&name).is_some_and(|card| card.installation == session.installation) {
+            return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
+        }
         match self.studio.new_file(&name, &typed) {
             Ok(path) => {
                 // Listed at once, also when the open file has changes and the user stays in it.
@@ -207,19 +251,59 @@ impl StudioWindow {
             return;
         }
         let name = session.name.clone();
-        if !session.dirty {
-            return self.open_editor(&name, Some(path), window, cx);
+        self.open_editor(&name, Some(path), window, cx);
+    }
+
+    fn toggle_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return; };
+        let name = session.name.clone();
+        let Some(card) = self.studio.widget(&name).filter(|card| card.installation == session.installation) else {
+            return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
+        };
+        if session.dirty {
+            self.save(window, cx);
+            if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
         }
-        // Each file is saved on its own: leaving one with changes asks first.
-        let this = cx.weak_entity();
-        let current = session.path.clone();
-        gpui_kit::component::WindowExt::open_alert_dialog(window, cx, move |alert, _, _| {
-            let (this, name, path) = (this.clone(), name.clone(), path.clone());
-            alert.title(t("editor.discard.title")).description(tf("editor.discard.detail", &[&current])).confirm().ok_text(t("editor.discard.confirm")).cancel_text(t("action.cancel")).on_ok(move |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.open_editor(&name, Some(path.clone()), window, cx));
-                true
-            })
-        });
+        if self.editor.as_ref().is_some_and(EditorSession::has_unsaved) {
+            return self.notify_error("Save the remaining draft files before changing or opening the installed interface.".into(), window, cx);
+        }
+        match self.studio.toggle_interface(&name, &card.installation) {
+            Ok(enabled) => {
+                self.forget_thumbnail(&name);
+                self.open_editor(&name, Some(if enabled { "app.jsx".into() } else { "widget.json".into() }), window, cx);
+            }
+            Err(error) => self.notify_error(error.0, window, cx),
+        }
+    }
+
+    fn preview_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return; };
+        let Some(card) = self.studio.widget(&session.name).filter(|card| card.installation == session.installation) else {
+            return self.notify_error("Installation changed; reopen the editor.".into(), window, cx);
+        };
+        let draft = session.unsaved(cx);
+        if let Err(error) = super::interface::open_preview(self.studio.clone(), card.installation, draft, cx) {
+            self.notify_error(error, window, cx);
+        }
+    }
+
+    fn open_saved_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.editor else { return };
+        let name = session.name.clone();
+        let installation = session.installation.clone();
+        if session.dirty {
+            self.save(window, cx);
+            if self.editor.as_ref().is_none_or(|session| session.dirty) { return; }
+        }
+        if self.editor.as_ref().is_some_and(EditorSession::has_unsaved) {
+            return self.notify_error("Save the remaining draft files before changing or opening the installed interface.".into(), window, cx);
+        }
+        let Some(card) = self.studio.widget(&name).filter(|card| card.has_interface && card.installation == installation) else {
+            return self.notify_error("Enable app.jsx in widget.json first.".into(), window, cx);
+        };
+        if let Err(error) = super::interface::open(self.studio.clone(), card.installation, cx) {
+            self.notify_error(error, window, cx);
+        }
     }
 
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -254,6 +338,9 @@ impl StudioWindow {
                 move |this, _, window, cx| this.export(name.clone(), window, cx)
             })))
             .child(Button::new("editor-add").label(t("action.addToDesktop")).outline().on_click(cx.listener(move |this, _, window, cx| this.add_to_desktop(name.clone(), Some(family.clone()), window, cx))))
+            .child(Button::new("editor-interface-toggle").label("Enable / disable app.jsx").outline().tooltip("Retain existing app.jsx source").on_click(cx.listener(|this, _, window, cx| this.toggle_interface(window, cx))))
+            .child(Button::new("editor-interface-preview").label("Preview draft").outline().tooltip("Isolated native preview without saving").on_click(cx.listener(|this, _, window, cx| this.preview_interface(window, cx))))
+            .child(Button::new("editor-interface").label("Open Interface").outline().tooltip("Save and open native interface").on_click(cx.listener(|this, _, window, cx| this.open_saved_interface(window, cx))))
             .child(Button::new("editor-save").label(t("action.save")).primary().tooltip(t("editor.saveHint")).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))));
 
         let files = v_flex().w(px(190.)).h_full().flex_shrink_0().border_r_1().border_color(border).child(
@@ -267,7 +354,9 @@ impl StudioWindow {
             div().id("editor-files").flex_1().min_h_0().overflow_y_scrollbar().child(v_flex().px_1().gap_0p5().children(session.files.iter().enumerate().map(|(index, path)| {
                 let target = path.clone();
                 // File names come from the package: shown as text.
-                Button::new(("editor-file", index)).child(div().w_full().truncate().child(SharedString::from(path.clone()))).small().ghost().w_full().selected(*path == session.path && session.access.is_none()).on_click(cx.listener(move |this, _, window, cx| this.open_file(target.clone(), window, cx)))
+                let dirty = session.drafts.contains_key(path) || (*path == session.path && session.dirty);
+                let label = if dirty { format!("• {path}") } else { path.clone() };
+                Button::new(("editor-file", index)).child(div().w_full().truncate().child(SharedString::from(label))).small().ghost().w_full().selected(*path == session.path && session.access.is_none()).on_click(cx.listener(move |this, _, window, cx| this.open_file(target.clone(), window, cx)))
             }))),
         );
         let code = match (&session.access, &session.editor) {

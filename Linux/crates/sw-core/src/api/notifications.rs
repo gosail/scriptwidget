@@ -22,8 +22,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -170,9 +172,32 @@ impl NotificationStore {
         Self { file: PrivateFile::new(file, 256 * 1024) }
     }
 
-    fn locked<T>(&self, work: impl FnOnce() -> T) -> T {
+    fn locked<T>(&self, work: impl FnOnce() -> Result<T, SystemReject>) -> Result<T, SystemReject> {
+        let unavailable = || SystemServiceError::Unavailable.reject();
         let lock = self.file.lock();
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = self.file.path();
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|_| unavailable())?;
+        }
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        // The sidecar is stable across atomic replacement of the record.
+        // Never unlink it while another process may hold its descriptor.
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(lock_path).map_err(|_| unavailable())?;
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        if !metadata.is_file() || metadata.nlink() != 1 { return Err(unavailable()); }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            // SAFETY: the file descriptor is owned until work returns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { break; }
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) ||
+                Instant::now() >= deadline { return Err(unavailable()); }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         work()
     }
 
@@ -208,16 +233,26 @@ impl NotificationStore {
             .ok_or_else(unavailable)
     }
 
-    fn save(&self, entries: &[ScheduledNotification]) -> bool {
-        self.file.write(&stringify(&json!({ "formatVersion": 1, "pending": entries.iter().map(ScheduledNotification::to_json).collect::<Vec<_>>() })))
+    fn save_guarded(&self, entries: &[ScheduledNotification], current: impl FnOnce() -> bool) -> bool {
+        self.file.write_guarded(&stringify(&json!({ "formatVersion": 1, "pending": entries.iter().map(ScheduledNotification::to_json).collect::<Vec<_>>() })), current)
     }
 
     /// Removes one slot and reports whether it existed.
     pub fn remove(&self, owner: &str, key: &str) -> bool {
+        self.remove_guarded(owner, key, || Ok(())).unwrap_or(false)
+    }
+
+    fn remove_guarded(&self, owner: &str, key: &str, current: impl Fn() -> Result<(), SystemReject>) -> Result<bool, SystemReject> {
         self.locked(|| {
-            let Ok(entries) = self.load() else { return false };
+            current()?;
+            let entries = self.load()?;
             let remaining: Vec<_> = entries.iter().filter(|entry| !(entry.owner == owner && entry.key == key)).cloned().collect();
-            remaining.len() != entries.len() && self.save(&remaining)
+            if remaining.len() == entries.len() { return Ok(false); }
+            if !self.save_guarded(&remaining, || current().is_ok()) {
+                current()?;
+                return Err(SystemServiceError::Unavailable.reject());
+            }
+            Ok(true)
         })
     }
 }
@@ -303,6 +338,7 @@ impl NotificationsModule {
     }
 
     fn validate(&self, context: &CallContext, writing: bool) -> Result<(), SystemReject> {
+        if !context.is_active() { return Err(SystemReject("[interface:cancelled]".into())); }
         system_gate::validate_granted(context, Self::PERMISSION, writing, Some(&self.grants))
     }
 
@@ -332,6 +368,22 @@ impl NotificationsModule {
         Ok(Value::Array(rows))
     }
 
+    /// Interface reads have a live owner/session probe and no mutation lease.
+    /// Check both liveness and the current native grant before delivering data,
+    /// even if the platform query finished after the grant was revoked.
+    pub fn interface_read(&self, context: &CallContext, method: &str) -> Result<Value, SystemReject> {
+        let cancelled = || SystemReject("[interface:cancelled]".into());
+        if !context.is_active() { return Err(cancelled()); }
+        let result = match method {
+            "notifications.status" => self.status(context),
+            "notifications.pending" => self.pending(context),
+            _ => return Err(SystemReject("[interface:bridge_denied]".into())),
+        };
+        if !context.is_active() { return Err(cancelled()); }
+        self.validate(context, false)?;
+        result
+    }
+
     /// After the system gate (an action, the native grant, the query budget):
     /// strict options, a notification service (`permission_denied`), capacity
     /// (`limit_exceeded`). The same key replaces the installation's slot.
@@ -349,7 +401,8 @@ impl NotificationsModule {
             }
             let mut next: Vec<_> = all.into_iter().filter(|known| !(known.owner == entry.owner && known.key == entry.key)).collect();
             next.push(entry.clone());
-            if !self.store.save(&next) {
+            if !self.store.save_guarded(&next, || self.validate(context, true).is_ok()) {
+                self.validate(context, true)?;
                 return Err(SystemServiceError::Unavailable.reject());
             }
             Ok(())
@@ -362,7 +415,7 @@ impl NotificationsModule {
         self.check(context, true)?;
         let key = key.and_then(Value::as_str).filter(|key| system_options::valid_key(key)).ok_or_else(|| SystemServiceError::InvalidOptions.reject())?;
         self.validate(context, true)?;
-        self.store.remove(&context.installation, key);
+        self.store.remove_guarded(&context.installation, key, || self.validate(context, true))?;
         Ok(json!({ "key": key, "status": "cancellationRequested" }))
     }
 

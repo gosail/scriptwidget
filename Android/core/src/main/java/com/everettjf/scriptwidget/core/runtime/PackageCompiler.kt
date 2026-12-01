@@ -113,6 +113,40 @@ class PackageCompiler(private val scripts: SharedScripts) {
         return PreparedPackage.fromJson(prepared)
     }
 
+    /** Prepare an opted-in app.jsx with the same guarded compiler and cache.
+     *  The JSON result includes bounded module code and a local file snapshot;
+     *  it is not a grant of native capabilities. */
+    fun prepareInterface(files: PackageFiles): JSONObject {
+        val paths = files.paths()
+        if (paths.size > 4096) throw RuntimeError("resourceLimit", "Too many interface files")
+        val text = JSONObject()
+        val binaries = JSONArray()
+        var total = 0L
+        for (path in paths) {
+            if (path.split('/').any { it.startsWith(".") || it.equals("__build", true) || it.equals("__compiled", true) }) continue
+            val content = if (isTextFile(path)) files.readText(path) else null
+            if (content == null) binaries.put(path)
+            else {
+                val size = content.toByteArray(Charsets.UTF_8).size
+                total += size
+                if (size > 2 * 1024 * 1024 || total > 8 * 1024 * 1024) throw RuntimeError("resourceLimit", "Interface files exceed the resource budget")
+                text.put(path, content)
+            }
+        }
+        val job = JSONObject().put("files", text).put("binaries", binaries)
+        val output = try {
+            onCompilerThread { it.setDeadline(COMPILE_TIMEOUT_MILLISECONDS); it.call("__swPrepareInterface", job.toString()) }
+        } catch (error: JsException) {
+            throw RuntimeError(if (error.interrupted) "resourceLimit" else "internalError", error.message ?: "Interface compiler failed")
+        }
+        val result = JSONObject(output ?: throw RuntimeError("internalError", "Compiler returned nothing"))
+        if (!result.optBoolean("ok")) {
+            val error = result.optJSONObject("error")
+            throw RuntimeError(error?.optString("kind") ?: "internalError", error?.optString("message") ?: "Interface could not be prepared")
+        }
+        return result
+    }
+
     /** Returns {ok, manifest?, error?, issues[]} from the shared manifest validator. */
     fun validateManifest(manifestText: String, paths: List<String>): JSONObject =
         JSONObject(onCompilerThread { it.call("__swValidateManifest", manifestText, JSONArray(paths).toString()) }!!)

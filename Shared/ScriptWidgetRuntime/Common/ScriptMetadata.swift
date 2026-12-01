@@ -176,6 +176,12 @@ struct ScriptWidgetTimelinePlan {
 /// Public, versioned contract for a shareable ScriptWidget project. `meta.json`
 /// remains readable for legacy packages, while every newly created/exported
 /// package receives this authoritative `widget.json` manifest.
+struct WidgetPackageInterface: Codable, Equatable {
+    enum Presentation: String, Codable { case auto, fullscreen, window }
+    var entry: String = "app.jsx"
+    var presentation: Presentation? = nil
+}
+
 struct WidgetPackageManifest: Codable, Equatable {
     static let currentFormatVersion = 2
     static let defaultRuntimeVersion = "1.0"
@@ -188,6 +194,7 @@ struct WidgetPackageManifest: Codable, Equatable {
     var minimumRuntimeVersion: String? = nil
     var timeline: WidgetPackageTimeline? = nil
     var entry: String
+    var interface: WidgetPackageInterface? = nil
     var supportedFamilies: [WidgetPackageFamily]
     var permissions: [WidgetPackagePermission]
     var networkDomains: [String]
@@ -330,6 +337,22 @@ enum WidgetPackageManifestValidator {
             }
         } else {
             error("invalid_entry", "entry escapes the package directory.")
+        }
+        if let interface = manifest.interface {
+            if interface.entry != "app.jsx" {
+                error("invalid_interface", "interface must declare app.jsx.")
+            }
+            if let widgetEntry = package.resolvedPackageURL(relativePath: manifest.entry),
+               let appEntry = package.resolvedPackageURL(relativePath: "app.jsx"),
+               widgetEntry.path.lowercased() == appEntry.path.lowercased() {
+                error("invalid_interface_entry", "Widget and interface entry must be separate.")
+            }
+            let paths = ScriptWidgetPackageFiles.list(root: package.path)
+            if paths?.contains(where: { $0.lowercased() == "app.jsx" && $0 != "app.jsx" }) == true ||
+                (checkEntryExists && (paths?.contains("app.jsx") != true ||
+                 ScriptWidgetPackageFiles.read(root: package.path, relative: "app.jsx", maximumBytes: 512 * 1024) == nil)) {
+                error("missing_interface_entry", "The interface requires exactly app.jsx at the package root.")
+            }
         }
         if manifest.supportedFamilies.isEmpty {
             error("missing_families", "At least one supported widget family is required.")
@@ -553,5 +576,78 @@ enum ScriptDifficulty: String, CaseIterable {
         case .medium:   return "Intermediate"
         case .advanced: return "Advanced"
         }
+    }
+}
+
+
+/// Native-owned route identity; never trust a package's manifest ID or display name.
+/// This data-only helper is safe in WidgetKit and never initializes a WebView.
+struct ScriptWidgetInterfaceRoute {
+    let owner: String
+    let path: String
+    let params: [String: Any]
+
+    var payload: [String: Any] { ["path": path, "params": params] }
+
+    static func owner(of package: ScriptWidgetPackage) -> String? {
+        package.managedScope?.binding?.ownerID ?? package.compiledScope?.binding?.ownerID
+    }
+
+    private static func validPath(_ path: String) -> Bool {
+        path.utf8.count <= 256 && path.range(of: #"^/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?$"#, options: .regularExpression) != nil
+    }
+
+    private static func validParams(_ params: [String: Any]) -> Bool {
+        guard params.count <= 24 else { return false }
+        for (key, value) in params {
+            guard key.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil,
+                  key != "constructor", key != "prototype" else { return false }
+            if let text = value as? String {
+                if text.utf16.count > 1024 { return false }
+            } else if let number = value as? NSNumber {
+                if !number.doubleValue.isFinite { return false }
+            } else if !(value is NSNull) { return false }
+        }
+        return JSONSerialization.isValidJSONObject(params)
+    }
+
+    init?(url: URL) {
+        guard url.absoluteString.utf8.count <= 8192,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "scriptwidget", parts.host == "interface",
+              parts.path.isEmpty, parts.user == nil, parts.password == nil,
+              parts.port == nil, parts.fragment == nil,
+              let items = parts.queryItems, items.count == 3,
+              Set(items.map(\.name)) == Set(["owner", "path", "params"]),
+              let owner = items.first(where: { $0.name == "owner" })?.value,
+              UUID(uuidString: owner)?.uuidString.lowercased() == owner,
+              let path = items.first(where: { $0.name == "path" })?.value,
+              Self.validPath(path),
+              let raw = items.first(where: { $0.name == "params" })?.value,
+              raw.utf8.count <= 4096,
+              let bytes = raw.data(using: .utf8),
+              let params = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              Self.validParams(params) else { return nil }
+        self.owner = owner; self.path = path; self.params = params
+    }
+
+    static func makeURL(package: ScriptWidgetPackage, path: String, params: [String: Any]) -> URL? {
+        guard package.readManifest()?.interface?.entry == "app.jsx",
+              let owner = owner(of: package),
+              UUID(uuidString: owner)?.uuidString.lowercased() == owner,
+              validPath(path), validParams(params),
+              let data = try? JSONSerialization.data(withJSONObject: params),
+              let raw = String(data: data, encoding: .utf8),
+              (raw.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"))?.utf8.count ?? Int.max) <= 4096 else { return nil }
+        var parts = URLComponents()
+        parts.scheme = "scriptwidget"; parts.host = "interface"
+        parts.queryItems = [URLQueryItem(name: "owner", value: owner), URLQueryItem(name: "path", value: path), URLQueryItem(name: "params", value: raw)]
+        guard let url = parts.url, Self(url: url) != nil else { return nil }
+        return url
+    }
+
+    static func defaultURL(package: ScriptWidgetPackage, parameter: String) -> URL? {
+        // The widget parameter is bounded and carries no authorization.
+        makeURL(package: package, path: "/", params: ["source": "widget", "widgetParameter": String(parameter.prefix(256))])
     }
 }

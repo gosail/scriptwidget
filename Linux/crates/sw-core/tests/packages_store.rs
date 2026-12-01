@@ -472,6 +472,21 @@ fn rename_moves_the_directory_and_refuses_collisions() {
 }
 
 #[test]
+fn failed_delete_staging_preserves_installed_package() {
+    let fixture = Fixture::new();
+    fixture.store.create("Widget", SOURCE, None).unwrap();
+    fixture.store.write_file("Widget", "notes.txt", b"keep").unwrap();
+    let manifest = fixture.read_text("Widget", "widget.json");
+    std::fs::remove_dir(&fixture.staging).unwrap();
+    std::fs::write(&fixture.staging, b"not a directory").unwrap();
+    assert_code("storage_unavailable", fixture.store.delete("Widget"));
+    assert_eq!(fixture.read_text("Widget", "main.jsx"), SOURCE);
+    assert_eq!(fixture.read_text("Widget", "widget.json"), manifest);
+    assert_eq!(fixture.read_text("Widget", "notes.txt"), "keep");
+    assert_eq!(fixture.names(), ["Widget"]);
+}
+
+#[test]
 fn delete_removes_the_package_without_following_links() {
     let fixture = Fixture::new();
     let store = &fixture.store;
@@ -598,4 +613,78 @@ fn read_file_reports_missing_and_unsafe_paths() {
     assert_code("invalid_path", store.read_file("Widget", "/etc/hosts"));
     assert_code("invalid_path", store.read_file("Widget", "a\\b"));
     assert_code("package_not_found", store.read_file("Missing", "main.jsx"));
+}
+
+#[test]
+fn interface_commit_preserves_source_and_recovers_after_manifest_conflict() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let raw = fixture.read_text("Test", "widget.json");
+    let checks = std::cell::Cell::new(0);
+    // Revoke after the starter has become durable but before activation.
+    assert!(fixture.store.configure_interface("Test", &raw, true, |_| { checks.set(checks.get()+1); checks.get()==1 }).is_err());
+    assert_eq!(fixture.read_text("Test", "widget.json"), raw);
+    assert!(fixture.read_text("Test", "app.jsx").contains("Interface"));
+    fixture.store.write_file("Test","app.jsx",b"custom source").unwrap();
+    fixture.store.configure_interface("Test", &raw, true, |_| true).unwrap();
+    assert_eq!(fixture.read_text("Test", "app.jsx"), "custom source");
+    let enabled = fixture.read_text("Test","widget.json");
+    assert!(enabled.contains("interface"));
+    assert!(fixture.store.configure_interface("Test", &raw, false, |_| true).is_err());
+    fixture.store.configure_interface("Test", &enabled, false, |_| true).unwrap();
+    assert!(!fixture.read_text("Test","widget.json").contains("interface"));
+    assert_eq!(fixture.read_text("Test","app.jsx"), "custom source");
+}
+#[test]
+fn interface_refuses_case_alias_or_link_without_enabling() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let raw = fixture.read_text("Test","widget.json");
+    fixture.store.write_file("Test","APP.JSX",b"custom").unwrap();
+    assert!(fixture.store.configure_interface("Test",&raw,true, |_| true).is_err());
+    assert_eq!(fixture.read_text("Test","widget.json"), raw);
+    assert_eq!(fixture.read_text("Test","APP.JSX"), "custom");
+}
+
+
+#[test]
+fn editor_save_rejects_stale_source_and_owner_before_publication() {
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    fixture.store.write_file_if_current("Test", "main.jsx", SOURCE.as_bytes(), b"first editor", |_| true).unwrap();
+    assert!(fixture.store.write_file_if_current("Test", "main.jsx", SOURCE.as_bytes(), b"stale editor", |_| true).is_err());
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "first editor");
+    let checks = std::cell::Cell::new(0);
+    assert!(fixture.store.write_file_if_current("Test", "main.jsx", b"first editor", b"revoked", |_| {
+        checks.set(checks.get() + 1); checks.get() == 1
+    }).is_err());
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "first editor");
+    assert_eq!(tree(&fixture.in_library("Test")), ["main.jsx", "widget.json"]);
+}
+
+
+#[test]
+fn independent_process_cannot_publish_while_library_transaction_is_held() {
+    use std::os::fd::AsRawFd;
+    const CHILD: &str = "SW_TEST_PACKAGE_LOCK_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let store = PackageStore::new(root.join("library"), root.join("staging"));
+        assert!(store.write_file("Test", "main.jsx", b"blocked").is_err());
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.store.create("Test", SOURCE, None).unwrap();
+    let directory = std::fs::File::open(&fixture.library).unwrap();
+    // SAFETY: directory is open for the entire child execution.
+    assert_eq!(unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "independent_process_cannot_publish_while_library_transaction_is_held", "--nocapture"])
+        .env(CHILD, fixture.library.parent().unwrap()).output().unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    assert_eq!(fixture.read_text("Test", "main.jsx"), SOURCE);
+    drop(directory);
+    fixture.store.write_file("Test", "main.jsx", b"after release").unwrap();
+    assert_eq!(fixture.read_text("Test", "main.jsx"), "after release");
 }

@@ -139,7 +139,7 @@ export function readPackageDirectory(directory) {
       if (entry.isDirectory()) visit(childRelative);
       else if (entry.isFile() && fs.lstatSync(path.join(directory, childRelative)).nlink === 1) {
         const bytes=fs.readFileSync(path.join(directory,childRelative));
-        files[childRelative]=/\.(jsx?|json|txt|md|csv|svg)$/i.test(entry.name) ? bytes.toString("utf8") : new Uint8Array(bytes);
+        files[childRelative]=/\.(jsx?|mjs|json|txt|md|csv|svg|xml|html?|css)$/i.test(entry.name) ? bytes.toString("utf8") : new Uint8Array(bytes);
       }
     }
   };

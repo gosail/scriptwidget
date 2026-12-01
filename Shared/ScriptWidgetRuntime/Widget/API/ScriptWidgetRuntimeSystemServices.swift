@@ -23,7 +23,7 @@ struct ScriptWidgetSystemAccessGrant: Codable, Equatable {
         let type: String
         let bytes: Int
     }
-    static let capabilities: Set<String> = ["notifications", "calendarWrite", "alarms", "documents", "contacts", "home", "maps", "weather"]
+    static let capabilities: Set<String> = ["notifications", "calendarWrite", "remindersWrite", "alarms", "documents", "contacts", "home", "maps", "weather"]
     var isValid: Bool {
         version == 1 && UUID(uuidString: generation)?.uuidString.lowercased() == generation &&
         Set(permissions).count == permissions.count && Set(permissions).isSubset(of: Self.capabilities) &&
@@ -89,6 +89,12 @@ struct ScriptWidgetSystemServiceContext {
     let writing: Bool
     let grantRequired: Bool
     let initialGrant: ScriptWidgetSystemAccessGrant?
+    let actionLease: UUID?
+    init(state: ScriptWidgetRunningState, permission: WidgetPackagePermission, writing: Bool, grantRequired: Bool, initialGrant: ScriptWidgetSystemAccessGrant?) {
+        self.state = state; self.permission = permission; self.writing = writing
+        self.grantRequired = grantRequired; self.initialGrant = initialGrant
+        self.actionLease = writing ? state.userActionLease : nil
+    }
     var access: ScriptWidgetSystemAccessStore {
         let snapshot = state.executionSnapshot!
         return .init(container: snapshot.context.container, owner: snapshot.binding.ownerID, validate: { try snapshot.validateIdentity() })
@@ -100,7 +106,7 @@ struct ScriptWidgetSystemServiceContext {
               WidgetRuntimeRequirement.supports("1.6", current: manifest.minimumRuntimeVersion ?? "0.0") else { throw ScriptWidgetSystemServiceError.permissionDenied }
         try snapshot.validateIdentity()
         guard !state.isTimelineProjection, !state.isLiveActivityPresentation,
-              !writing || state.isUserInitiatedAction else { throw ScriptWidgetSystemServiceError.readOnly }
+              !writing || (actionLease != nil && state.userActionLease == actionLease) else { throw ScriptWidgetSystemServiceError.readOnly }
         if grantRequired {
             let grant = try access.load()
             guard grant.permissions.contains(permission.rawValue), initialGrant == nil || grant == initialGrant else { throw ScriptWidgetSystemServiceError.permissionDenied }

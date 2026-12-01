@@ -4,7 +4,7 @@ import { packageDirectoryName, readArchive, writeArchive } from "./archive.js";
 export * from "./manifest.js";
 export * from "./archive.js";
 
-const textFile = /\.(jsx?|mjs|json|txt|md|csv|svg|xml)$/i;
+const textFile = /\.(jsx?|mjs|json|txt|md|csv|svg|xml|html?|css)$/i;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 /// Splits extracted bytes into UTF-8 text files and binary resources.

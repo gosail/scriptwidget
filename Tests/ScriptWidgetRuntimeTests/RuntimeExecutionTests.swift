@@ -66,6 +66,61 @@ private enum WeatherTemplateFixtures {
 
 final class RuntimeExecutionTests: XCTestCase {
 
+    func testNativeInterfaceStyleValuesAreBoundedBeforeSharedModifiers() throws {
+        let frame = try NativeInterfaceFrame(#"{"revision":1,"tree":{"tag":"text","props":{"font":"Infinity","frame":"-9,20","padding":"top,12","cornerRadius":900,"opacity":"Infinity","color":"#123456","background":"bad","value":"Infinity"},"events":{},"children":["x"]}}"#)
+        let node = try XCTUnwrap(frame.nodes.first)
+        let style = node.nativeStyleProps
+        XCTAssertNil(style["font"])
+        XCTAssertNil(style["frame"])
+        XCTAssertNil(style["background"])
+        XCTAssertEqual(style["padding"] as? String, "top,12")
+        XCTAssertEqual(style["corner"] as? Double, 128)
+        XCTAssertEqual(style["opacity"] as? Double, 1)
+        XCTAssertEqual(style["color"] as? String, "#123456")
+        XCTAssertEqual(node.number("value", 100, min: 1000, max: 2000), 1000)
+    }
+
+
+    func testNativeInterfaceFrameUsesStableKeyedIdentityAndRejectsWebContent() throws {
+        let first = try NativeInterfaceFrame(#"{"revision":1,"tree":[{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]},{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["two"]}]}"#)
+        let second = try NativeInterfaceFrame(#"{"revision":2,"tree":[{"tag":"button","props":{"key":"b"},"events":{"onClick":"e2"},"children":["changed"]},{"tag":"text","props":{"key":"a"},"events":{},"children":["one"]}]}"#)
+        XCTAssertEqual(first.nodes[1].id, second.nodes[0].id)
+        XCTAssertEqual(second.nodes[0].text, "changed")
+        let ack = try NativeInterfaceFrame(#"{"revision":3,"inputAck":{"id":"e2","sequence":9},"tree":[]}"#)
+        XCTAssertEqual(ack.inputAckID, "e2")
+        XCTAssertEqual(ack.inputAckSequence, 9)
+        XCTAssertThrowsError(try NativeInterfaceFrame(#"{"revision":3,"tree":{"tag":"webview","props":{},"events":{},"children":[]}}"#))
+        XCTAssertThrowsError(try NativeInterfaceFrame(#"{"revision":3,"tree":[{"tag":"text","props":{"key":"a"},"events":{},"children":[]},{"tag":"text","props":{"key":"a"},"events":{},"children":[]}]}"#))
+    }
+
+
+    func testPersistentExecutionGuardRequiresAnOperationPermit() throws {
+        let context = try XCTUnwrap(JSContext())
+        let session = ScriptWidgetExecutionSession()
+        var permitted = false
+        ScriptWidgetExecutionGuard.install(on: context, session: session, operationAllowed: { permitted })
+        let check = "try { __scriptWidgetCheckExecution(); true } catch (_) { false }"
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+        permitted = true
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), true)
+        permitted = false
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+        permitted = true
+        session.cancel(.explicit)
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+    }
+
+    func testOneShotExecutionGuardRetainsDefaultPermit() throws {
+        let context = try XCTUnwrap(JSContext())
+        let session = ScriptWidgetExecutionSession()
+        ScriptWidgetExecutionGuard.install(on: context, session: session)
+        let check = "try { __scriptWidgetCheckExecution(); true } catch (_) { false }"
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), true)
+        session.finish()
+        XCTAssertEqual(context.evaluateScript(check)?.toBool(), false)
+    }
+
+
     func testValidationHostReplacesSystemAPIsBeforeEntryAndImportedCode() throws {
         let package = makeTempPackage()
         defer { try? FileManager.default.removeItem(at: package.path) }

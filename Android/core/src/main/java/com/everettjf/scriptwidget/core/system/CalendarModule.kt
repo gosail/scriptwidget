@@ -175,6 +175,7 @@ interface CalendarPlatform {
     /** Creates a single, nonrecurring event and returns its identifier, or null when the provider refused. */
     fun insert(calendarID: String, title: String, start: Long, end: Long, allDay: Boolean): String?
     fun update(eventID: String, title: String, start: Long, end: Long, allDay: Boolean): Boolean
+    fun delete(eventID: String, calendarID: String): Boolean = false
     fun event(eventID: String): CalendarEventInfo?
 }
 
@@ -268,18 +269,18 @@ object AllDayDates {
 /** Strict `create`/`update` input: closed fields, canonical request UUID, positive duration of at most 366 days. */
 class CalendarMutation(val requestID: String, val calendarID: String, val title: String, val start: Long, val end: Long, val allDay: Boolean, val eventID: String?, val fingerprint: String) {
     companion object {
-        fun parse(options: JSONObject, updating: Boolean): CalendarMutation {
-            SystemOptions.fields(options, setOf("requestID", "calendarID", "title", "start", "end", "allDay") + (if (updating) setOf("id") else emptySet()))
+        fun parse(options: JSONObject, updating: Boolean, deleting: Boolean = false): CalendarMutation {
+            SystemOptions.fields(options, if (deleting) setOf("requestID", "calendarID", "id") else setOf("requestID", "calendarID", "title", "start", "end", "allDay") + (if (updating) setOf("id") else emptySet()))
             val requestID = SystemOptions.text(SystemOptions.member(options, "requestID"), 36)
             if (!SystemOptions.validRequestID(requestID)) throw SystemServiceError.INVALID_OPTIONS.reject()
             val calendarID = SystemOptions.text(SystemOptions.member(options, "calendarID"), 256)
-            val title = SystemOptions.text(SystemOptions.member(options, "title"), 512)
-            val start = SystemOptions.date(SystemOptions.member(options, "start"))
-            val end = SystemOptions.date(SystemOptions.member(options, "end"))
-            if (end <= start || end - start > 366L * 86_400_000L) throw SystemServiceError.INVALID_OPTIONS.reject()
+            val title = if (deleting) "" else SystemOptions.text(SystemOptions.member(options, "title"), 512)
+            val start = if (deleting) 0L else SystemOptions.date(SystemOptions.member(options, "start"))
+            val end = if (deleting) 0L else SystemOptions.date(SystemOptions.member(options, "end"))
+            if (!deleting && (end <= start || end - start > 366L * 86_400_000L)) throw SystemServiceError.INVALID_OPTIONS.reject()
             val allDay = if (options.has("allDay")) SystemOptions.boolean(options.opt("allDay")) else false
-            val eventID = if (updating) SystemOptions.text(SystemOptions.member(options, "id"), 2048) else null
-            return CalendarMutation(requestID, calendarID, title, start, end, allDay, eventID, Canonical.fingerprint(if (updating) "update" else "create", options))
+            val eventID = if (updating || deleting) SystemOptions.text(SystemOptions.member(options, "id"), 2048) else null
+            return CalendarMutation(requestID, calendarID, title, start, end, allDay, eventID, Canonical.fingerprint(if (deleting) "delete" else if (updating) "update" else "create", options))
         }
     }
 }
@@ -342,6 +343,7 @@ class CalendarModule(
             "calendar.events" -> runSystemCall(operation, done) { events(context, options, invalid).toString() }
             "calendar.create" -> runSystemCall(operation, done) { mutate(context, options, updating = false).toString() }
             "calendar.update" -> runSystemCall(operation, done) { mutate(context, options, updating = true).toString() }
+            "calendar.delete" -> runSystemCall(operation, done) { mutate(context, options, updating = false, deleting = true).toString() }
             else -> done(false, JSONObject.quote("Unsupported operation $operation"))
         }
     }
@@ -372,6 +374,7 @@ class CalendarModule(
      * option errors, query budget, system authorization, then the native selection.
      */
     private fun admit(context: CallContext, invalid: String?, forEvents: Boolean): CalendarSelection {
+        if (!context.isActive) throw SystemReject("[interface:identity_changed]")
         if (!permitted(context)) { cache(context).delete(); throw SystemReject(INSTALL) }
         if (invalid != null) throw SystemReject(invalid)
         if (!context.consumeDataQuery()) throw SystemReject("[query_limit] Too many system data queries")
@@ -385,6 +388,7 @@ class CalendarModule(
 
     /** Authorization and selection are checked again immediately before a result is delivered. */
     private fun confirm(context: CallContext, selection: CalendarSelection) {
+        if (!context.isActive) throw SystemReject("[interface:identity_changed]")
         if (!permitted(context) || systemStatus() != "authorized") { cache(context).delete(); throw SystemReject("[permission_denied] Calendar access was revoked") }
         if (runCatching { selections.load() }.getOrNull() != selection) { cache(context).delete(); throw CalendarAccessError.CHANGED.reject() }
     }
@@ -437,9 +441,10 @@ class CalendarModule(
      * inside the selection that is writable, and for updates an event this installation created that
      * is not recurring. The system write runs at most once per `requestID` through the replay ledger.
      */
-    fun mutate(context: CallContext, options: JSONObject?, updating: Boolean): JSONObject {
+    fun mutate(context: CallContext, options: JSONObject?, updating: Boolean, deleting: Boolean = false): JSONObject {
+        val grantGeneration = grants.generation()
         SystemGate.check(context, "calendarWrite", writing = true, grants = grants)
-        val request = CalendarMutation.parse(options ?: JSONObject(), updating)
+        val request = CalendarMutation.parse(options ?: JSONObject(), updating, deleting)
         val access = {
             if (!context.declares("calendar") || !platform.canRead() || !platform.canWrite()) throw SystemServiceError.PERMISSION_DENIED.reject()
         }
@@ -453,24 +458,30 @@ class CalendarModule(
         return synchronized(registry.lock) {
             val owned = registry.load()
             val eventID = request.eventID
-            if (eventID != null) {
-                val existing = runCatching { platform.event(eventID) }.getOrNull()
-                if (owned[eventID] != request.calendarID || existing == null || existing.calendarID != request.calendarID || existing.recurring) throw SystemServiceError.PERMISSION_DENIED.reject()
-            } else if (owned.size >= OwnedEvents.MAXIMUM) throw SystemServiceError.LIMIT_EXCEEDED.reject()
             val receipt = try {
                 ledger.perform(request.requestID, request.fingerprint, request.calendarID, validate = {
                     SystemGate.validate(context, "calendarWrite", writing = true, grants = grants)
+                    if (grants.generation() != grantGeneration) throw SystemServiceError.PERMISSION_DENIED.reject()
                     access()
                     if (runCatching { selections.load() }.getOrNull() != selection) throw SystemServiceError.SCOPE_CHANGED.reject()
                 }) { beforeCommit ->
-                    beforeCommit()
                     if (eventID != null) {
+                        val existing = runCatching { platform.event(eventID) }.getOrNull()
+                        if (owned[eventID] != request.calendarID || existing == null || existing.calendarID != request.calendarID || existing.recurring) throw SystemServiceError.PERMISSION_DENIED.reject()
+                    } else if (owned.size >= OwnedEvents.MAXIMUM) throw SystemServiceError.LIMIT_EXCEEDED.reject()
+                    beforeCommit()
+                    if (deleting && eventID != null) {
+                        if (!platform.delete(eventID, request.calendarID)) throw SystemServiceError.OUTCOME_UNKNOWN.reject()
+                        eventID
+                    } else if (eventID != null) {
                         if (!platform.update(eventID, request.title, request.start, request.end, request.allDay)) throw SystemServiceError.OUTCOME_UNKNOWN.reject()
                         eventID
                     } else platform.insert(request.calendarID, request.title, request.start, request.end, request.allDay) ?: throw SystemServiceError.OUTCOME_UNKNOWN.reject()
                 }
             } catch (error: MutationLedger.LedgerException) { throw MutationLedger.error(error.failure).reject() }
-            owned[receipt.id] = request.calendarID
+            if (deleting) {
+                if (!receipt.replayed || platform.event(receipt.id) == null) owned.remove(receipt.id)
+            } else if (!receipt.replayed) owned[receipt.id] = request.calendarID
             if (!registry.save(owned)) throw SystemServiceError.OUTCOME_UNKNOWN.reject()
             cache(context).delete()
             JSONObject().put("id", receipt.id).put("calendarID", request.calendarID).put("status", "applied").put("replayed", receipt.replayed)
@@ -550,6 +561,12 @@ class AndroidCalendarPlatform(context: Context) : CalendarPlatform {
     override fun update(eventID: String, title: String, start: Long, end: Long, allDay: Boolean): Boolean {
         val id = eventID.toLongOrNull() ?: return false
         return resolver.update(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id), values(title, start, end, allDay), null, null) == 1
+    }
+
+    override fun delete(eventID: String, calendarID: String): Boolean {
+        val id = eventID.toLongOrNull() ?: return false
+        val calendar = calendarID.toLongOrNull() ?: return false
+        return resolver.delete(CalendarContract.Events.CONTENT_URI, "${CalendarContract.Events._ID}=? AND ${CalendarContract.Events.CALENDAR_ID}=? AND ${CalendarContract.Events.DELETED}=0 AND (${CalendarContract.Events.RRULE} IS NULL OR ${CalendarContract.Events.RRULE}='') AND (${CalendarContract.Events.RDATE} IS NULL OR ${CalendarContract.Events.RDATE}='') AND ${CalendarContract.Events.ORIGINAL_ID} IS NULL", arrayOf(id.toString(), calendar.toString())) == 1
     }
 
     override fun event(eventID: String): CalendarEventInfo? {

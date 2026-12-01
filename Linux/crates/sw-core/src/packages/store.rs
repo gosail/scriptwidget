@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -47,7 +49,8 @@ pub type ImportValidator<'a> = &'a dyn Fn(&dyn PackageFiles) -> Result<(), Packa
 /// library entry has the same identity after case folding and NFC
 /// normalization.
 ///
-/// Mutations are serialized per store instance; use one instance per library.
+/// Mutations are serialized across cooperating processes using a lock on the
+/// library directory inode. No lock file is inserted into the package inventory.
 #[derive(Debug)]
 pub struct PackageStore {
     library: PathBuf,
@@ -94,7 +97,7 @@ impl PackageStore {
     ///
     /// Fails with `invalid_name` when `recommended` is invalid or no name is free.
     pub fn unique_name(&self, recommended: &str) -> Result<String, PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         self.unique_name_locked(recommended)
     }
 
@@ -147,7 +150,7 @@ impl PackageStore {
             file_writer::write(prepared, &entry, main_source.as_bytes())?;
             file_writer::write(prepared, manifests::FILE_NAME, &manifest_bytes)?;
             tree::validate_tree(prepared, &self.limits)?;
-            let _guard = self.lock();
+            let _guard = self.lock()?;
             if !self.free(name)? {
                 return Err(PackageError::new(codes::PACKAGE_EXISTS, "A package with this name already exists."));
             }
@@ -197,7 +200,7 @@ impl PackageStore {
         if let Some(validate) = validate {
             validate(&files)?;
         }
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let installed = self.unique_name_locked(&name)?;
         let destination = safe_files::child(&self.library, &installed);
         extracted.move_to(&destination)?;
@@ -210,6 +213,7 @@ impl PackageStore {
     /// `widget.json` (the installed package is not modified); a package whose
     /// present manifest is unreadable is not exported.
     pub fn export_archive(&self, name: &str, output: &mut dyn Write) -> Result<(), PackageError> {
+        let _guard = self.lock()?;
         export_directory(&self.existing(name)?, name, output, &self.limits)
     }
 
@@ -219,6 +223,7 @@ impl PackageStore {
     /// copied. A Package 2.0 copy gets a fresh `id` and its new name; a
     /// legacy package stays legacy (`ScriptManager.duplicateScript`).
     pub fn duplicate(&self, name: &str) -> Result<PackageInfo, PackageError> {
+        let _guard = self.lock()?;
         let source = self.existing(name)?;
         tree::validate_tree(&source, &self.limits)?;
         let files = DiskPackageFiles::new(&source);
@@ -228,7 +233,6 @@ impl PackageStore {
                 let bytes = files.read_bytes_up_to(&path, self.limits.maximum_file_bytes).ok_or_else(|| PackageError::new(codes::UNSAFE_FILE, "Package file could not be verified."))?;
                 file_writer::write(prepared, &path, &bytes)?;
             }
-            let _guard = self.lock();
             let copy = self.unique_name_locked(&names::with_suffix(name, " Remix"))?;
             if let Some(manifest) = &mut manifest {
                 manifest.insert("id".into(), Value::String(manifests::fresh_id()));
@@ -246,7 +250,7 @@ impl PackageStore {
     /// unchanged, as in Swift. `new_name` must be valid and free; a change of
     /// case only is refused as ambiguous.
     pub fn rename(&self, name: &str, new_name: &str) -> Result<PackageInfo, PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let source = self.existing(name)?;
         require_valid(new_name)?;
         let destination = safe_files::child(&self.library, new_name);
@@ -263,16 +267,14 @@ impl PackageStore {
     /// atomic rename into staging, so it disappears at once; its contents are
     /// then removed without following links.
     pub fn delete(&self, name: &str) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
-        let moved = safe_files::new_work_directory(&self.staging, "delete").is_ok_and(|work| {
-            let moved = std::fs::rename(&directory, safe_files::child(&work, "package")).is_ok();
-            safe_files::delete_tree(&work);
-            moved
-        });
-        if !moved {
-            safe_files::delete_tree(&directory);
-        }
+        // If staging or the atomic move fails, leave the installed tree
+        // intact. Recursive removal is safe only after it leaves the library.
+        let work = safe_files::new_work_directory(&self.staging, "delete")?;
+        let moved = std::fs::rename(&directory, safe_files::child(&work, "package"));
+        safe_files::delete_tree(&work);
+        moved.map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error))?;
         if safe_files::occupied(&directory) {
             return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "The widget could not be deleted."));
         }
@@ -283,7 +285,7 @@ impl PackageStore {
     /// file writer for the path, link and size rules. A new file is refused
     /// once the package holds 500 files.
     pub fn write_file(&self, name: &str, relative_path: &str, bytes: &[u8]) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         let files = DiskPackageFiles::new(&directory);
         if !files.exists(relative_path) && files.list()?.len() >= self.limits.maximum_file_count {
@@ -292,10 +294,62 @@ impl PackageStore {
         file_writer::write(&directory, relative_path, bytes)
     }
 
+    /// Save only the exact revision opened by an editor. This protects
+    /// cooperating editors in this store, and detects external changes
+    /// immediately before publication without replacing another installation.
+    pub fn write_file_if_current(&self, name: &str, relative_path: &str, expected: &[u8], bytes: &[u8], verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
+        let _guard = self.lock()?;
+        let directory = self.existing(name)?;
+        let files = DiskPackageFiles::new(&directory);
+        let current = || verify_owner(&directory) &&
+            files.read_bytes_up_to(relative_path, MAX_FILE_BYTES).as_deref() == Some(expected);
+        if !current() { return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "Installation or file changed; reopen the editor.")); }
+        file_writer::write_guarded(&directory, relative_path, bytes, current)
+    }
+
+    /// Manifest is the activation commit point. A newly created starter is
+    /// durable before publishing the manifest. If publication fails, the
+    /// inactive starter is intentionally retained for retry, never deleted.
+    /// Serializes with this store's ordinary writes; external editors are
+    /// detected by checking the manifest again immediately before commit.
+    pub fn configure_interface(&self, name: &str, expected: &str, enabled: bool, verify_owner: impl Fn(&Path) -> bool) -> Result<(), PackageError> {
+        let _guard = self.lock()?;
+        let directory = self.existing(name)?;
+        let files = DiskPackageFiles::new(&directory);
+        let conflict = || PackageError::new(codes::STORAGE_UNAVAILABLE, "Installation or manifest changed; reopen the editor.");
+        if !verify_owner(&directory) || files.read_text("widget.json").as_deref() != Some(expected) { return Err(conflict()); }
+        let mut manifest = manifests::parse(Some(expected)).ok_or_else(|| PackageError::new(codes::INVALID_MANIFEST, "A valid widget.json is required."))?;
+        let entry = manifests::string_value(&manifest, "entry").ok_or_else(|| PackageError::new(codes::INVALID_ENTRY, "Missing widget entry."))?;
+        if entry.eq_ignore_ascii_case("app.jsx") || !files.exists(&entry) { return Err(PackageError::new(codes::INVALID_ENTRY, "Widget entry must remain independent of app.jsx.")); }
+        if let Some(config) = manifest.get("interface") {
+            let valid = config.as_object().is_some_and(|obj| obj.get("entry").and_then(Value::as_str) == Some("app.jsx") &&
+                obj.keys().all(|key| key == "entry" || key == "presentation") &&
+                obj.get("presentation").is_none_or(|v| matches!(v.as_str(), Some("auto" | "fullscreen" | "window"))));
+            if !valid { return Err(PackageError::new(codes::INVALID_MANIFEST, "Repair the existing interface configuration first.")); }
+        }
+        if enabled {
+            let names = safe_files::names(&directory).ok_or_else(conflict)?;
+            let aliases: Vec<_> = names.names.iter().filter(|file| file.eq_ignore_ascii_case("app.jsx")).collect();
+            if aliases.iter().any(|file| file.as_str() != "app.jsx") || aliases.len() > 1 { return Err(PackageError::new(codes::UNSAFE_FILE, "Ambiguous app.jsx filename.")); }
+            if aliases.is_empty() {
+                if files.list()?.len() >= self.limits.maximum_file_count { return Err(PackageError::new(codes::TOO_MANY_ENTRIES, "Package contains too many entries.")); }
+                file_writer::create_new(&directory, "app.jsx", b"$render(<vstack><text>Interface</text></vstack>);")?;
+            }
+            if files.read_text("app.jsx").is_none() { return Err(PackageError::new(codes::UNSAFE_FILE, "Existing app.jsx cannot be read.")); }
+            manifest.entry("interface".to_owned()).or_insert_with(|| serde_json::json!({"entry":"app.jsx"}));
+        } else { manifest.remove("interface"); }
+        let encoded = manifests::encode(&manifest);
+        if !verify_owner(&directory) || files.read_text("widget.json").as_deref() != Some(expected) { return Err(conflict()); }
+        file_writer::write_guarded(&directory, "widget.json", &encoded, || {
+            verify_owner(&directory) && files.read_text("widget.json").as_deref() == Some(expected) &&
+                (!enabled || files.read_text("app.jsx").is_some())
+        })
+    }
+
     /// Removes one file of an installed package, under the path and link
     /// rules of the package file writer. A file that is already gone is not an error.
     pub fn delete_file(&self, name: &str, relative_path: &str) -> Result<(), PackageError> {
-        let _guard = self.lock();
+        let _guard = self.lock()?;
         let directory = self.existing(name)?;
         file_remover::remove(&directory, relative_path)
     }
@@ -311,8 +365,30 @@ impl PackageStore {
         DiskPackageFiles::new(directory).read_bytes_up_to(relative_path, MAX_FILE_BYTES).ok_or_else(|| PackageError::new(codes::FILE_NOT_FOUND, format!("File not found: {relative_path}")))
     }
 
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> Result<(MutexGuard<'_, ()>, OwnedFd), PackageError> {
+        let local = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.library)
+            .map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library is unavailable.", error))?;
+        let directory = safe_files::open_directory(&self.library)
+            .map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library is unavailable.", error))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // An open directory descriptor refers to the shared library inode,
+            // not a package file that can be replaced by atomic publication.
+            // SAFETY: directory owns a valid descriptor for this call.
+            if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok((local, directory));
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+                return Err(PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget library could not be locked.", error));
+            }
+            if Instant::now() >= deadline {
+                return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "The widget library is busy; retry the operation."));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Runs `build` on a fresh staging directory that is removed afterwards unless it was published.

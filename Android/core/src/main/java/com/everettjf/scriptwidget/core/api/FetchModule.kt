@@ -32,6 +32,7 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
     override fun start(request: ExecutionRequest, operation: String, payload: JSONObject?, done: (ok: Boolean, json: String?) -> Unit) {
         val job = payload ?: JSONObject()
         val fail = { message: String -> done(false, JSONObject.quote(message)) }
+        if (request.session.finished || request.ownerIsCurrent?.invoke() == false) return fail("[interface:identity_changed]")
         if (RuntimePolicy.isLiveActivity(request)) return fail("[live_activity_unavailable] Live Activity presentations cannot request network data; update their state from the app")
         if (RuntimePolicy.isTimelineProjection(request)) return fail("[timeline_read_only] Future entries cannot make live network requests; read a saved snapshot")
         val url = job.optString("url")
@@ -42,16 +43,19 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
 
         pool.execute {
             try {
+                if (request.session.finished || request.ownerIsCurrent?.invoke() == false) return@execute fail("[interface:identity_changed]")
                 val headers = HashMap<String, String>()
                 job.optJSONObject("headers")?.let { map -> map.keys().forEach { headers[it] = map.optString(it) } }
                 val body = if (job.has("body")) job.optString("body").toByteArray() else null
                 if (body != null && job.optBoolean("jsonBody") && headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) headers["Content-Type"] = "application/json"
                 if (body != null && body.size > MAXIMUM_REQUEST_BODY_BYTES) throw FetchException("Request body exceeds the $MAXIMUM_REQUEST_BODY_BYTES-byte limit")
                 val timeout = normalizedTimeout(if (job.has("timeout")) job.optDouble("timeout") else null)
-                val response = perform(job.optString("method", "GET"), uri, headers, body, timeout) { redirected ->
-                    !request.session.finished && validationError(redirected) == null && RuntimePolicy.packageAllowsHost(request, redirected.host)
+                val response = performCancellable(job.optString("method", "GET"), uri, headers, body, timeout,
+                    cancelled = { request.session.finished || request.ownerIsCurrent?.invoke() == false }) { redirected ->
+                    !request.session.finished && request.ownerIsCurrent?.invoke() != false && validationError(redirected) == null && RuntimePolicy.packageAllowsHost(request, redirected.host)
                 }
                 if (request.session.finished) return@execute
+                if (request.ownerIsCurrent?.invoke() == false) return@execute fail("[interface:identity_changed]")
                 val base64 = job.optBoolean("base64")
                 val text = if (base64) Base64.encodeToString(response.body, Base64.NO_WRAP) else decodeUtf8(response.body)
                 if (job.optBoolean("metadata")) {
@@ -79,17 +83,29 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
     }
 
     /** Performs one request, following up to five redirects that [allowRedirect] accepts. */
-    fun perform(method: String, start: URI, headers: Map<String, String>, body: ByteArray?, timeoutMilliseconds: Int, allowRedirect: (URI) -> Boolean): Response {
+    fun perform(method: String, start: URI, headers: Map<String, String>, body: ByteArray?, timeoutMilliseconds: Int, allowRedirect: (URI) -> Boolean): Response =
+        performCancellable(method, start, headers, body, timeoutMilliseconds, { false }, allowRedirect)
+
+    // Preserve the public transport signature for existing Widget callers.
+    // Persistent interfaces also supply their live session/owner cancellation.
+    internal fun performCancellable(method: String, start: URI, headers: Map<String, String>, body: ByteArray?, timeoutMilliseconds: Int,
+        cancelled: () -> Boolean, allowRedirect: (URI) -> Boolean): Response {
         var current = start
         var currentMethod = method.uppercase()
         var currentBody = body
         val deadline = System.nanoTime() + MAXIMUM_TOTAL_MILLISECONDS * 1_000_000L
+        fun remainingWait(): Int {
+            if (cancelled()) throw FetchException("[interface:cancelled]")
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) throw FetchException("The request timed out.")
+            return minOf(timeoutMilliseconds, ((remaining + 999_999L) / 1_000_000L).toInt().coerceAtLeast(1))
+        }
         for (hop in 0..MAXIMUM_REDIRECTS) {
+            remainingWait()
             val host = current.host.removePrefix("[").removeSuffix("]")
             val addresses = try { resolver(host) } catch (error: Exception) { throw FetchException("Could not resolve ${current.host}") }
             if (addresses.isEmpty() || addresses.any { RuntimePolicy.blockedAddress(it) }) throw FetchException("Local and private network hosts are not allowed")
-            val remaining = ((deadline - System.nanoTime()) / 1_000_000L).toInt()
-            if (remaining <= 0) throw FetchException("The request timed out.")
+            val remaining = remainingWait()
             val connection = URL(current.toString()).openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
@@ -98,12 +114,18 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
                 connection.readTimeout = minOf(timeoutMilliseconds, remaining)
                 connection.useCaches = false
                 for ((name, value) in headers) if (!name.equals("Host", ignoreCase = true) && !name.equals("Content-Length", ignoreCase = true)) connection.setRequestProperty(name, value)
+                remainingWait()
                 if (currentBody != null && currentMethod != "GET") {
                     connection.doOutput = true
                     connection.setFixedLengthStreamingMode(currentBody.size)
-                    connection.outputStream.use { it.write(currentBody) }
+                    connection.outputStream.use { output ->
+                        remainingWait()
+                        output.write(currentBody)
+                    }
                 }
+                connection.readTimeout = remainingWait()
                 val status = connection.responseCode
+                remainingWait()
                 if (status in 300..399 && status != 304) {
                     val location = connection.getHeaderField("Location") ?: throw FetchException("Redirect without a location")
                     val next = current.resolve(location)
@@ -119,7 +141,9 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
                 stream?.use { input ->
                     val chunk = ByteArray(16 * 1024)
                     while (true) {
+                        connection.readTimeout = remainingWait()
                         val read = input.read(chunk)
+                        remainingWait()
                         if (read < 0) break
                         if (buffer.size() + read > MAXIMUM_RESPONSE_BYTES) throw FetchException("Response exceeds the $MAXIMUM_RESPONSE_BYTES-byte limit")
                         buffer.write(chunk, 0, read)
@@ -127,6 +151,7 @@ class FetchModule(private val resolver: (String) -> List<InetAddress> = { InetAd
                 }
                 val responseHeaders = HashMap<String, String>()
                 for ((name, values) in connection.headerFields) if (name != null && values.isNotEmpty()) responseHeaders[name.lowercase()] = values.last()
+                remainingWait()
                 return Response(status, buffer.toByteArray(), responseHeaders)
             } finally {
                 connection.disconnect()

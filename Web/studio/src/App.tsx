@@ -225,6 +225,7 @@ export function App({ colorScheme }: { colorScheme: "light" | "dark" }) {
             : project.tutorialCloudExample ? () => document.getElementById("tutorial-cloud-heading")?.focus() : undefined} />
         <PreviewPane
           project={project}
+          interfaceSelected={path === "app.jsx" && report.manifest?.interface?.entry === "app.jsx"}
           className="max-[1100px]:col-span-full max-[1100px]:border-t max-[720px]:-order-1 max-[720px]:border-t-0"
           settings={effective} families={families} onSettings={changeSettings} preview={preview} report={report}
           appearancePreference={appearancePreference} onAppearancePreference={(value) => { setAppearancePreference(value); preferences.write("appearance", value); }}
@@ -258,7 +259,7 @@ export function App({ colorScheme }: { colorScheme: "light" | "dark" }) {
           void model.addProject(projectFromTemplate(template)).then(() => toast.success(`Created a copy of ${template.name}`, { description: "It's saved in this browser. Export a .swt to keep it elsewhere." }));
         }} />
       <NewFileDialog open={newFileOpen} onOpenChange={setNewFileOpen} files={project.files}
-        onCreate={(file) => { model.updateFiles({ [file]: /\.json$/i.test(file) ? "{}\n" : "" }); model.openFile(file); }} />
+        onCreate={(file) => { model.updateFiles({ [file]: file === "app.jsx" ? '$render(<vstack padding="16"><text font="title">Hello ScriptWidget</text></vstack>);\n' : /\.json$/i.test(file) ? "{}\n" : "" }); model.openFile(file); }} />
       <InstallDialog fileName={installedFile} onOpenChange={(open) => { if (!open) setInstalledFile(null); }} />
       {wallpaperProject === project.id && <WallpaperDialog key={project.id} project={project} onClose={() => setWallpaperProject(null)} onSave={(changes, expected) => {
         if (!model.updateProjectFiles(expected.id, expected.files, changes)) return false;

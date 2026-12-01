@@ -90,6 +90,26 @@ class SystemSupportTest {
         SystemGate.check(context(setOf("notifications")), "notifications", false, granted)
     }
 
+    @Test fun interfaceActionLeaseAndOwnerAreRecheckedBeforeWriting() {
+        val grants = grantsIn(temporaryDirectory(), "calendarWrite")
+        var lease: String? = "first"
+        var owner = true
+        val captured = lease
+        val call = CallContext(OWNER, true, setOf("calendarWrite"), emptyList(), "1.6", true, false, false,
+            active = { owner }, actionStillCurrent = { lease == captured })
+        SystemGate.validate(call, "calendarWrite", true, grants)
+        lease = null
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        lease = "second"
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        lease = captured
+        grants.set(OWNER, "calendarWrite", false)
+        assertRejects("permission_denied") { SystemGate.validate(call, "calendarWrite", true, grants) }
+        grants.set(OWNER, "calendarWrite", true)
+        owner = false
+        assertRejects("read_only") { SystemGate.validate(call, "calendarWrite", true, grants) }
+    }
+
     @Test fun eightDataQueriesPerExecution() {
         val shared = context(setOf("notifications"))
         val grants = grantsIn(temporaryDirectory(), "notifications")
@@ -179,6 +199,33 @@ class SystemSupportTest {
         val overflow = runCatching { full.perform(REQUEST_B, fingerprintA, "cal", {}) { commit -> commit(); "late" } }.exceptionOrNull() as MutationLedger.LedgerException
         assertEquals(MutationLedger.Failure.FULL, overflow.failure)
         assertEquals(SystemServiceError.LIMIT_EXCEEDED, MutationLedger.error(MutationLedger.Failure.FULL))
+    }
+
+    @Test fun authorizationGenerationChangesEvenAfterRegrant() {
+        val grants = grantsIn(temporaryDirectory(), "calendarWrite")
+        val initial = grants.generation()
+        assertTrue(grants.set(OWNER, "calendarWrite", false))
+        assertTrue(grants.set(OWNER, "calendarWrite", true))
+        assertTrue(grants.granted(OWNER, "calendarWrite"))
+        assertNotEquals(initial, grants.generation())
+    }
+
+    @Test fun ledgerRechecksAfterPreparedReceiptBeforeProviderMutation() {
+        val ledger = ledger(temporaryDirectory())
+        var checks = 0
+        var writes = 0
+        val error = runCatching {
+            ledger.perform(REQUEST_A, fingerprintA, "cal", {
+                if (++checks == 3) throw SystemServiceError.PERMISSION_DENIED.reject()
+            }) { commit -> commit(); writes++; "event" }
+        }.exceptionOrNull() as MutationLedger.LedgerException
+        assertEquals(MutationLedger.Failure.UNCERTAIN, error.failure)
+        assertEquals(0, writes)
+        val retry = runCatching {
+            ledger.perform(REQUEST_A, fingerprintA, "cal", {}) { commit -> commit(); writes++; "event" }
+        }.exceptionOrNull() as MutationLedger.LedgerException
+        assertEquals(MutationLedger.Failure.UNCERTAIN, retry.failure)
+        assertEquals(0, writes)
     }
 
     @Test fun ledgerRejectsACorruptFile() {

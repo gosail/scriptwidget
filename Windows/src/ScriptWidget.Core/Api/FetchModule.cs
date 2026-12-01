@@ -136,6 +136,7 @@ public sealed class FetchModule : INativeModule
     {
         var job = payload ?? new JsonObject();
         void Fail(string message) => done(false, Json.Quote(message));
+        if (request.Session.Finished || request.OwnerIsCurrent?.Invoke() == false) { Fail("[interface:identity_changed]"); return; }
         if (RuntimePolicy.IsLiveActivity(request)) { Fail("[live_activity_unavailable] Live Activity presentations cannot request network data; update their state from the app"); return; }
         if (RuntimePolicy.IsTimelineProjection(request)) { Fail("[timeline_read_only] Future entries cannot make live network requests; read a saved snapshot"); return; }
         var url = job.OptString("url");
@@ -148,6 +149,7 @@ public sealed class FetchModule : INativeModule
         {
             try
             {
+                if (request.Session.Finished || request.OwnerIsCurrent?.Invoke() == false) { Fail("[interface:identity_changed]"); return; }
                 var headers = new Dictionary<string, string>(StringComparer.Ordinal);
                 if (job.OptObject("headers") is { } map) foreach (var (name, _) in map) headers[name] = map.OptString(name);
                 var body = job.Has("body") ? Encoding.UTF8.GetBytes(job.OptString("body")) : null;
@@ -155,9 +157,10 @@ public sealed class FetchModule : INativeModule
                 if (body is not null && body.Length > MaximumRequestBodyBytes) throw new FetchException($"Request body exceeds the {MaximumRequestBodyBytes}-byte limit");
                 var timeout = NormalizedTimeout(job.Has("timeout") ? job.OptDouble("timeout") : null);
                 var response = Perform(job.OptString("method", "GET"), uri, headers, body, timeout,
-                    redirected => !request.Session.Finished && ValidationError(redirected) is null && RuntimePolicy.PackageAllowsHost(request, redirected.Host),
+                    redirected => !request.Session.Finished && request.OwnerIsCurrent?.Invoke() != false && ValidationError(redirected) is null && RuntimePolicy.PackageAllowsHost(request, redirected.Host),
                     request.Session.Cancellation.Token);
                 if (request.Session.Finished) return;
+                if (request.OwnerIsCurrent?.Invoke() == false) { Fail("[interface:identity_changed]"); return; }
                 var base64 = job.OptBoolean("base64");
                 var text = base64 ? Convert.ToBase64String(response.Body) : DecodeUtf8(response.Body);
                 if (job.OptBoolean("metadata"))

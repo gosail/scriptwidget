@@ -15,6 +15,7 @@ public sealed class InstalledPackage(string name, string directory, string insta
     public JsonObject? Manifest { get; } = manifest;
     /// <summary>True when widget.json exists, readable or not. A present manifest that cannot be read fails closed.</summary>
     public bool ManifestPresent { get; } = manifestPresent;
+    public bool HasInterface => Manifest.OptObject("interface")?.OptString("entry") == "app.jsx";
 
     public IPackageFiles Files => new DiskPackageFiles(Directory);
     public string BuildDirectory => Path.Combine(Directory, "__Build");

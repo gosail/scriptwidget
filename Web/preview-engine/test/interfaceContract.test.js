@@ -1,0 +1,10 @@
+import test from "node:test";
+import { validateInterface, normalizeRoute, interfaceURL, parseInterfaceURL, resolveWidgetTap } from "../src/interface/contract.js";
+
+test("explicit opt-in and unique canonical entry", ()=>{if(validateInterface(undefined,["app.jsx"])!==null)throw Error("legacy changed");if(validateInterface({entry:"app.jsx"},["app.jsx"]).presentation!=="auto")throw Error("default");for(const [c,p] of [[{entry:"app.html"},["app.html"]],[{entry:"app.jsx"},[]],[{entry:"app.jsx"},["app.jsx","App.jsx"]],[{entry:"app.jsx",other:true},["app.jsx"]],[null,["app.jsx"]]]){let failed=false;try{validateInterface(c,p)}catch{failed=true}if(!failed)throw Error("accepted invalid entry")}});
+
+test("route round trip and bounded parameters", ()=>{const u=interfaceURL("installed-1","/calendar",{date:"2026-12-10",name:"北海道 & + #",count:2,active:true,empty:null});const r=parseInterfaceURL(u);if(r.owner!=="installed-1"||r.path!=="/calendar"||r.params.name!=="北海道 & + #"||r.params.count!==2||r.params.active!==true||r.params.empty!==null)throw Error("round trip") });
+
+test("reject malformed and unsafe routes", ()=>{for(const f of [()=>normalizeRoute("/../secret"),()=>normalizeRoute("/a?b"),()=>normalizeRoute("/",{nested:{}}),()=>normalizeRoute("/",{constructor:"x"}),()=>normalizeRoute("/",{huge:"x".repeat(1025)}),()=>interfaceURL("../owner"),()=>parseInterfaceURL("https://example.com"),()=>parseInterfaceURL("scriptwidget://interface?owner=a&owner=b&path=%2F&params=%7B%7D"),()=>parseInterfaceURL("scriptwidget://interface?owner=a&path=%2F")]){let failed=false;try{f()}catch{failed=true}if(!failed)throw Error("accepted bad route")}});
+
+test("explicit actions and legacy behavior take precedence", ()=>{const c=validateInterface({entry:"app.jsx"},["app.jsx"]);const a={type:"actionID",id:"complete"};if(resolveWidgetTap({owner:"local",interfaceConfig:c,explicitAction:a}).action!==a)throw Error("action replaced");if(resolveWidgetTap({owner:"local",interfaceConfig:null}).kind!=="legacy")throw Error("legacy");if(parseInterfaceURL(resolveWidgetTap({owner:"local",interfaceConfig:c}).url).owner!=="local")throw Error("owner")});

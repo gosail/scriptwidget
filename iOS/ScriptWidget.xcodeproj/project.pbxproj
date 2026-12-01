@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A3F310010000000000000002 /* ScriptWidgetInterfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3F310010000000000000001 /* ScriptWidgetInterfaceView.swift */; };
+		A3F310010000000000000004 /* interface-core.js in Resources */ = {isa = PBXBuildFile; fileRef = A3F310010000000000000003 /* interface-core.js */; };
 		07676AEFBC394DE89F001041 /* ScriptWidgetRuntimeLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC40ED375515427089251479 /* ScriptWidgetRuntimeLocation.swift */; };
 		1E22E34C64E42F5CF2DA6EDD /* HealthKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 95D38A9C0960C28615553017 /* HealthKit.framework */; };
 		219AD8869A85F18C81A30804 /* ScriptWidgetRuntimeSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AE63BF6B17D4C800EFF80E9 /* ScriptWidgetRuntimeSystem.swift */; };
@@ -514,6 +516,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A3F310010000000000000001 /* ScriptWidgetInterfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptWidgetInterfaceView.swift; sourceTree = "<group>"; };
+		A3F310010000000000000003 /* interface-core.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "interface-core.js"; path = "../Shared/ScriptWidgetRuntime/Resource/interface-core.js"; sourceTree = SOURCE_ROOT; };
 		0EF0E97360155CC5F44875F7 /* ScriptWidgetRuntimeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScriptWidgetRuntimeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1AE63BF6B17D4C800EFF80E9 /* ScriptWidgetRuntimeSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptWidgetRuntimeSystem.swift; sourceTree = "<group>"; };
 		3652233A3AB5536745D0BC47 /* RuntimeUnitTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RuntimeUnitTests.swift; path = ../Tests/ScriptWidgetRuntimeTests/RuntimeUnitTests.swift; sourceTree = "<group>"; };
@@ -1378,6 +1382,7 @@
 			isa = PBXGroup;
 			children = (
 				F29119922793223300B860B0 /* ScriptWidgetPackage.swift */,
+				A3F310010000000000000001 /* ScriptWidgetInterfaceView.swift */,
 				6C847E9CCBC140F6B53AC772 /* ScriptWidgetRecordStore.swift */,
 				113B591460C0428199E1B2D3 /* ScriptWidgetCloudJSON.swift */,
 				B96A79828AD84572AB1D6170 /* ScriptWidgetRecordsView.swift */,
@@ -1601,6 +1606,7 @@
 			isa = PBXGroup;
 			children = (
 				F291198F2793039700B860B0 /* Script.bundle */,
+				A3F310010000000000000003 /* interface-core.js */,
 			);
 			name = Resource;
 			path = ../Shared/ScriptWidgetRuntime/Resource;
@@ -2011,6 +2017,7 @@
 				F277CB8927CA73BB003AB97D /* newicon4@3x.png in Resources */,
 				F277CB8A27CA73BB003AB97D /* newicon8@3x.png in Resources */,
 				F29119842793035E00B860B0 /* support.bundle in Resources */,
+				A3F310010000000000000004 /* interface-core.js in Resources */,
 				F2C5C63027AF5C3200797C5B /* lightblue@3x.png in Resources */,
 				D18AAC34252A12D20065386A /* Assets.xcassets in Resources */,
 				A1A0000700000000000000B0 /* Localizable.stringsdict in Resources */,
@@ -2247,6 +2254,7 @@
 				F28E474125E9DE370080A810 /* CountDownButton.swift in Sources */,
 				F05227BB2AD1C2E50014BE09 /* ScriptWidgetElementTagToggle.swift in Sources */,
 				F2B20D0325D3B41600B62DAC /* ScriptWidgetHomeView.swift in Sources */,
+				A3F310010000000000000002 /* ScriptWidgetInterfaceView.swift in Sources */,
 				F2FC062927DC5DB300A6A99D /* WKWebViewJavascriptBridgeJS.swift in Sources */,
 				D1403DF02552FEB40076F87C /* TOCropToolbar.m in Sources */,
 				F25ED6A128008180000089D0 /* FileRenameView.swift in Sources */,

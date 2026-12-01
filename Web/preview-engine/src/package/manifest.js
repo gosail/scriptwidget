@@ -7,7 +7,7 @@ import { normalizePackagePath } from "../packageFiles.js";
 export const runtimeAPIVersion = "1.0";
 export const families = ["systemSmall", "systemMedium", "systemLarge", "systemExtraLarge", "systemExtraLargePortrait", "accessoryCircular", "accessoryRectangular", "accessoryInline"];
 export const permissions = ["network", "location", "health", "calendar", "reminders", "remindersWrite", "photos", "services", "music", "storage", "icloud", "notifications", "calendarWrite", "maps", "weather", "alarms", "documents", "contacts", "home", "files"];
-const manifestKeys = new Set(["formatVersion", "id", "name", "version", "runtimeVersion", "minimumRuntimeVersion", "timeline", "entry", "supportedFamilies", "permissions", "networkDomains", "plugins", "actions", "controls", "pushUpdates", "description", "category", "tags", "icon", "preview", "author", "license"]);
+const manifestKeys = new Set(["formatVersion", "id", "name", "version", "runtimeVersion", "minimumRuntimeVersion", "timeline", "entry", "interface", "supportedFamilies", "permissions", "networkDomains", "plugins", "actions", "controls", "pushUpdates", "description", "category", "tags", "icon", "preview", "author", "license"]);
 const actionKeys = new Set(["id", "title", "description", "systemImage", "function"]);
 const controlKeys = new Set(["id", "type", "title", "subtitle", "systemImage", "action", "actionID", "stateKey"]);
 
@@ -28,6 +28,10 @@ export function decodeManifest(text) {
   if (Array.isArray(object.actions) && !object.actions.every((item) => isObject(item) && subset(item, actionKeys))) return { error: "actions have unknown fields." };
   if (isObject(object.pushUpdates) && !subset(object.pushUpdates, new Set(["registrationURL", "channel"]))) return { error: "pushUpdates has unknown fields." };
 
+  if ("interface" in object) {
+    const i=object.interface;
+    if(!isObject(i)||!subset(i,new Set(["entry","presentation"]))||i.entry!=="app.jsx"||(i.presentation!==undefined&&!["auto","fullscreen","window"].includes(i.presentation)))return {error:"interface must declare app.jsx and a valid presentation."};
+  }
   if (object.timeline !== undefined && object.timeline !== null) {
     const value = object.timeline;
     if (!isObject(value) || !subset(value, new Set(["dailyTimes", "timeZone"])) || !Array.isArray(value.dailyTimes) || !value.dailyTimes.every((time) => typeof time === "string") ||
@@ -138,6 +142,15 @@ export function validateManifest(manifest, paths, { checkEntryExists = true } = 
     if (entry === null) error("invalid_entry", "entry escapes the package directory.");
     else if (!/\.(js|jsx)$/i.test(entry)) error("invalid_entry_type", "entry must be a .js or .jsx file.");
     else if (checkEntryExists && !files.has(entry)) error("missing_entry", `Entry file ${manifest.entry} does not exist.`);
+  }
+  if (manifest.interface !== undefined) {
+    const i=manifest.interface;
+    if(!isObject(i)||!subset(i,new Set(["entry","presentation"]))||i.entry!=="app.jsx"||(i.presentation!==undefined&&!["auto","fullscreen","window"].includes(i.presentation)))error("invalid_interface","interface must declare app.jsx and a valid presentation.");
+    else {
+      if(normalizePackagePath(manifest.entry)?.toLowerCase()==="app.jsx")error("invalid_interface_entry","Widget and interface entry must be separate.");
+      const aliases=paths.filter(path=>path.toLowerCase()==="app.jsx");
+      if(aliases.some(path=>path!=="app.jsx")||(checkEntryExists&&!files.has("app.jsx")))error("missing_interface_entry","The interface requires exactly app.jsx at the package root.");
+    }
   }
   if (manifest.supportedFamilies.length === 0) error("missing_families", "At least one supported widget family is required.");
   if (new Set(manifest.supportedFamilies).size !== manifest.supportedFamilies.length) error("duplicate_families", "supportedFamilies must not contain duplicates.");

@@ -20,6 +20,7 @@ export interface WidgetManifest {
   minimumRuntimeVersion?: string | null;
   timeline?: import("./timeline.js").TimelineSchedule | null;
   entry: string;
+  interface?: { entry: "app.jsx"; presentation?: "auto" | "fullscreen" | "window" };
   supportedFamilies: WidgetFamilyName[];
   permissions: Permission[];
   networkDomains: string[];

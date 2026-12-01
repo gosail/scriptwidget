@@ -24,6 +24,10 @@ class ExecutionRequest(
     val timeoutMilliseconds: Long = 5000,
     /** Package identity for storage namespaces and diagnostics. */
     val packageID: String = "",
+    /** Optional live owner check for persistent interface requests. */
+    val ownerIsCurrent: (() -> Boolean)? = null,
+    /** Host-only action token; absent for existing one-shot Widget executions. */
+    val interfaceActionLease: (() -> String?)? = null,
 ) {
     /** Budgets and cancellation shared by every native call of this execution. */
     val session = ExecutionSession()

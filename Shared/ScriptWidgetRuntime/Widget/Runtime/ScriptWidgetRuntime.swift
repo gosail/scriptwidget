@@ -562,6 +562,7 @@ class ScriptWidgetRuntime {
             runtimeContext["$health"] = ScriptWidgetRuntimeHealth.self
             runtimeContext["$location"] = ScriptWidgetRuntimeLocation.self
             runtimeContext["$storage"] = ScriptWidgetRuntimeStorage.self
+            runtimeContext["$ui"] = ScriptWidgetRuntimeInterfaceRouteAPI.self
             runtimeContext["$runtime"] = ScriptWidgetRuntimeContract.javascriptDescriptor
             runtimeContext["$dataSource"] = ScriptWidgetRuntimeDataSource.self
 
@@ -1540,5 +1541,25 @@ enum ScriptWidgetTranspileCache {
                 total -= oldest.2
             }
         }
+    }
+}
+
+
+/// Data-only Widget route generation. No app view or WebView is created here.
+@objc protocol ScriptWidgetRuntimeInterfaceRouteExports: JSExport {
+    static func url(_ path: String, _ params: [AnyHashable: Any]) -> String
+    static func isAvailable() -> Bool
+}
+
+@objc final class ScriptWidgetRuntimeInterfaceRouteAPI: NSObject, ScriptWidgetRuntimeInterfaceRouteExports {
+    static func isAvailable() -> Bool {
+        guard let state = JSContext.current()?.scriptWidgetRunningState,
+              state.isCurrentExecution else { return false }
+        return ScriptWidgetInterfaceRoute.makeURL(package: state.package, path: "/", params: [:]) != nil
+    }
+    static func url(_ path: String, _ params: [AnyHashable: Any]) -> String {
+        guard let state = JSContext.current()?.scriptWidgetRunningState,
+              state.isCurrentExecution, let params = params as? [String: Any] else { return "" }
+        return ScriptWidgetInterfaceRoute.makeURL(package: state.package, path: path, params: params)?.absoluteString ?? ""
     }
 }

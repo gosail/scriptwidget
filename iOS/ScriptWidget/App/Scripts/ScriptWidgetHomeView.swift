@@ -66,6 +66,8 @@ struct ScriptWidgetHomeView: View {
     @StateObject private var dataObject = ScriptWidgetHomeViewDataObject()
 
     @State private var selectedEditItem: ScriptModel?
+    @State private var selectedInterfaceItem: ScriptModel?
+    @State private var selectedCodeItem: ScriptModel?
     @State private var selectedShareItem: ScriptModel?
     @State private var selectedRecordItem: ScriptModel?
     @State private var selectedCloudItem: ScriptModel?
@@ -79,6 +81,19 @@ struct ScriptWidgetHomeView: View {
         NavigationSplitView {
             content
                 .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 460)
+                .fullScreenCover(item: $selectedInterfaceItem) { item in
+                    ScriptWidgetInterfaceView(package: item.package)
+                }
+                .fullScreenCover(item: $selectedCodeItem) { item in
+                    NavigationStack {
+                        ScriptCodeEditorView(mode: .editor, scriptModel: item)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Done") { selectedCodeItem = nil }
+                                }
+                            }
+                    }
+                }
                 .fullScreenCover(item: $selectedEditItem, content: { item in
                     EditAttributesView(scriptModel: item) {
                         selectedEditItem = nil
@@ -234,13 +249,23 @@ struct ScriptWidgetHomeView: View {
             List {
                 Section {
                     ForEach(filteredModels) { item in
-                        NavigationLink(destination:
-                                        ScriptCodeEditorView(mode: .editor, scriptModel: item)
-                                        .toolbar(.hidden, for: .tabBar)
-                        ) {
-                            WidgetRowView(model: item)
+                        Group {
+                            if ScriptWidgetInterfacePackage.isEnabled(item.package) {
+                                Button { selectedInterfaceItem = item } label: { WidgetRowView(model: item) }
+                                    .buttonStyle(.plain)
+                            } else {
+                                NavigationLink(destination:
+                                                ScriptCodeEditorView(mode: .editor, scriptModel: item)
+                                                .toolbar(.hidden, for: .tabBar)
+                                ) {
+                                    WidgetRowView(model: item)
+                                }
+                            }
                         }
                         .contextMenu {
+                            if ScriptWidgetInterfacePackage.isEnabled(item.package) {
+                                Button("Edit Code", systemImage: "chevron.left.forwardslash.chevron.right") { selectedCodeItem = item }
+                            }
                             if ScriptWidgetSystemAccessView.supports(item.package) {
                                 Button("System Access", systemImage: "hand.raised") { selectedSystemItem = item }
                             }

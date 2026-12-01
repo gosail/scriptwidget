@@ -235,6 +235,7 @@ public sealed class WeatherModule(IWeatherTransport transport, string directory,
 
     public JsonObject Forecast(CallContext context, JsonObject? options)
     {
+        RequireLive(context);
         SystemGate.Check(context, Permission, writing: false);
         var query = WeatherOptions.Parse(options ?? new JsonObject());
         if (!context.AllowsHost(WeatherOptions.Host)) throw SystemServiceError.PermissionDenied.Reject();
@@ -246,6 +247,7 @@ public sealed class WeatherModule(IWeatherTransport transport, string directory,
             try { stored = cache.Read(); } catch (PrivateFile.Unreadable) { stored = null; }
             cached = WeatherRules.FromCache(stored, query, clock());
         }
+        RequireLive(context);
         if (cached is not null && !cached.OptBoolean("isStale")) return cached;
         if (!context.ConsumeNetworkRequest()) throw SystemServiceError.QueryLimit.Reject();
         try
@@ -257,20 +259,29 @@ public sealed class WeatherModule(IWeatherTransport transport, string directory,
                     target => context.IsActive && context.AllowsHost(target.Host), context.Cancellation);
             }
             catch (Exception) { throw SystemServiceError.Unavailable.Reject(); }
+            RequireLive(context);
             SystemGate.Validate(context, Permission, writing: false);
             if (!context.AllowsHost(WeatherOptions.Host) || response.Status != 200) throw SystemServiceError.Unavailable.Reject();
             var normalized = WeatherRules.Normalize(response.Body, query, clock());
             var encoded = Json.Stringify(normalized);
             if (Encoding.UTF8.GetByteCount(encoded) > WeatherRules.MaximumCacheBytes) throw SystemServiceError.LimitExceeded.Reject();
             bool written;
-            lock (cache.Lock) written = cache.Write(encoded);
+            lock (cache.Lock) written = cache.WriteGuarded(encoded, () => context.IsActive && !context.Cancellation.IsCancellationRequested);
+            RequireLive(context);
             if (!written) throw SystemServiceError.Unavailable.Reject();
             return normalized;
         }
         catch (SystemReject) when (cached is not null)
         {
+            RequireLive(context);
             return cached;
         }
+    }
+
+    private static void RequireLive(CallContext context)
+    {
+        if (!context.IsActive || context.Cancellation.IsCancellationRequested)
+            throw SystemServiceError.ScopeChanged.Reject();
     }
 
     /// <summary>Removes the forecast cache of a deleted installation.</summary>

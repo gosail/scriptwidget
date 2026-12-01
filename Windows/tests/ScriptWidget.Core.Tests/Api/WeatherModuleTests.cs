@@ -17,6 +17,7 @@ public sealed class WeatherModuleTests : IDisposable
         public List<string?> Agents { get; } = [];
         public int Timeout;
         public bool Fail;
+        public Action? BeforeReturn;
         public Uri? Redirect;
         public bool? RedirectAllowed;
 
@@ -26,6 +27,7 @@ public sealed class WeatherModuleTests : IDisposable
             Agents.Add(headers.GetValueOrDefault("User-Agent"));
             Timeout = timeoutMilliseconds;
             if (Redirect is not null) RedirectAllowed = allowRedirect(Redirect);
+            BeforeReturn?.Invoke();
             if (Fail) throw new IOException("offline");
             return new WeatherResponse(Status, Body);
         }
@@ -101,6 +103,24 @@ public sealed class WeatherModuleTests : IDisposable
 
     private static JsonArray Hours(JsonObject result) => result.OptArray("hours")!;
     private static JsonObject Hour(JsonObject result, int index) => (JsonObject)Hours(result)[index]!;
+
+    [Fact]
+    public void RevokedForecastCannotPublishOrReturnStaleCache()
+    {
+        var live = true;
+        var context = new CallContext(Owner, true, Declared.ToHashSet(), Domains, "1.6", false, false, false, active: () => live);
+        transport.BeforeReturn = () => live = false;
+        AssertRejects("scope_changed", () => module.Forecast(context, Oslo()));
+        Assert.Empty(Directory.EnumerateFiles(directory));
+        live = true;
+        transport.BeforeReturn = null;
+        module.Forecast(context, Oslo());
+        now += 60 * 60 * 1000;
+        transport.BeforeReturn = () => live = false;
+        transport.Fail = true;
+        AssertRejects("scope_changed", () => module.Forecast(context, Oslo()));
+        AssertRejects("scope_changed", () => module.Forecast(context, Oslo()));
+    }
 
     [Fact]
     public void OptionValidationAndRounding()

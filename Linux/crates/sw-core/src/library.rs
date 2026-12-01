@@ -42,6 +42,11 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    /// Interface launch is explicit opt-in; an unreadable or legacy manifest never enables it.
+    pub fn has_interface(&self) -> bool {
+        self.manifest.as_ref().and_then(|m| m.opt_object("interface")).is_some_and(|i| i.get("entry").and_then(Value::as_str) == Some("app.jsx"))
+    }
+
     pub fn files(&self) -> DiskPackageFiles {
         DiskPackageFiles::new(&self.directory)
     }
@@ -181,6 +186,18 @@ impl Library {
 
     pub fn write_file(&self, name: &str, path: &str, bytes: &[u8]) -> Result<(), PackageError> {
         self.store.write_file(name, path, bytes)?;
+        self.clear_build(name);
+        Ok(())
+    }
+
+    pub fn write_file_if_current(&self, name: &str, owner: &str, path: &str, expected: &[u8], bytes: &[u8]) -> Result<(), PackageError> {
+        self.store.write_file_if_current(name, path, expected, bytes, |directory| installation(directory) == owner)?;
+        self.clear_build(name);
+        Ok(())
+    }
+
+    pub fn configure_interface(&self, name: &str, owner: &str, expected: &str, enabled: bool) -> Result<(), PackageError> {
+        self.store.configure_interface(name, expected, enabled, |directory| installation(directory) == owner)?;
         self.clear_build(name);
         Ok(())
     }
