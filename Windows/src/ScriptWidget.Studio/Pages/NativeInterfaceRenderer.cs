@@ -26,6 +26,9 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         public List<Record> Records = [];
         public int Pending;
         public string? ImagePath;
+        public Func<string, byte[]?>? ImageReader;
+        public Image? ImageView;
+        public TextBlock? ImageStatus;
         public string? PlotKey;
         public string? SelectionPresentation;
         public string? SelectionKey;
@@ -127,7 +130,8 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     private static void Unmount(Record record)
     {
         record.Mounted = false; record.ImageVersion++;
-        if (record.View is Image image) image.Source = null;
+        if (record.ImageView is { } image) image.Source = null;
+        record.ImageReader = null;
         foreach (var child in record.Records) Unmount(child);
     }
     private List<Record> Reconcile(Panel panel, List<Record> old, IReadOnlyList<InterfaceNode> nodes, bool enabled)
@@ -207,7 +211,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                     _ => new ComboBox()
                 };
                 break;
-            case "image": view = new Image { MaxWidth = 480, MaxHeight = 320, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }; break;
+            case "image": view = new Grid { MaxWidth = 480, MaxHeight = 320 }; break;
             case "datepicker": view = new CalendarDatePicker(); break;
             case "timepicker": view = new TimePicker(); break;
             case "progress": view = new Border(); break;
@@ -217,6 +221,14 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         var record = new Record(view, node) { Children = children,
             SelectionPresentation = node.Tag == "select" ? SelectionPresentation(node) : null };
+        if (node.Tag == "image" && view is Grid imagePanel)
+        {
+            record.ImageView = new Image { MaxWidth = 480, MaxHeight = 320, Stretch = Stretch.Uniform };
+            record.ImageStatus = new TextBlock { Text = "Loading image…", TextWrapping = TextWrapping.Wrap,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            imagePanel.Children.Add(record.ImageView);
+            imagePanel.Children.Add(record.ImageStatus);
+        }
         if (node.Tag is "dialog" or "sheet")
         {
             var dialog = new ContentDialog
@@ -284,6 +296,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
     }
     private async Task LoadImageAsync(Record record, Image image, string path, int version, Func<string, byte[]?> reader)
     {
+        var success = false;
         try
         {
             var bytes = await Task.Run(() => reader(path));
@@ -305,9 +318,21 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             if (!record.Mounted || record.ImageVersion != version) return;
             var source = new SoftwareBitmapSource();
             await source.SetBitmapAsync(bitmap);
-            if (record.Mounted && record.ImageVersion == version) image.Source = source;
+            if (record.Mounted && record.ImageVersion == version)
+            {
+                image.Source = source;
+                success = true;
+            }
         }
         catch (Exception) { /* An unreadable image must not take down the interface. */ }
+        finally
+        {
+            if (record.Mounted && record.ImageVersion == version && record.ImageStatus is { } status)
+            {
+                status.Text = success ? "" : "Image unavailable";
+                status.Visibility = success ? Visibility.Collapsed : Visibility.Visible;
+            }
+        }
     }
     private static FrameworkElement BuildMeter(JsonObject props)
     {
@@ -607,13 +632,21 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                     }
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(plot, props.OptString("accessibilityLabel", "Chart"));
                     break;
-                case Image image:
+                case Grid imagePanel when node.Tag == "image" && record.ImageView is { } image && record.ImageStatus is { } status:
+                    var width = props["width"] is null ? double.NaN : Number(props, "width", 240, 1, 480);
+                    var height = props["height"] is null ? double.NaN : Number(props, "height", 160, 1, 320);
+                    imagePanel.Width = width; imagePanel.Height = height;
+                    image.Stretch = props.OptString("fit") == "cover" && double.IsFinite(width) && double.IsFinite(height)
+                        ? Stretch.UniformToFill : Stretch.Uniform;
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(image, props.OptString("accessibilityLabel"));
                     var imagePath = props.OptString("src");
-                    if (record.ImagePath != imagePath) {
-                        record.ImagePath = imagePath; image.Source = null;
+                    var reader = ReadImage;
+                    if (record.ImagePath != imagePath || !Equals(record.ImageReader, reader)) {
+                        record.ImagePath = imagePath; record.ImageReader = reader; image.Source = null;
                         var version = ++record.ImageVersion;
-                        if (ReadImage is { } reader) _ = LoadImageAsync(record, image, imagePath, version, reader);
+                        status.Text = reader is null ? "Image unavailable" : "Loading image…";
+                        status.Visibility = Visibility.Visible;
+                        if (reader is not null) _ = LoadImageAsync(record, image, imagePath, version, reader);
                     }
                     break;
                 case CalendarDatePicker date:
