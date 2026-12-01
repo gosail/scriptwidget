@@ -983,6 +983,12 @@ private struct NativeInterfaceControl: View {
     private func children() -> some View {
         ForEach(node.children) { child in NativeInterfaceControl(node: child, package: package, model: model) }
     }
+    private func meterColor(_ key: String, fallback: Color) -> Color {
+        let text = node.string(key)
+        guard text.count == 7, text.hasPrefix("#"), let rgb = UInt32(text.dropFirst(), radix: 16) else { return fallback }
+        return Color(red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+
     private var modalBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1094,7 +1100,21 @@ private struct NativeInterfaceControl: View {
         case "icon": Image(systemName: node.string("systemName").isEmpty ? "questionmark.circle" : node.string("systemName"))
         case "chartplot":
             NativeInterfaceChart(node: node, package: package)
-        case "progress": ProgressView(value: node.number("value", 0, min: 0, max: 1))
+        case "progress":
+            let value = node.number("value", 0, min: 0, max: 1)
+            if node.string("presentation") == "ring" {
+                let diameter = CGFloat(node.number("diameter", 72, min: 24, max: 320))
+                let thickness = CGFloat(node.number("thickness", 8, min: 1, max: Double(diameter) / 2))
+                ZStack {
+                    Circle().stroke(meterColor("trackColor", fallback: Color.secondary.opacity(0.25)), lineWidth: thickness)
+                    Circle().trim(from: 0, to: CGFloat(value))
+                        .stroke(meterColor("color", fallback: .accentColor), style: StrokeStyle(lineWidth: thickness, lineCap: .butt))
+                        .rotationEffect(.degrees(-90))
+                }.padding(thickness / 2).frame(width: diameter, height: diameter)
+                    .accessibilityValue(Text("\(Int((value * 100).rounded()))%"))
+            } else {
+                ProgressView(value: value).tint(meterColor("color", fallback: .accentColor))
+            }
         default: Text("Unsupported interface component: \(node.tag)").font(.caption).foregroundStyle(.secondary)
         }
     }

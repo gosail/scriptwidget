@@ -793,7 +793,22 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         }
         "spacer" -> Spacer(modifier.size(8.dp))
         "divider" -> HorizontalDivider(modifier)
-        "progress" -> LinearProgressIndicator(progress = { node.number("value", 0f, 0f, 1f) }, modifier = modifier)
+        "progress" -> {
+            val value = node.number("value", 0f, 0f, 1f)
+            fun meterColor(name: String, fallback: Color): Color {
+                val raw = node.string(name)
+                return if (raw.length == 7 && raw.startsWith("#"))
+                    raw.drop(1).toLongOrNull(16)?.let { Color((0xFF000000L or it).toInt()) } ?: fallback
+                else fallback
+            }
+            val color = meterColor("color", MaterialTheme.colorScheme.primary)
+            val track = meterColor("trackColor", MaterialTheme.colorScheme.surfaceVariant)
+            if (node.string("presentation") == "ring") {
+                val diameter = node.number("diameter", 72f, 24f, 320f)
+                CircularProgressIndicator(progress = { value }, modifier = modifier.size(diameter.dp),
+                    color = color, trackColor = track, strokeWidth = node.number("thickness", 8f, 1f, diameter / 2).dp)
+            } else LinearProgressIndicator(progress = { value }, modifier = modifier, color = color, trackColor = track)
+        }
         else -> Text("Unsupported interface component: ${node.tag}", modifier, color = MaterialTheme.colorScheme.error)
     }
 }

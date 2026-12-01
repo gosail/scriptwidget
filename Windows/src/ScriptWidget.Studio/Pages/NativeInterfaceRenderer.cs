@@ -210,7 +210,7 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
             case "image": view = new Image { MaxWidth = 480, MaxHeight = 320, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform }; break;
             case "datepicker": view = new CalendarDatePicker(); break;
             case "timepicker": view = new TimePicker(); break;
-            case "progress": view = new ProgressBar(); break;
+            case "progress": view = new Border(); break;
             case "divider": view = new Border { Height = 1, Opacity = .35, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray) }; break;
             case "spacer": view = new Border { MinHeight = 8, MinWidth = 8 }; break;
             default: view = new TextBlock { TextWrapping = TextWrapping.Wrap }; break;
@@ -309,6 +309,42 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
         }
         catch (Exception) { /* An unreadable image must not take down the interface. */ }
     }
+    private static FrameworkElement BuildMeter(JsonObject props)
+    {
+        var value = Number(props, "value", 0, 0, 1);
+        SolidColorBrush Brush(string key, Windows.UI.Color fallback)
+        {
+            var raw = props.OptString(key);
+            if (raw.Length == 7 && raw[0] == '#' && uint.TryParse(raw[1..], System.Globalization.NumberStyles.HexNumber, null, out var rgb))
+                return new SolidColorBrush(Windows.UI.Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+            return new SolidColorBrush(fallback);
+        }
+        var color = Brush("color", Microsoft.UI.Colors.SteelBlue);
+        var track = Brush("trackColor", Microsoft.UI.Colors.LightGray);
+        if (props.OptString("presentation") != "ring")
+            return new ProgressBar { Minimum = 0, Maximum = 1, Value = value, Foreground = color, Background = track };
+        var diameter = Number(props, "diameter", 72, 24, 320);
+        var thickness = Number(props, "thickness", 8, 1, diameter / 2);
+        var canvas = new Canvas { Width = diameter, Height = diameter };
+        var circle = new Ellipse { Width = diameter - thickness, Height = diameter - thickness, Stroke = track, StrokeThickness = thickness };
+        Canvas.SetLeft(circle, thickness / 2); Canvas.SetTop(circle, thickness / 2);
+        canvas.Children.Add(circle);
+        if (value > 0)
+        {
+            var line = new Polyline { Stroke = color, StrokeThickness = thickness, Points = new PointCollection() };
+            var segments = Math.Max(1, (int)Math.Ceiling(128 * value));
+            var radius = (diameter - thickness) / 2;
+            for (int i = 0; i <= segments; i++)
+            {
+                var angle = -Math.PI / 2 + 2 * Math.PI * value * i / segments;
+                line.Points.Add(new Point(diameter / 2 + radius * Math.Cos(angle), diameter / 2 + radius * Math.Sin(angle)));
+            }
+            canvas.Children.Add(line);
+        }
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(canvas, props.OptString("accessibilityLabel", "Progress") + " " + Math.Round(value * 100) + "%");
+        return canvas;
+    }
+
     // Native WinUI shapes; no HTML, WebView or script-generated drawing.
     private static FrameworkElement BuildPlot(JsonObject props)
     {
@@ -588,7 +624,11 @@ internal sealed class NativeInterfaceRenderer(StackPanel root, Func<InterfaceNod
                     time.Header = props.OptString("title");
                     if (record.Pending == 0) time.SelectedTime = TryDate(node, out var instant) ? instant.LocalDateTime.TimeOfDay : null;
                     time.IsEnabled = enabled && node.Handler("onChange").Length > 0 && TryDate(node, out _); break;
-                case ProgressBar progress: progress.Minimum = 0; progress.Maximum = 1; progress.Value = Number(props, "value", 0, 0, 1); break;
+                case Border meter when node.Tag == "progress":
+                    var meterKey = props.ToJsonString();
+                    if (record.PlotKey != meterKey) { record.PlotKey = meterKey; meter.Child = BuildMeter(props); }
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(meter, props.OptString("accessibilityLabel", "Progress"));
+                    break;
             }
         }
         finally { record.Updating = false; }
