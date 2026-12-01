@@ -596,6 +596,29 @@ impl NativeInterfaceView {
                 } else { body.into_any_element() }
             }
             "section" => v_flex().gap(px(spacing)).p(px(padding)).child(div().font_semibold().child(SharedString::from(node.props.opt_string("title")))).children(self.render_nodes(&node.children, enabled, cx)).into_any_element(),
+            "zstack" => {
+                // A single grid cell contributes the intrinsic sizes of all
+                // layers; later siblings paint above the earlier ones.
+                // Keep the normal native controls and stable identities.
+                let alignment = node.props.opt_string("alignment");
+                let mut stack = div().grid().grid_cols(1).grid_rows(1).p(px(padding));
+                if node.props.opt_string("frame") == "max" { stack = stack.w_full(); }
+                for child in &node.children {
+                    let mut layer = v_flex().col_start(1).col_end(2).row_start(1).row_end(2).min_w_0();
+                    layer = match alignment.as_str() {
+                        "leading" | "topLeading" | "bottomLeading" => layer.items_start(),
+                        "trailing" | "topTrailing" | "bottomTrailing" => layer.items_end(),
+                        _ => layer.items_center(),
+                    };
+                    layer = match alignment.as_str() {
+                        "top" | "topLeading" | "topTrailing" => layer.justify_start(),
+                        "bottom" | "bottomLeading" | "bottomTrailing" => layer.justify_end(),
+                        _ => layer.justify_center(),
+                    };
+                    stack = stack.child(layer.child(self.render_node(child, enabled, cx)));
+                }
+                stack.into_any_element()
+            }
             "grid" => {
                 let raw = node.props.opt_f64("columns");
                 let columns = if raw.is_finite() && raw >= 1. { raw.clamp(1.,8.) as usize } else { 2 };
