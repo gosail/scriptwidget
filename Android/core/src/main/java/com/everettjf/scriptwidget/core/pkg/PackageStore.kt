@@ -233,10 +233,10 @@ class PackageStore(libraryRoot: File, stagingRoot: File, private val limits: Arc
             } finally {
                 SafeFiles.deleteTree(work)
             }
-        } catch (_: IOException) {
-            SafeFiles.deleteTree(directory)
-        } catch (_: PackageException) {
-            SafeFiles.deleteTree(directory)
+        } catch (error: IOException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error)
+        } catch (error: PackageException) {
+            throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error)
         }
         if (SafeFiles.occupied(directory)) throw PackageException(PackageErrors.STORAGE_UNAVAILABLE, "The widget could not be deleted.")
     }

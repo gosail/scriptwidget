@@ -213,6 +213,7 @@ impl PackageStore {
     /// `widget.json` (the installed package is not modified); a package whose
     /// present manifest is unreadable is not exported.
     pub fn export_archive(&self, name: &str, output: &mut dyn Write) -> Result<(), PackageError> {
+        let _guard = self.lock()?;
         export_directory(&self.existing(name)?, name, output, &self.limits)
     }
 
@@ -222,6 +223,7 @@ impl PackageStore {
     /// copied. A Package 2.0 copy gets a fresh `id` and its new name; a
     /// legacy package stays legacy (`ScriptManager.duplicateScript`).
     pub fn duplicate(&self, name: &str) -> Result<PackageInfo, PackageError> {
+        let _guard = self.lock()?;
         let source = self.existing(name)?;
         tree::validate_tree(&source, &self.limits)?;
         let files = DiskPackageFiles::new(&source);
@@ -231,7 +233,6 @@ impl PackageStore {
                 let bytes = files.read_bytes_up_to(&path, self.limits.maximum_file_bytes).ok_or_else(|| PackageError::new(codes::UNSAFE_FILE, "Package file could not be verified."))?;
                 file_writer::write(prepared, &path, &bytes)?;
             }
-            let _guard = self.lock()?;
             let copy = self.unique_name_locked(&names::with_suffix(name, " Remix"))?;
             if let Some(manifest) = &mut manifest {
                 manifest.insert("id".into(), Value::String(manifests::fresh_id()));
@@ -268,14 +269,12 @@ impl PackageStore {
     pub fn delete(&self, name: &str) -> Result<(), PackageError> {
         let _guard = self.lock()?;
         let directory = self.existing(name)?;
-        let moved = safe_files::new_work_directory(&self.staging, "delete").is_ok_and(|work| {
-            let moved = std::fs::rename(&directory, safe_files::child(&work, "package")).is_ok();
-            safe_files::delete_tree(&work);
-            moved
-        });
-        if !moved {
-            safe_files::delete_tree(&directory);
-        }
+        // If staging or the atomic move fails, leave the installed tree
+        // intact. Recursive removal is safe only after it leaves the library.
+        let work = safe_files::new_work_directory(&self.staging, "delete")?;
+        let moved = std::fs::rename(&directory, safe_files::child(&work, "package"));
+        safe_files::delete_tree(&work);
+        moved.map_err(|error| PackageError::caused(codes::STORAGE_UNAVAILABLE, "The widget could not be moved to staging.", error))?;
         if safe_files::occupied(&directory) {
             return Err(PackageError::new(codes::STORAGE_UNAVAILABLE, "The widget could not be deleted."));
         }

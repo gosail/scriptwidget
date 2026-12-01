@@ -472,6 +472,21 @@ fn rename_moves_the_directory_and_refuses_collisions() {
 }
 
 #[test]
+fn failed_delete_staging_preserves_installed_package() {
+    let fixture = Fixture::new();
+    fixture.store.create("Widget", SOURCE, None).unwrap();
+    fixture.store.write_file("Widget", "notes.txt", b"keep").unwrap();
+    let manifest = fixture.read_text("Widget", "widget.json");
+    std::fs::remove_dir(&fixture.staging).unwrap();
+    std::fs::write(&fixture.staging, b"not a directory").unwrap();
+    assert_code("storage_unavailable", fixture.store.delete("Widget"));
+    assert_eq!(fixture.read_text("Widget", "main.jsx"), SOURCE);
+    assert_eq!(fixture.read_text("Widget", "widget.json"), manifest);
+    assert_eq!(fixture.read_text("Widget", "notes.txt"), "keep");
+    assert_eq!(fixture.names(), ["Widget"]);
+}
+
+#[test]
 fn delete_removes_the_package_without_following_links() {
     let fixture = Fixture::new();
     let store = &fixture.store;

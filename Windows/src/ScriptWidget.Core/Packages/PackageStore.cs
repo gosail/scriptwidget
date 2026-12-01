@@ -307,7 +307,9 @@ public sealed partial class PackageStore(string libraryRoot, string stagingRoot,
             }
             catch (Exception error) when (SafeFiles.IsFileError(error) || error is PackageException)
             {
-                SafeFiles.DeleteTree(directory);
+                // Never recursively remove an installed package when its
+                // atomic move fails. Preserve the entire published tree.
+                throw new PackageException(PackageErrors.StorageUnavailable, "The widget could not be moved to staging.", error);
             }
             if (SafeFiles.Occupied(directory)) throw new PackageException(PackageErrors.StorageUnavailable, "The widget could not be deleted.");
         }

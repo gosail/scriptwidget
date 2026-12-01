@@ -390,6 +390,21 @@ public sealed class PackageStoreTests : IDisposable
     }
 
     [Fact]
+    public void FailedDeleteStagingPreservesInstalledPackage()
+    {
+        store.Create("Widget", Source);
+        store.WriteFile("Widget", "notes.txt", System.Text.Encoding.UTF8.GetBytes("keep"));
+        var manifest = File.ReadAllText(InLibrary("Widget/widget.json"));
+        Directory.Delete(staging);
+        File.WriteAllText(staging, "not a directory");
+        AssertCode(PackageErrors.StorageUnavailable, () => store.Delete("Widget"));
+        Assert.Equal(Source, File.ReadAllText(InLibrary("Widget/main.jsx")));
+        Assert.Equal(manifest, File.ReadAllText(InLibrary("Widget/widget.json")));
+        Assert.Equal("keep", File.ReadAllText(InLibrary("Widget/notes.txt")));
+        Assert.Equal(["Widget"], Names());
+    }
+
+    [Fact]
     public void DeleteRemovesThePackageWithoutFollowingLinks()
     {
         store.Create("Widget", Source);

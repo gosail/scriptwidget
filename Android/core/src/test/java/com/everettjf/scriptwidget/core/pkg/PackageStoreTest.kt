@@ -423,6 +423,20 @@ class PackageStoreTest {
     }
 
     @Test
+    fun failedDeleteStagingPreservesInstalledPackage() {
+        store.create("Widget", source)
+        store.writeFile("Widget", "notes.txt", "keep".toByteArray())
+        val manifest = File(library, "Widget/widget.json").readText()
+        assertTrue(staging.delete())
+        staging.writeText("not a directory")
+        assertCode(PackageErrors.STORAGE_UNAVAILABLE) { store.delete("Widget") }
+        assertEquals(source, File(library, "Widget/main.jsx").readText())
+        assertEquals(manifest, File(library, "Widget/widget.json").readText())
+        assertEquals("keep", File(library, "Widget/notes.txt").readText())
+        assertEquals(listOf("Widget"), names())
+    }
+
+    @Test
     fun deleteRemovesThePackageWithoutFollowingLinks() {
         store.create("Widget", source)
         val keep = temporary.newFolder("keep")
