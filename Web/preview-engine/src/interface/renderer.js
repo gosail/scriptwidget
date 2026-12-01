@@ -2,9 +2,9 @@
 // and all resource/WebView access. No arbitrary HTML or CSS is injected here.
 export function createInterfaceRenderer({root, dispatch, document:doc=root?.ownerDocument, onError=()=>{}}) {
   if(!root||!doc||typeof dispatch!=="function")throw new TypeError("Missing renderer adapter");
-  const tags={vstack:"div",hstack:"div",zstack:"div",scrollview:"div",list:"div",text:"span",button:"button",textfield:"input",textarea:"textarea",checkbox:"input",toggle:"input",slider:"input",select:"select",option:"option",spacer:"div",divider:"hr",form:"form"};
+  const tags={vstack:"div",hstack:"div",zstack:"div",scrollview:"div",list:"div",text:"span",button:"button",textfield:"input",textarea:"textarea",checkbox:"input",toggle:"input",slider:"input",select:"select",option:"option",spacer:"div",divider:"hr",form:"form",progress:"progress"};
   const eventNames={onClick:"click",onInput:"input",onChange:"change",onSubmit:"submit"};
-  const voidTags=new Set(["textfield","checkbox","toggle","slider","divider"]);
+  const voidTags=new Set(["textfield","checkbox","toggle","slider","divider","progress"]);
   let revision=0,disposed=false,records=[],inputSequence=0,inputAck=null;
   const number=(x,fallback,min,max)=>{const n=typeof x==="number"||typeof x==="string"&&/^-?\d+(?:\.\d+)?$/.test(x)?Number(x):NaN;return Number.isFinite(n)?Math.min(max,Math.max(min,n)):fallback};
   const flatten=(v,out=[])=>{if(Array.isArray(v))for(const x of v)flatten(x,out);else if(v!==null)out.push(v);return out};
@@ -43,6 +43,7 @@ export function createInterfaceRenderer({root, dispatch, document:doc=root?.owne
       const weights={bold:"700",semibold:"600",medium:"500",regular:"400"};if(Object.hasOwn(weights,p.fontWeight))styles.fontWeight=weights[p.fontWeight];
     }
     Object.assign(el.style,styles);
+    if(tag==="progress"){el.max=1;el.value=number(p.value,0,0,1)}
     if(tag==="button")el.type=p.type==="submit"?"submit":"button";
     if(tag==="textfield")el.type="text";
     if(tag==="checkbox"||tag==="toggle")el.type="checkbox";

@@ -271,3 +271,17 @@ test("modal revokes background event authority including queued events",async()=
  if(await s.dispatch(old)||!await s.dispatch({revision:frame.revision,id:frame.tree[0].events.onClick,kind:"onClick"})||calls!==11)throw Error("background token replay");
  await s.close();
 });
+
+test("gauge and ring retain Widget fraction semantics and bound native drawing",()=>{
+ let frame;const session=createInterfaceSession({publish:f=>frame=f,invoke:async()=>null});
+ const e=session.globals.$element.createElement;
+ session.globals.$render([e("gauge",{value:"0.6",style:"linear",current:"60",min:"0",max:"100"},[]),e("ring",{value:1,frame:"72",thickness:"10",color:"#22c55e",trackColor:"#e2e8f0"},[])]);
+ const [gauge,ring]=frame.tree;
+ if(gauge.children[0].props.value!==.6||gauge.children[0].props.presentation!=="linear"||gauge.children[1].children[0]!=="60")throw Error("gauge fraction or labels");
+ const meter=ring.children[0].props;
+ if(meter.presentation!=="ring"||meter.value!==1||meter.diameter!==72||meter.thickness!==10||meter.color!=="#22c55e")throw Error("ring props");
+ for(const props of [{value:2},{value:NaN},{value:""},{frame:"999"},{thickness:0},{color:"url(evil)"},{trackColor:"#zzzzzz"}]){
+   let rejected=false;try{e("ring",props,[])}catch{rejected=true}if(!rejected)throw Error("invalid meter accepted");
+ }
+ session.close();
+});

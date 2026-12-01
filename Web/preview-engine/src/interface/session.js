@@ -42,6 +42,44 @@ export function createInterfaceSession({ route, publish, invoke, methods = [], l
     if (typeof tag === "function") return tag({...props, children});
     if (typeof tag !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(tag)) fail("invalid_tag");
     if (["webview","iframe","html","script","object","embed","chartplot"].includes(tag)) fail("unsupported_tag");
+    if(tag==="gauge"||tag==="ring"){
+      const p=props??{};
+      const number=(raw,fallback,min,max)=>{
+        if(raw===undefined)return fallback;
+        const n=typeof raw==="number"||typeof raw==="string"&&/^-?\d+(?:\.\d+)?$/.test(raw)?Number(raw):NaN;
+        if(!Number.isFinite(n)||n<min||n>max)fail("invalid_component");
+        return n;
+      };
+      const value=number(p.value,tag==="gauge"?.6:0,0,1);
+      const label=raw=>{
+        if(raw===undefined||raw===null)return "";
+        if(!["string","number"].includes(typeof raw)||String(raw).length>128)fail("invalid_component");
+        return String(raw);
+      };
+      const color=raw=>{
+        if(raw===undefined)return undefined;
+        if(typeof raw!=="string"||!/^#[0-9a-fA-F]{6}$/.test(raw))fail("invalid_component");
+        return raw;
+      };
+      if(tag==="gauge"&&p.style!==undefined&&!["linear","circular","automatic"].includes(p.style))fail("invalid_component");
+      const circular=tag==="ring"||p.style!=="linear";
+      const frame=typeof p.frame==="number"||typeof p.frame==="string"&&/^\d+(?:\.\d+)?$/.test(p.frame)?number(p.frame,72,24,320):72;
+      const thickness=number(p.thickness,Math.min(8,frame/4),1,frame/2);
+      const meterProps={key:"meter",value,presentation:circular?"ring":"linear",diameter:frame,thickness,
+        accessibilityLabel:label(p.accessibilityLabel)||label(p.text)||label(p.title)||Math.round(value*100)+"%"};
+      for(const name of ["color","trackColor"]){const v=color(p[name]);if(v!==undefined)meterProps[name]=v;}
+      const meter=createElement("progress",meterProps,[]);
+      const base={key:p.key,disabled:p.disabled,frame:p.frame,padding:p.padding};
+      for(const key of Object.keys(base))if(base[key]===undefined)delete base[key];
+      if(tag==="ring")return createElement("vstack",base,[meter]);
+      const title=label(p.text??p.title),current=label(p.current??p.label)||Math.round(value*100)+"%";
+      const min=label(p.min),max=label(p.max);
+      const text=(key,value)=>createElement("text",{key},[value]);
+      return createElement("vstack",{...base,spacing:4},[
+        ...(title?[text("title",title)]:[]),meter,text("current",current),
+        ...(min||max?[createElement("hstack",{key:"bounds"},[text("min",min),createElement("spacer",{},[]),text("max",max)])]:[])
+      ]);
+    }
     if (["table","chart","tabs","sidebar"].includes(tag)) {
       const p=props??{}, base={...p};
       const limit=(array,n)=>{if(!Array.isArray(array)||array.length>n)fail("component_limit");return array};
