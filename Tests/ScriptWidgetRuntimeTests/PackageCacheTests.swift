@@ -21,6 +21,24 @@ import Darwin
 
 final class PackageCacheTests: XCTestCase {
 
+    func testPortableCopyExcludesNativePrivateAndBuildEntries() throws {
+        let name = "Portable-" + UUID().uuidString
+        let source = sourceRoot.appendingPathComponent(name)
+        let target = sourceRoot.appendingPathComponent("Snapshot-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data("source".utf8).write(to: source.appendingPathComponent("main.jsx"))
+        try Data("private".utf8).write(to: source.appendingPathComponent(".owner"))
+        try FileManager.default.createDirectory(at: source.appendingPathComponent("__Build"), withIntermediateDirectories: false)
+        let receipt = try XCTUnwrap(ScriptWidgetPackageFiles.directoryReceipt(root: sourceRoot, relative: name))
+        try ScriptWidgetPackageFiles.copyExecutionPackage(root: sourceRoot, relative: name, receipt: receipt,
+            destination: target, limits: .init(), portable: true)
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("main.jsx"), encoding: .utf8), "source")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(".owner").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("__Build").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.appendingPathComponent(".owner").path))
+    }
+
     func testInitialHostPackageDoesNotRequireBundledTemplates() {
         let package = globalScriptWidgetPackage
         XCTAssertTrue(package.readonly)

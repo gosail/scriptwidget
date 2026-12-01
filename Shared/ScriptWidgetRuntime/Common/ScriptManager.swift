@@ -922,6 +922,29 @@ final class ScriptManager: @unchecked Sendable {
     /// Shared preparation/publication boundary for new template and remix
     /// installs. Public package IDs are refreshed independently of the native
     /// storage identity. Existing legacy packages retain their legacy behavior.
+    /// Copy an installed or bundled source through the existing descriptor-
+    /// pinned, bounded copier. Native-private and build entries are excluded
+    /// from portable archives and remixes, never read from a replacement.
+    private func copyPortablePackage(_ source: ScriptWidgetPackage, to destination: URL) throws {
+        let parent = source.path.deletingLastPathComponent()
+        let name = source.path.lastPathComponent
+        guard let receipt = try ScriptWidgetPackageFiles.directoryReceipt(root: parent, relative: name) else {
+            throw ScriptWidgetStorageNamespaceError.conflict
+        }
+        if let scope = source.managedScope {
+            guard try scope.context.boundDirectory(name: name, role: scope.role).receipt == receipt,
+                  scope.binding?.receipt == receipt else { throw ScriptWidgetStorageNamespaceError.conflict }
+        }
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try ScriptWidgetPackageFiles.copyExecutionPackage(root: parent, relative: name, receipt: receipt,
+            destination: destination, limits: .init(), portable: true)
+        if let scope = source.managedScope {
+            guard try scope.context.boundDirectory(name: name, role: scope.role).receipt == receipt else {
+                throw ScriptWidgetStorageNamespaceError.conflict
+            }
+        }
+    }
+
     private func installFreshPackage(source: ScriptWidgetPackage, preferredName: String?) -> (Bool, String) {
         let template = ScriptWidgetPackage(path: source.path, readonly: true)
         if let error = validateExtractedTree(template.path) { return (false, error) }
@@ -941,7 +964,7 @@ final class ScriptManager: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: temporary) }
         do {
             try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: template.path, to: staging)
+            try copyPortablePackage(source, to: staging)
             if let error = validateExtractedTree(staging) { return (false, error) }
             let cache = staging.appendingPathComponent("__Build")
             if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }
@@ -970,7 +993,7 @@ final class ScriptManager: @unchecked Sendable {
         let suffix = " Remix"
         var stem = String(sourcePackageName.prefix(80 - suffix.count))
         while (stem + suffix).utf8.count > 240 { stem.removeLast() }
-        return installFreshPackage(source: ScriptWidgetPackage(path: sourcePath), preferredName: stem + suffix)
+        return installFreshPackage(source: getScriptPackage(packageName: sourcePackageName), preferredName: stem + suffix)
     }
 
     func isExist(packageName: String) -> Bool {
@@ -1078,7 +1101,25 @@ final class ScriptManager: @unchecked Sendable {
                 return false
             }
         } else {
-            deleteResult = ScriptWidgetPackageFiles.removeTree(root: scriptDirectory, relative: packageName, expectedReceipt: expectedReceipt)
+            // Legacy/unmanaged libraries also detach the exact directory
+            // atomically before recursive cleanup. A failed move leaves it intact.
+            do {
+                guard let receipt = try ScriptWidgetPackageFiles.directoryReceipt(root: scriptDirectory, relative: packageName),
+                      expectedReceipt == nil || expectedReceipt == receipt else {
+                    throw ScriptWidgetStorageNamespaceError.conflict
+                }
+                let retired = ".retired-" + UUID().uuidString.lowercased()
+                guard ScriptWidgetPackageFiles.move(root: scriptDirectory, source: packageName, destination: retired, expectedReceipt: receipt) else {
+                    throw ScriptWidgetStorageNamespaceError.unavailable
+                }
+                deleteResult = true
+                if !ScriptWidgetPackageFiles.removeTree(root: scriptDirectory, relative: retired, expectedReceipt: receipt) {
+                    ScriptWidgetDiagnosticLog.shared.record(.deleteCleanup, outcome: .failure, failure: .fileUnavailable)
+                }
+            } catch {
+                ScriptWidgetDiagnosticLog.shared.record(.deleteProject, outcome: .failure, error: error)
+                return false
+            }
         }
         if deleteResult {
             var info: [String: Any] = [:]
@@ -1086,9 +1127,11 @@ final class ScriptManager: @unchecked Sendable {
             NotificationCenter.default.post(name: Self.packageRemovedNotification, object: packageName, userInfo: info)
         }
         
-        let deleteBuildResult = removeBuildScriptPackage(package: package)
-        if deleteResult && !deleteBuildResult.0 {
-            ScriptWidgetDiagnosticLog.shared.record(.deleteCleanup, outcome: .failure, failure: .fileUnavailable)
+        if deleteResult {
+            let deleteBuildResult = removeBuildScriptPackage(package: package)
+            if !deleteBuildResult.0 {
+                ScriptWidgetDiagnosticLog.shared.record(.deleteCleanup, outcome: .failure, failure: .fileUnavailable)
+            }
         }
         ScriptWidgetDiagnosticLog.shared.record(.deleteProject, outcome: deleteResult ? .success : .failure,
                                                 failure: deleteResult ? nil : .fileUnavailable)
@@ -1123,12 +1166,20 @@ extension ScriptManager {
     
     func exportScript(model: ScriptModel, toPath: URL) -> Bool {
         guard unavailableReason == nil else { return false }
-        guard model.package.ensureManifest().0 else { return false }
-        let validation = WidgetPackageManifestValidator.validate(model.package.effectiveManifest(), package: model.package)
-        guard validation.isValid else { return false }
-        let packageDir = model.package.path
-        let result = SSZipArchive.createZipFile(atPath: toPath.path, withContentsOfDirectory: packageDir.path, keepParentDirectory: true)
-        return result
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("ScriptWidgetExport-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        do {
+            guard ScriptWidgetPackageName.isValid(model.name) else { return false }
+            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+            let packageDir = temporary.appendingPathComponent(model.name)
+            try copyPortablePackage(model.package, to: packageDir)
+            // Generate any legacy manifest only in the export snapshot.
+            let snapshot = ScriptWidgetPackage(path: packageDir, readonly: false)
+            guard snapshot.ensureManifest().0,
+                  WidgetPackageManifestValidator.validate(snapshot.effectiveManifest(), package: snapshot).isValid,
+                  validateExtractedTree(packageDir) == nil else { return false }
+            return SSZipArchive.createZipFile(atPath: toPath.path, withContentsOfDirectory: packageDir.path, keepParentDirectory: true)
+        } catch { return false }
     }
     
     func exportScriptItemsInTempPath(model: ScriptModel) -> [URL] {

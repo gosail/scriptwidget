@@ -964,7 +964,7 @@ enum ScriptWidgetPackageFiles {
     /// Streaming, bounded copy from a pinned source directory into a new private
     /// execution package. Neither path traversal nor per-file fallback is used.
     static func copyExecutionPackage(root: URL, relative: String, receipt: ScriptWidgetStoragePublicationReceipt,
-                                     destination: URL, limits: ScriptWidgetExecutionSnapshotLimits) throws {
+                                     destination: URL, limits: ScriptWidgetExecutionSnapshotLimits, portable: Bool = false) throws {
         guard limits.isValid else { throw ScriptWidgetStorageNamespaceError.limitExceeded }
         let result: Result<Void, Error>? = withParent(root: root, relative: relative) { parent, name in
             Result {
@@ -985,12 +985,15 @@ enum ScriptWidgetPackageFiles {
                     a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
                 }
                 func copy(_ source: Int32, _ target: Int32, depth: Int) throws {
+                    var before = stat()
+                    guard fstat(source, &before) == 0 else { throw ScriptWidgetStorageNamespaceError.conflict }
                     guard let children = names(source, maximumCount: limits.maximumEntries + 1) else {
                         throw ScriptWidgetStorageNamespaceError.limitExceeded
                     }
                     var identities = Set<String>()
                     for name in children.sorted() {
                         if depth == 0 && name == "__Build" { continue }
+                        if portable && (name.hasPrefix(".") || ["__build", "__compiled"].contains(identity(name))) { continue }
                         guard components(name)?.count == 1, identities.insert(identity(name)).inserted else {
                             throw ScriptWidgetStorageNamespaceError.invalidName
                         }
@@ -1010,6 +1013,9 @@ enum ScriptWidgetPackageFiles {
                             defer { close(output) }
                             guard preserveWidgetProtection(output) else { throw ScriptWidgetStorageNamespaceError.unavailable }
                             try copy(input, output, depth: depth + 1)
+                            var current = stat()
+                            guard fstatat(source, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                                  unchanged(opened, current) else { throw ScriptWidgetStorageNamespaceError.conflict }
                         } else {
                             guard listed.st_mode & S_IFMT == S_IFREG, listed.st_nlink == 1, listed.st_size >= 0,
                                   listed.st_size <= limits.maximumFileBytes else { throw ScriptWidgetStorageNamespaceError.limitExceeded }
@@ -1052,8 +1058,13 @@ enum ScriptWidgetPackageFiles {
                             }
                         }
                     }
+                    var after = stat()
+                    guard fstat(source, &after) == 0, unchanged(before, after),
+                          let finalNames = names(source, maximumCount: limits.maximumEntries + 1),
+                          Set(finalNames) == Set(children) else { throw ScriptWidgetStorageNamespaceError.conflict }
                 }
                 try copy(source, target, depth: 0)
+                guard receipt.matches(parent: parent, name: name) else { throw ScriptWidgetStorageNamespaceError.conflict }
             }
         }
         guard let result else { throw ScriptWidgetStorageNamespaceError.unavailable }
