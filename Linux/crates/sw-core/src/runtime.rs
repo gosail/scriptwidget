@@ -113,6 +113,7 @@ pub struct WidgetRuntime {
     timeline: TimelinePlanner,
     storage: Arc<StorageModule>,
     fetch: Arc<FetchModule>,
+    weather: Arc<WeatherModule>,
     plugins: Arc<PluginStore>,
     system: SystemStores,
     modules: Vec<Arc<dyn NativeModule>>,
@@ -146,11 +147,12 @@ impl WidgetRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn with_system(scripts: Arc<SharedScripts>, paths: &DataPaths, system: SystemStores, storage: Arc<StorageModule>, fetch: Arc<FetchModule>, plugins: Arc<PluginStore>, weather: WeatherModule, extra_modules: Vec<Arc<dyn NativeModule>>) -> io::Result<Self> {
+        let weather = Arc::new(weather);
         let mut modules: Vec<Arc<dyn NativeModule>> = vec![
             storage.clone(),
             fetch.clone(),
             Arc::new(DataSourceModule::new(plugins.clone())),
-            Arc::new(weather),
+            weather.clone(),
             Arc::new(MusicModule::new(Arc::new(MprisPlatform::new(system.bus.clone())))),
             Arc::new(NotificationsModule::new(system.notification_platform.clone(), system.notifications.clone(), system.grants.clone())),
             Arc::new(ServicesModule::new(system.services.clone())),
@@ -165,6 +167,7 @@ impl WidgetRuntime {
             scripts,
             storage,
             fetch,
+            weather,
             plugins,
             system,
             modules,
@@ -186,6 +189,8 @@ impl WidgetRuntime {
 
     /// The existing bounded network service, also used by native interfaces.
     pub fn fetch_module(&self) -> &FetchModule { &self.fetch }
+
+    pub fn weather_module(&self) -> Arc<WeatherModule> { self.weather.clone() }
 
     pub fn storage(&self) -> &StorageModule {
         &self.storage

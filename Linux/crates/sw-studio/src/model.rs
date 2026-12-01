@@ -190,7 +190,7 @@ struct InstalledInterfaceRpc {
     prepared: sw_core::PreparedPackage,
     owner: Arc<dyn Fn() -> bool + Send + Sync>,
     close_requested: Arc<AtomicBool>,
-    network_requests: std::sync::atomic::AtomicU32,
+    network_requests: Arc<std::sync::atomic::AtomicU32>,
     data_queries: Arc<std::sync::atomic::AtomicU32>,
 }
 impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
@@ -208,6 +208,10 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         if sw_core::api::support::system_gate::validate(&context, "notifications", false).is_ok() {
             methods.extend(["notifications.status", "notifications.pending", "notifications.schedule", "notifications.cancel"].map(str::to_owned));
         }
+        if sw_core::api::support::system_gate::validate(&context, "weather", false).is_ok()
+            && context.allows_host(sw_core::api::weather::WeatherOptions::HOST) {
+            methods.push("weather.forecast".into());
+        }
         if sw_core::api::music::MusicModule::permitted(&context) {
             methods.extend(["music.authorizationStatus", "music.current"].map(str::to_owned));
         }
@@ -220,6 +224,10 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
         if cancelled.load(Ordering::Acquire) || !(self.owner)() { done(Err("[interface:identity_changed]".into())); return; }
         if method == "http.request" {
             self.start_http(args, cancelled, done);
+            return;
+        }
+        if method == "weather.forecast" {
+            self.start_weather(args, cancelled, done);
             return;
         }
         if matches!(method, "music.authorizationStatus" | "music.current") {
@@ -255,6 +263,28 @@ impl sw_core::InterfaceRpc for InstalledInterfaceRpc {
 }
 
 impl InstalledInterfaceRpc {
+    fn start_weather(&self, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
+        use sw_core::api::support::CallContext;
+        if !args.is_object() { done(Err("[invalid_options]".into())); return; }
+        let files = self.package.files();
+        let mut request = sw_core::ExecutionRequest::new(&self.prepared, &files);
+        request.package_id = self.package.installation.clone();
+        let owner = self.owner.clone();
+        let queries = self.data_queries.clone();
+        let network = self.network_requests.clone();
+        let context = CallContext::from_request(&request).with_probes(
+            move || queries.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_DATA_QUERIES).then_some(count + 1)).is_ok(),
+            move || network.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |count| (count < CallContext::MAXIMUM_NETWORK_REQUESTS).then_some(count + 1)).is_ok(),
+            move || !cancelled.load(Ordering::Acquire) && owner(),
+        );
+        let module = self.studio.runtime.weather_module();
+        sw_core::api::support::run_detached(move || {
+            done(module.forecast(&context, args.as_object()).map(serde_json::Value::Object).map_err(|error| error.0));
+        });
+    }
+
     fn start_music(&self, method: &str, args: serde_json::Value, cancelled: Arc<AtomicBool>, done: sw_core::RpcCompletion) {
         use sw_core::api::support::CallContext;
         if !args.is_null() { done(Err("[interface:invalid_arguments]".into())); return; }
@@ -473,7 +503,7 @@ impl Studio {
         if !owner() { return Err(StudioError("The installation changed while preparing the interface.".into())); }
         let request = sw_core::PreparedPackage { manifest: prepared.opt_object("manifest").cloned(), has_manifest: true, ..Default::default() };
         let close_requested = Arc::new(AtomicBool::new(false));
-        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: std::sync::atomic::AtomicU32::new(0), data_queries: Arc::new(std::sync::atomic::AtomicU32::new(0)) });
+        let rpc = Arc::new(InstalledInterfaceRpc { studio: self.clone(), package: item.clone(), prepared: request, owner: owner.clone(), close_requested: close_requested.clone(), network_requests: Arc::new(std::sync::atomic::AtomicU32::new(0)), data_queries: Arc::new(std::sync::atomic::AtomicU32::new(0)) });
         let image_owner = owner.clone();
         let image_files = item.files();
         let image_reader = Arc::new(move |path: &str| {
