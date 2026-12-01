@@ -390,6 +390,30 @@ public sealed class PackageStoreTests : IDisposable
     }
 
     [Fact]
+    public void IndependentStoreCannotPublishWhileLibraryMutexIsHeld()
+    {
+        store.Create("Widget", Source);
+        var second = new PackageStore(library, staging);
+        var mutexName = "Local\\ScriptWidget.PackageStore." + Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(library)).ToUpperInvariant())));
+        using var mutex = new Mutex(false, mutexName);
+        Assert.True(mutex.WaitOne(TimeSpan.FromSeconds(2)));
+        try
+        {
+            // A separate thread has its own ownership, unlike a recursive
+            // call from the same transaction thread.
+            var blocked = Task.Run(() => AssertCode(PackageErrors.StorageUnavailable,
+                () => second.WriteFile("Widget", "main.jsx", System.Text.Encoding.UTF8.GetBytes("changed"))));
+            blocked.GetAwaiter().GetResult();
+            Assert.Equal(Source, File.ReadAllText(InLibrary("Widget/main.jsx")));
+        }
+        finally { mutex.ReleaseMutex(); }
+        second.WriteFile("Widget", "main.jsx", System.Text.Encoding.UTF8.GetBytes("changed"));
+        Assert.Equal("changed", File.ReadAllText(InLibrary("Widget/main.jsx")));
+    }
+
+    [Fact]
     public void FailedDeleteStagingPreservesInstalledPackage()
     {
         store.Create("Widget", Source);
