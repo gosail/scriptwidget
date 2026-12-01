@@ -213,11 +213,26 @@ public sealed class NativeInterfaceExecutor : IDisposable
             if (response is null || !Within(response, 512 * 1024))
                 throw new InvalidOperationException("[interface:payload_limit]");
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            response = "{\"ok\":false,\"error\":\"[interface:bridge_error]\"}";
+            // Do not expose arbitrary native exception text or provider details.
+            var code = PublicRpcError(error);
+            response = Json.Stringify(new JsonObject { ["ok"] = false, ["error"] = code });
         }
         if (Volatile.Read(ref closed) == 0) replies.Enqueue((id, response));
+    }
+
+    private static string PublicRpcError(Exception error)
+    {
+        if (error is ScriptWidget.Core.Api.SystemReject)
+        {
+            foreach (var code in Enum.GetValues<ScriptWidget.Core.Api.SystemServiceError>())
+            {
+                var prefix = "[" + ScriptWidget.Core.Api.SystemServiceErrors.Code(code) + "]";
+                if (error.Message.StartsWith(prefix, StringComparison.Ordinal)) return prefix;
+            }
+        }
+        return "[interface:bridge_error]";
     }
 
     public void Dispose()

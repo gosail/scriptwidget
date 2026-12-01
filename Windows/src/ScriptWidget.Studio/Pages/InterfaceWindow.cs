@@ -67,7 +67,7 @@ public sealed class InterfaceWindow : Window
         Closed += (_, _) => { closed = true; Stop(); if (draft is null) Windows.Remove(installation); };
     }
 
-    private sealed record Snapshot(InstalledPackage Item, JsonObject Prepared, SharedScripts Scripts, StorageModule Storage, FetchModule Fetch)
+    private sealed record Snapshot(InstalledPackage Item, JsonObject Prepared, SharedScripts Scripts, StorageModule Storage, FetchModule Fetch, WeatherModule Weather)
     {
         public bool IsCurrent()
         {
@@ -93,7 +93,7 @@ public sealed class InterfaceWindow : Window
         token.ThrowIfCancellationRequested();
         var item = AppServices.Library.FindByInstallation(installation);
         if (item?.HasInterface != true) throw new InvalidOperationException("The widget interface is disabled or no longer installed.");
-        var data = new Snapshot(item, runtime.Compiler.PrepareInterface(item.Files), runtime.Scripts, runtime.Storage, runtime.Fetch);
+        var data = new Snapshot(item, runtime.Compiler.PrepareInterface(item.Files), runtime.Scripts, runtime.Storage, runtime.Fetch, runtime.Weather);
         var device = DeviceInfo.Device(); device["isdarkmode"] = DeviceInfo.IsDarkMode();
         var system = DeviceInfo.System(); system.Remove("thermalState"); system.Remove("brightness");
         data.Prepared["hostInfo"] = new JsonObject { ["device"] = device, ["system"] = system };
@@ -131,6 +131,13 @@ public sealed class InterfaceWindow : Window
             storage = new(source.Storage, request);
             var methods = InterfaceStorage.Methods.Concat(new[] { "ui.close", "ui.reloadWidget" }).ToHashSet(StringComparer.Ordinal);
             if (RuntimePolicy.HasPermission(request, "network")) methods.Add("http.request");
+            var context = CallContext.From(request);
+            try
+            {
+                SystemGate.Validate(context, WeatherModule.Permission, writing: false);
+                if (context.AllowsHost(WeatherOptions.Host)) methods.Add("weather.forecast");
+            }
+            catch (SystemReject) { /* An undeclared service remains unavailable. */ }
             Methods = methods;
         }
         public async Task<string> Invoke(string method, JsonNode? arguments, CancellationToken cancellation)
@@ -155,6 +162,12 @@ public sealed class InterfaceWindow : Window
                     }
                     break;
                 case "http.request": value = await FetchAsync(arguments, cancellation).ConfigureAwait(false); break;
+                case "weather.forecast":
+                    if (arguments is not JsonObject options) throw SystemServiceError.InvalidOptions.Reject();
+                    // The same Widget execution counters budget all interface calls.
+                    var context = CallContext.From(request, source.IsCurrent, cancellation);
+                    value = await Task.Run(() => source.Weather.Forecast(context, options), cancellation).ConfigureAwait(false);
+                    break;
                 default: value = storage.Invoke(method, arguments, () => !cancellation.IsCancellationRequested && source.IsCurrent()); break;
             }
             cancellation.ThrowIfCancellationRequested();
