@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -622,9 +623,12 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
         "image" -> {
             val reader = LocalInterfaceImageReader.current
             val path = node.string("src")
-            val bitmap by produceState<android.graphics.Bitmap?>(null, reader, path) {
-                value = null
-                value = withContext(Dispatchers.IO) {
+            // Key the entire loading state to the reader and path so that a
+            // recycled node cannot display an image from an older snapshot.
+            val result = key(reader, path) {
+                val loaded by produceState<Pair<Boolean, android.graphics.Bitmap?>>(false to null, reader, path) {
+                    value = false to null
+                    val decoded = withContext(Dispatchers.IO) {
                     val data = reader?.invoke(path) ?: return@withContext null
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
@@ -636,12 +640,23 @@ private fun NativeControl(node: NativeNode, frame: NativeFrame, completed: Int, 
                             else -> 1
                         }
                     }
-                    android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, options)
+                        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size, options)
+                    }
+                    value = true to decoded
                 }
+                loaded
             }
-            val image = bitmap
-            if (image != null) androidx.compose.foundation.Image(bitmap = image.asImageBitmap(), contentDescription = node.string("accessibilityLabel"), modifier = modifier.heightIn(max = 320.dp))
-            else Text("Image unavailable", modifier)
+            val width = if (node.props.has("width")) node.number("width", 240f, 1f, 480f).dp else null
+            val height = if (node.props.has("height")) node.number("height", 160f, 1f, 320f).dp else null
+            var imageModifier = modifier.widthIn(max = 480.dp).heightIn(max = 320.dp)
+            if (width != null) imageModifier = imageModifier.width(width)
+            if (height != null) imageModifier = imageModifier.height(height)
+            val image = result.second
+            if (image != null) androidx.compose.foundation.Image(bitmap = image.asImageBitmap(),
+                contentDescription = node.string("accessibilityLabel"), modifier = imageModifier,
+                contentScale = if (node.string("fit") == "cover" && width != null && height != null) ContentScale.Crop else ContentScale.Fit)
+            else if (result.first) Text("Image unavailable", imageModifier)
+            else Box(imageModifier, contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
         }
         "datepicker", "timepicker" -> {
             val context = LocalContext.current

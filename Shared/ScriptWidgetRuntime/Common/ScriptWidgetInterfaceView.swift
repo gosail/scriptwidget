@@ -1096,7 +1096,11 @@ private struct NativeInterfaceControl: View {
                 }
         case "divider": Divider()
         case "spacer": Spacer(minLength: 0)
-        case "image": NativeInterfacePackageImage(root: package.path, source: node.string("src"), label: node.string("accessibilityLabel"))
+        case "image":
+            NativeInterfacePackageImage(root: package.path, source: node.string("src"),
+                label: node.string("accessibilityLabel"), fill: node.string("fit") == "cover",
+                width: node.props["width"] == nil ? nil : CGFloat(node.number("width", 240, min: 1, max: 480)),
+                height: node.props["height"] == nil ? nil : CGFloat(node.number("height", 160, min: 1, max: 320)))
         case "icon": Image(systemName: node.string("systemName").isEmpty ? "questionmark.circle" : node.string("systemName"))
         case "chartplot":
             NativeInterfaceChart(node: node, package: package)
@@ -1155,13 +1159,26 @@ private struct NativeInterfacePackageImage: View {
     let root: URL
     let source: String
     let label: String
+    let fill: Bool
+    let width: CGFloat?
+    let height: CGFloat?
     @State private var image: CGImage?
+    @State private var finished = false
     var body: some View {
         Group {
-            if let image { Image(decorative: image, scale: 1).resizable().scaledToFit() }
-            else { Text("Image unavailable").font(.caption).foregroundStyle(.secondary) }
-        }.accessibilityLabel(label).task(id: source) {
+            if let image {
+                Image(decorative: image, scale: 1).resizable()
+                    .aspectRatio(contentMode: fill && width != nil && height != nil ? .fill : .fit)
+            } else if finished {
+                Text("Image unavailable").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ProgressView().accessibilityLabel("Loading image")
+            }
+        }.frame(width: width, height: height).clipped()
+            .frame(maxWidth: 480, maxHeight: 320)
+            .accessibilityLabel(label).task(id: root.appendingPathComponent(source)) {
             image = nil
+            finished = false
             let root = root, source = source
             let decoded = await Task.detached(priority: .utility) { () -> CGImage? in
                 guard source.utf8.count <= 1024,
@@ -1182,7 +1199,7 @@ private struct NativeInterfacePackageImage: View {
                     kCGImageSourceCreateThumbnailWithTransform: true
                 ] as CFDictionary)
             }.value
-            if !Task.isCancelled { image = decoded }
+            if !Task.isCancelled { image = decoded; finished = true }
         }
     }
 }

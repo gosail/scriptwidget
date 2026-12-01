@@ -718,10 +718,20 @@ impl NativeInterfaceView {
             }
             "image" => {
                 let source = node.props.opt_string("src");
-                if let Some(Some(shown)) = self.images.get(&source) {
-                    let (width,height) = shown.fitted(480.,320.);
-                    img(shown.image.clone()).w(px(width)).h(px(height)).into_any_element()
-                } else { div().child("Image unavailable").into_any_element() }
+                let bounded = |key: &str, fallback: f32, max: f32| {
+                    let raw = node.props.opt_f64(key);
+                    if raw.is_finite() && raw > 0. { (raw as f32).clamp(1.,max) } else { fallback }
+                };
+                let max_width = bounded("width", 480., 480.);
+                let max_height = bounded("height", 320., 320.);
+                match self.images.get(&source) {
+                    Some(Some(shown)) => {
+                        let (width,height) = shown.fitted(max_width,max_height);
+                        img(shown.image.clone()).w(px(width)).h(px(height)).into_any_element()
+                    }
+                    Some(None) => div().child("Image unavailable").into_any_element(),
+                    None => div().child("Loading image…").into_any_element(),
+                }
             }
             "chartplot" => {
                 let points: Vec<(String,f64,usize)> = node.props.get("data").and_then(Value::as_array).into_iter().flatten().enumerate()
