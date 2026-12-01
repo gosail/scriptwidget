@@ -932,42 +932,39 @@ final class ScriptManager: @unchecked Sendable {
             throw ScriptWidgetStorageNamespaceError.conflict
         }
         if let scope = source.managedScope {
-            guard try scope.context.boundDirectory(name: name, role: scope.role).receipt == receipt,
-                  scope.binding?.receipt == receipt else { throw ScriptWidgetStorageNamespaceError.conflict }
+            try scope.validate(name: name)
+            guard scope.binding?.receipt == receipt else { throw ScriptWidgetStorageNamespaceError.conflict }
         }
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
         try ScriptWidgetPackageFiles.copyExecutionPackage(root: parent, relative: name, receipt: receipt,
             destination: destination, limits: .init(), portable: true)
         if let scope = source.managedScope {
-            guard try scope.context.boundDirectory(name: name, role: scope.role).receipt == receipt else {
-                throw ScriptWidgetStorageNamespaceError.conflict
-            }
+            try scope.validate(name: name)
         }
     }
 
     private func installFreshPackage(source: ScriptWidgetPackage, preferredName: String?) -> (Bool, String) {
-        let template = ScriptWidgetPackage(path: source.path, readonly: true)
-        if let error = validateExtractedTree(template.path) { return (false, error) }
-        var manifest: WidgetPackageManifest
-        if template.hasManifest {
-            guard let existing = template.readManifest() else { return (false, "widget.json is invalid.") }
-            manifest = existing
-        } else { manifest = .legacy(name: template.name, metadata: template.readMetadata()) }
-        let original = WidgetPackageManifestValidator.validate(manifest, package: template)
-        guard original.isValid else { return (false, original.errors.map(\.message).joined(separator: "\n")) }
-        let preferred = (preferredName ?? manifest.name).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ScriptWidgetPackageName.isValid(preferred) else { return (false, "Invalid package name.") }
-        let name = getValidPackageName(recommendPackageName: preferred)
-        guard getPackagePathFromPackageName(packageName: name) != nil else { return (false, "Invalid package destination.") }
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("ScriptWidgetTemplate-\(UUID().uuidString)")
-        let staging = temporary.appendingPathComponent("package")
+        let staging = temporary.appendingPathComponent(source.name)
         defer { try? FileManager.default.removeItem(at: temporary) }
+        var name: String
         do {
-            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+            guard ScriptWidgetPackageName.isValid(source.name) else { return (false, "Invalid source name.") }
+            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
             try copyPortablePackage(source, to: staging)
             if let error = validateExtractedTree(staging) { return (false, error) }
-            let cache = staging.appendingPathComponent("__Build")
-            if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }
+            let template = ScriptWidgetPackage(path: staging, readonly: true)
+            var manifest: WidgetPackageManifest
+            if template.hasManifest {
+                guard let existing = template.readManifest() else { return (false, "widget.json is invalid.") }
+                manifest = existing
+            } else { manifest = .legacy(name: source.name, metadata: template.readMetadata()) }
+            let original = WidgetPackageManifestValidator.validate(manifest, package: template)
+            guard original.isValid else { return (false, original.errors.map(\.message).joined(separator: "\n")) }
+            let preferred = (preferredName ?? manifest.name).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ScriptWidgetPackageName.isValid(preferred) else { return (false, "Invalid package name.") }
+            name = getValidPackageName(recommendPackageName: preferred)
+            guard getPackagePathFromPackageName(packageName: name) != nil else { return (false, "Invalid package destination.") }
             manifest.id = "local.\(UUID().uuidString.lowercased())"
             manifest.name = name
             if template.hasManifest {
@@ -1174,9 +1171,20 @@ extension ScriptManager {
             let packageDir = temporary.appendingPathComponent(model.name)
             try copyPortablePackage(model.package, to: packageDir)
             // Generate any legacy manifest only in the export snapshot.
-            let snapshot = ScriptWidgetPackage(path: packageDir, readonly: false)
-            guard snapshot.ensureManifest().0,
-                  WidgetPackageManifestValidator.validate(snapshot.effectiveManifest(), package: snapshot).isValid,
+            let snapshot = ScriptWidgetPackage(path: packageDir, readonly: true)
+            let manifest: WidgetPackageManifest
+            if snapshot.hasManifest {
+                guard let existing = snapshot.readManifest() else { return false }
+                manifest = existing
+            } else {
+                manifest = .legacy(name: snapshot.name, metadata: snapshot.readMetadata())
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                let bytes = try encoder.encode(manifest)
+                guard bytes.count <= ScriptWidgetMetadataFile.maximumBytes,
+                      ScriptWidgetPackageFiles.write(bytes, root: packageDir, relative: "widget.json") else { return false }
+            }
+            guard WidgetPackageManifestValidator.validate(manifest, package: snapshot).isValid,
                   validateExtractedTree(packageDir) == nil else { return false }
             return SSZipArchive.createZipFile(atPath: toPath.path, withContentsOfDirectory: packageDir.path, keepParentDirectory: true)
         } catch { return false }
